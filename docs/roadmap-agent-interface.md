@@ -1,5 +1,7 @@
 # Sodus Agent Interface Roadmap
 
+> 状态说明（2026-12-14）：下文的 JSON-RPC 和 CLI 收束方案属于历史提案，未批准为当前开发主线。当前优先复用同一 Sodus 实例的现有 MCP/HTTP 契约；只有在实测发现工具发现成本、schema 错误率、token 负担或状态恢复体验存在明确缺口后，才重新评估新增 RPC 层。不要据本文直接启动实现。
+
 ## 背景
 
 当前 sodus 有 46 个 CLI 命令，主要给 Agent 调用（非人类直接使用）。问题：

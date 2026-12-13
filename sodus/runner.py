@@ -1124,6 +1124,20 @@ class Runner:
         verify_mark = db.verify_states([rid]).get(rid, "none")
         if verify_mark == "none" and verify_after and files:
             verify_mark = self._auto_verify(rid, task["id"], workdir)
+
+        plan = self._plans.get(rid)
+        blocking_review = bool(
+            status == "completed" and plan and plan.review_kind == "blocking"
+        )
+        if blocking_review:
+            # The reviewer needs the directory lock after the executor is done.
+            # Keep the parent run non-terminal until the gate has a real result.
+            db.release_write(rid)
+            gate = self._auto_review(rid, task, workdir, verify_mark, artifacts)
+            if gate.get("blocked"):
+                status = "failed"
+                err = gate["error"]
+
         handoff = build_handoff(
             task, rid, spec.name, status, final_text, files, err, verify_mark,
             provider=chosen["provider"], route=route.name, fallbacks=fallbacks,
@@ -1133,10 +1147,10 @@ class Runner:
         db.add_handoff(task["id"], rid, str(handoff_path), _digest(handoff_path))
         db.add_artifact(rid, task["id"], "handoff", str(handoff_path), _digest(handoff_path), "handoff")
 
-        # Free the directory before the status write: `wait()` returning
-        # "finished" must mean the caller can start the next run here, and a
-        # pipeline (tdd) does exactly that on the next line.
-        db.release_write(rid)
+        if not blocking_review:
+            # Free the directory before the status write: `wait()` returning
+            # a terminal state means the caller can start the next run here.
+            db.release_write(rid)
         db.update_run(
             rid,
             status=status,
@@ -1164,11 +1178,9 @@ class Runner:
                 "error": err,
             },
         )
-        # A-plane auto-review: triggered when the coordinator requested it and
-        # the run completed successfully.  Advisory reviews run regardless of
-        # verify_mark; blocking reviews also run regardless (a red verify is
-        # exactly when a second set of eyes is most needed).
-        self._auto_review(rid, task, workdir, verify_mark, artifacts)
+        if not blocking_review:
+            # Advisory reviews remain visible without delaying run completion.
+            self._auto_review(rid, task, workdir, verify_mark, artifacts)
 
     def _auto_review(
         self,
@@ -1177,60 +1189,61 @@ class Runner:
         workdir: Path,
         verify_mark: str,
         artifacts: list[str],
-    ) -> None:
-        """Dispatch the coordinator-requested review if one was planned.
-
-        Called from _finalize() (already in a worker thread).  Failures are
-        logged and emitted as events but never re-raise.
-        """
+    ) -> dict:
+        """Dispatch a planned review and report whether its gate passed."""
         coord_plan = self._plans.pop(rid, None)
         if coord_plan is None or coord_plan.review_kind == "none":
-            return
+            return {"blocked": False}
+        blocking = coord_plan.review_kind == "blocking"
         if not coord_plan.reviewer_route:
-            return
+            if blocking:
+                return self._block_review(
+                    rid, task, workdir, coord_plan, "missing_reviewer"
+                )
+            return {"blocked": False}
 
-        # Skip review if the execution run itself failed — no point reviewing
-        # broken code that never ran successfully.
+        # Skip review if the execution run itself failed — there is no completed
+        # change for the reviewer to accept.
         run = db.get_run(rid)
-        if run and (run.get("status") == "failed" or run.get("error")):
+        if run and run.get("status") == "failed":
             self._emit(rid, "coordinator.review_skipped", {
                 "reason": "execution_failed",
                 "run_status": run.get("status"),
                 "run_error": (run.get("error") or "")[:200],
             })
-            return
+            return {"blocked": False}
 
-        # Build and persist the A-plane context bundle
-        diff_stat = ""
         try:
-            import subprocess as _sp
-            res = _sp.run(
-                ["git", "-C", str(workdir), "diff", "--stat", "HEAD"],
-                capture_output=True, text=True, timeout=10.0,
+            # Build and persist the A-plane context bundle.
+            diff_stat = ""
+            try:
+                import subprocess as _sp
+                res = _sp.run(
+                    ["git", "-C", str(workdir), "diff", "--stat", "HEAD"],
+                    capture_output=True, text=True, timeout=10.0,
+                )
+                diff_stat = res.stdout.strip()[:4000]
+            except Exception:  # noqa: BLE001
+                pass
+
+            ctx = aplane.build(
+                rid, task, coord_plan,
+                verify_state=verify_mark,
+                verify_summary=f"verify={verify_mark}",
+                changed_files=artifacts,
+                diff_stat=diff_stat,
             )
-            diff_stat = res.stdout.strip()[:4000]
-        except Exception:  # noqa: BLE001
-            pass
+            try:
+                aplane.save(ctx)
+            except Exception:  # noqa: BLE001
+                pass
 
-        ctx = aplane.build(
-            rid, task, coord_plan,
-            verify_state=verify_mark,
-            verify_summary=f"verify={verify_mark}",
-            changed_files=artifacts,
-            diff_stat=diff_stat,
-        )
-        try:
-            aplane.save(ctx)
-        except Exception:  # noqa: BLE001
-            pass
+            self._emit(rid, "coordinator.review_requested", {
+                "reviewer": coord_plan.reviewer_route,
+                "review_kind": coord_plan.review_kind,
+                "aplane_ctx": str(aplane._ctx_path(rid)),
+            })
 
-        self._emit(rid, "coordinator.review_requested", {
-            "reviewer": coord_plan.reviewer_route,
-            "review_kind": coord_plan.review_kind,
-            "aplane_ctx": str(aplane._ctx_path(rid)),
-        })
-
-        try:
             from . import review as review_mod
             result = review_mod.run_review(
                 rid,
@@ -1239,50 +1252,96 @@ class Runner:
                 scope="task",
                 timeout=1800,
             )
-            # F2 fix: blocking review gating — emit failure event when verdict
-            # is revise/reject so upstream (CI, merge gates) can block.
-            verdict = result.get("verdict", "")
-            if coord_plan.review_kind == "blocking" and verdict not in ("accept", ""):
-                self._emit(rid, "coordinator.review_blocking_failed", {
-                    "verdict": verdict,
-                    "review_run": result.get("review_run"),
-                    "reviewer": coord_plan.reviewer_route,
-                    "summary": result.get("summary", ""),
-                })
-
-                # Decision writeback: write D-xxx to HANDOFF.md for operator attention
-                try:
-                    handoff.decide_draft(
-                        title=f"Review blocked: {task.get('title') or task.get('goal', '')[:60]}",
-                        why=f"blocking review failed with verdict={verdict}",
-                        background=f"run {rid} attempted task but {coord_plan.reviewer_route} reviewer found issues",
-                        evidence=f"review.json: {result.get('review_run')}, handoff: {run.get('handoff_path') or 'pending'}",
-                        recommend="address review feedback and re-run",
-                        cwd=str(workdir),
-                    )
-                except Exception as exc_handoff:  # noqa: BLE001
-                    self._emit(rid, "coordinator.decision_write_failed", {
-                        "error": f"{type(exc_handoff).__name__}: {exc_handoff}",
-                    })
-
-                # Blocking gate: downgrade task status to needs_review
-                try:
-                    db.update_task(task["id"], status="needs_review")
-                    self._emit(rid, "coordinator.task_blocked", {
-                        "task_id": task["id"],
-                        "reason": "blocking_review_failed",
-                        "verdict": verdict,
-                    })
-                except Exception as exc_gate:  # noqa: BLE001
-                    self._emit(rid, "coordinator.gate_failed", {
-                        "error": f"{type(exc_gate).__name__}: {exc_gate}",
-                    })
+            if blocking and not (
+                isinstance(result, dict)
+                and result.get("status") == "completed"
+                and result.get("ok") is True
+                and result.get("verdict") == "accept"
+            ):
+                reason = (
+                    "review_incomplete"
+                    if not isinstance(result, dict)
+                    or result.get("status") != "completed"
+                    or result.get("ok") is not True
+                    else "verdict_not_accepted"
+                )
+                return self._block_review(
+                    rid, task, workdir, coord_plan, reason, result=result
+                )
         except Exception as exc:  # noqa: BLE001
+            message = f"{type(exc).__name__}: {exc}"
             self._emit(rid, "coordinator.review_error", {
-                "error": f"{type(exc).__name__}: {exc}",
+                "error": message,
                 "review_kind": coord_plan.review_kind,
             })
+            if blocking:
+                return self._block_review(
+                    rid, task, workdir, coord_plan, "review_error", error=message
+                )
+        return {"blocked": False}
 
+    def _block_review(
+        self,
+        rid: str,
+        task: dict,
+        workdir: Path,
+        coord_plan: coordinator.CoordinatorPlan,
+        reason: str,
+        result: dict | None = None,
+        error: str = "",
+    ) -> dict:
+        result = result if isinstance(result, dict) else {}
+        verdict = result.get("verdict") or "unknown"
+        review_status = result.get("status") or "unknown"
+        if error:
+            message = f"blocking review gate failed ({reason}): {error}"
+        elif reason == "missing_reviewer":
+            message = "blocking review gate failed: no reviewer route is configured"
+        else:
+            message = (
+                f"blocking review gate failed ({reason}): "
+                f"status={review_status}, verdict={verdict}"
+            )
+
+        self._emit(rid, "coordinator.review_blocking_failed", {
+            "reason": reason,
+            "verdict": verdict,
+            "review_status": review_status,
+            "review_run": result.get("review_run"),
+            "reviewer": coord_plan.reviewer_route,
+            "summary": result.get("summary", ""),
+            "error": message,
+        })
+
+        try:
+            handoff.decide_draft(
+                title=f"Review blocked: {task.get('title') or task.get('goal', '')[:60]}",
+                why=message,
+                background=f"run {rid} attempted the task but its blocking review did not pass",
+                evidence=(
+                    f"review status={review_status}, verdict={verdict}, "
+                    f"review run={result.get('review_run') or 'unavailable'}"
+                ),
+                recommend="address the review result and rerun",
+                cwd=str(workdir),
+            )
+        except Exception as exc_handoff:  # noqa: BLE001
+            self._emit(rid, "coordinator.decision_write_failed", {
+                "error": f"{type(exc_handoff).__name__}: {exc_handoff}",
+            })
+
+        try:
+            db.update_task(task["id"], status="needs_review")
+            self._emit(rid, "coordinator.task_blocked", {
+                "task_id": task["id"],
+                "reason": "blocking_review_failed",
+                "verdict": verdict,
+            })
+        except Exception as exc_gate:  # noqa: BLE001
+            self._emit(rid, "coordinator.gate_failed", {
+                "error": f"{type(exc_gate).__name__}: {exc_gate}",
+            })
+        return {"blocked": True, "error": message}
 
     def _auto_verify(self, rid: str, task_id: str, workdir: Path) -> str:
         """Run the project's own tests and bind the result to this run.

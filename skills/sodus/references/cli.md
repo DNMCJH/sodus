@@ -129,7 +129,7 @@ scope：`private`（只属一个 agent）、`project`（当前 workspace）、`p
 `Authorization: Bearer <token>`，token 在 `%USERPROFILE%\.sodus\token`。
 
 ```text
-GET  /health               {"ok": true, "version": "0.9.0", "profile": "default", "home": "…"}
+GET  /health               {"ok": true, "version": "0.12.0", "profile": "default", "home": "…"}
 GET  /openapi.yaml         OpenAPI 3.1 契约
 GET  /state                轻量只读状态快照（在跑的、等人的、今日花费、ask 与记忆候选计数）
 GET  /agents               每个 agent 的 ready + missing

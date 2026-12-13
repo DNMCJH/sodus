@@ -423,6 +423,8 @@ def run_review(
         parent_run_id=target_run_id,
         note=note,
         include_handoff=False,  # a reviewer must not inherit the previous verdict
+        kind="review",
+        readonly=True,
     )
     rid = review_run["id"]
     if on_run:

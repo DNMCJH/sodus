@@ -152,3 +152,55 @@ def test_render_md_round_trips_through_json():
         "context_files": [],
     }
     assert "accept" in review.render_md(json.loads(json.dumps(data)))
+
+
+def test_review_runs_are_typed_and_linked_to_the_target(tmp_path, monkeypatch):
+    from sodus import config, db
+
+    state_home = tmp_path / "sodus-home"
+    state_home.mkdir()
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    monkeypatch.setattr(config, "HOME", state_home)
+    monkeypatch.setenv("SODUS_WORKSPACE", "ws-review-child")
+
+    task = db.create_task(goal="Implement a feature", acceptance="Review accepts")
+    target = db.create_run(task["id"], "codex", str(workdir))
+    db.update_run(target["id"], status="completed")
+    monkeypatch.setattr(review, "pick_reviewer", lambda *_: "claude")
+    monkeypatch.setattr(
+        review,
+        "build_context",
+        lambda *_: {"text": "evidence", "mode": "files", "files": [], "chars": 8, "truncated": False},
+    )
+
+    start_options = {}
+
+    def start_review(task_id, route_name, cwd, **kwargs):
+        start_options.update(kwargs)
+        child = db.create_run(
+            task_id,
+            route_name,
+            cwd,
+            parent_run_id=kwargs.get("parent_run_id"),
+            kind=kwargs.get("kind", "work"),
+        )
+        db.update_run(child["id"], status="completed")
+        run_dir = state_home / "runs" / child["id"]
+        run_dir.mkdir(parents=True)
+        (run_dir / "final.md").write_text(
+            '{"verdict":"accept","summary":"accepted","findings":[]}',
+            encoding="utf-8",
+        )
+        return child
+
+    monkeypatch.setattr(review.RUNNER, "start", start_review)
+    monkeypatch.setattr(review.RUNNER, "wait", lambda run_id, **_: db.get_run(run_id))
+
+    result = review.run_review(target["id"], by="claude")
+    child = db.get_run(result["review_run"])
+
+    assert result["ok"] is True
+    assert child["kind"] == "review"
+    assert child["parent_run_id"] == target["id"]
+    assert start_options["readonly"] is True
