@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 
+import pytest
+
 from sodus import review
 
 
@@ -154,7 +156,15 @@ def test_render_md_round_trips_through_json():
     assert "accept" in review.render_md(json.loads(json.dumps(data)))
 
 
-def test_review_runs_are_typed_and_linked_to_the_target(tmp_path, monkeypatch):
+@pytest.mark.parametrize('status,reply,ok,verdict', [
+    ('completed', 'accept', True, 'accept'),
+    ('completed', 'reject', True, 'reject'),
+    ('completed', 'revise', True, 'revise'),
+    ('completed', 'maybe', False, 'unknown'),
+    ('failed', 'accept', False, 'unknown'),
+    ('running', 'accept', False, 'unknown'),
+])
+def test_review_run_and_evidence_agree(tmp_path, monkeypatch, status, reply, ok, verdict):
     from sodus import config, db
 
     state_home = tmp_path / "sodus-home"
@@ -185,11 +195,11 @@ def test_review_runs_are_typed_and_linked_to_the_target(tmp_path, monkeypatch):
             parent_run_id=kwargs.get("parent_run_id"),
             kind=kwargs.get("kind", "work"),
         )
-        db.update_run(child["id"], status="completed")
+        db.update_run(child["id"], status=status, error='exit 1' if status == 'failed' else None)
         run_dir = state_home / "runs" / child["id"]
         run_dir.mkdir(parents=True)
         (run_dir / "final.md").write_text(
-            '{"verdict":"accept","summary":"accepted","findings":[]}',
+            json.dumps({'verdict': reply, 'findings': []}),
             encoding="utf-8",
         )
         return child
@@ -200,7 +210,17 @@ def test_review_runs_are_typed_and_linked_to_the_target(tmp_path, monkeypatch):
     result = review.run_review(target["id"], by="claude")
     child = db.get_run(result["review_run"])
 
-    assert result["ok"] is True
+    assert result['ok'] is ok
+    assert result['verdict'] == verdict
+    assert bool(result['error']) == (not ok)
+    assert json.loads(result['raw_reply'])['verdict'] == reply
+    run_dir = state_home / 'runs' / child['id']
+    assert json.loads((run_dir / 'review.json').read_text(encoding='utf-8')) == result
+    event, = db.events_filtered(child['id'], ('review.done',))
+    for key in ('ok', 'status', 'error', 'verdict'):
+        assert event['payload'][key] == result[key]
+    if not ok:
+        assert result['error'] in (run_dir / 'review.md').read_text(encoding='utf-8')
     assert child["kind"] == "review"
     assert child["parent_run_id"] == target["id"]
     assert start_options["readonly"] is True

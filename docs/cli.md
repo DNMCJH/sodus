@@ -13,7 +13,7 @@
 | `sodus up` | 后台起 daemon，关终端不断 | `sodus up` |
 | `sodus down` | 停掉本机 daemon | `sodus down` |
 | `sodus status` | 最近探针 + 今日用量 + 余额 | `sodus status` |
-| `sodus doctor` | 自检：目录、token、DB、agent、会话 | `sodus doctor` |
+| `sodus doctor` | 检查状态目录、令牌、数据库、后台版本、可用 Agent 与会话 | `sodus doctor` |
 | `sodus task "目标"` | 建任务，打印 task-id | `sodus task "修 README 错别字" --accept "pytest 绿"` |
 | `sodus run <task-id>` | 给任务派一次 run 并跟到底 | `sodus run task-abc123 --route auto` |
 | `sodus runs` | 列 run | `sodus runs --task task-abc123` |
@@ -23,11 +23,22 @@
 | `sodus reject <id>` | 丢弃提案和 worktree | `sodus reject prop-abc123` |
 | `sodus verify` | 跑检测到的测试命令 | `sodus verify --cwd .` |
 | `sodus review <run-id>` | 跨 agent 审查一次 run | `sodus review run-abc123` |
+| `sodus audit` | 对一批运行逐一审查 | `sodus audit --task task-abc123 --since 7d` |
 | `sodus stats` | 今日概览：花费、用量、缓存命中 | `sodus stats` |
 | `sodus mcp` | stdio MCP server（Claude Code / DSH 接） | `sodus mcp` |
 | `sodus serve` | 前台跑 HTTP daemon | `sodus serve --port 4199` |
 | `sodus migrate-home` | 把 `~/.sodus` 复制到 `~/.sodus` 并校验；默认 dry-run，`--apply` 才落地 | `sodus migrate-home` |
 | `sodus debug <name>` | 31 个低频/诊断命令，见下 | `sodus debug lineage ses-abc123` |
+
+## 后台版本与审查结果
+
+升级后用 `sodus doctor` 核对 CLI 与正在运行的 daemon。服务离线时该项允许通过。版本不匹配时，`doctor` 返回非零，`sodus up` 复用已有服务并显示警告。确认任务和流水线空闲后，依次运行 `sodus down` 和 `sodus up` 加载新版。
+
+`sodus review` 退出码为 0 表示审查接受，1 表示审查失败或结果无效，2 表示审查完成且要求修订或拒绝。`--dry-run` 成功仅表示能生成审查请求。审查记录中的 `ok` 表示是否获得有效结论，判断通过还需 `verdict=accept`。审查进程失败或等待超时后，原文保存在 `review.json` 的 `raw_reply` 字段中，供排查使用。
+
+`sodus audit` 接受一组运行 ID，重复 ID 只审一次。按条件选择时，`--task` 先限定任务，再从 `/runs` 返回的最近 50 条记录中选择已完成的工作运行。`--failed-only` 改选失败运行，`--since` 接受 `7d` 这样的正整数天数。自动筛选会跳过审查子运行。每次审查使用任务级证据。
+
+只要有一个目标未完成审查、审查结果无效或未获接受，批次就返回 1。其余目标仍会继续审查。全部接受返回 0。筛选结果为空时也返回 0 并显示 `No runs to audit`，要求必须有覆盖的调用方应另行检查目标数量。
 
 ## stats 明细
 
@@ -120,7 +131,7 @@ sodus handoff list [--json]
 不完整、逆序或重复标记仍拒绝执行。原子替换保留人工段、原有换行（包括 CRLF）和 snapshot。
 
 `check` 检查文件、snapshot（默认 7 天，可配 `handoff.max_age_days`）、HEAD、
-“关键路径”节反引号中的路径和 daemon 版本。结果包含 `errors` 和 `warnings`：
+关键路径和 daemon 版本。检查器支持 `## 关键路径` 和 `## 关键路径与真实状态`，包括数字编号和全角括号说明。项目根目录是本地相对路径的基准。可用反引号单独列出文件、目录，或用 Markdown 链接声明目标。混合状态段正文中仅提及文件简称时，建议改用明确的链接或带目录的文件路径来启用检查。围栏代码示例、网络链接和纯页内锚点会跳过。结果包含 `errors` 和 `warnings`。
 HEAD 漂移（包括正常提交后的祖先 HEAD）为 `head_mismatch` warning；无自动段时为
 `auto_block_missing` warning，提示先运行 sync 迁移，不报 daemon_unavailable。
 缺文件、异常标记、snapshot 无效/过期、关键路径缺失、有自动段但 daemon 不可用或版本不一致仍为 error。

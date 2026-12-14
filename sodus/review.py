@@ -25,6 +25,7 @@ from . import config, db
 from .runner import RUNNER
 
 SEVERITIES = ("critical", "high", "medium", "low")
+VERDICTS = ("accept", "revise", "reject")
 SKIP_KINDS = {"handoff", "verify", "review", "review-context", "report"}
 MAX_FILE_CHARS = 16_000
 MAX_CONTEXT_CHARS = 80_000
@@ -324,7 +325,7 @@ def normalize(obj: dict | None) -> dict:
         )
     findings.sort(key=lambda f: (SEVERITIES.index(f["severity"]), f["file"]))
     verdict = str(obj.get("verdict") or "").strip().lower()
-    if verdict not in ("accept", "revise", "reject"):
+    if verdict not in VERDICTS:
         verdict = "unknown"
     counts = {s: 0 for s in SEVERITIES}
     for f in findings:
@@ -339,6 +340,19 @@ def normalize(obj: dict | None) -> dict:
     }
 
 
+def result_error(result: dict) -> str:
+    """Validate a reviewer reply, including replies from an older daemon."""
+    if result.get("error") or result.get("run_error"):
+        return str(result.get("error") or result["run_error"])
+    if result.get("status") != "completed":
+        return f"reviewer did not complete (status={result.get('status') or 'unknown'})"
+    if result.get("verdict") not in VERDICTS:
+        return "reviewer did not return a recognized verdict"
+    if result["verdict"] == "accept" and (result.get("counts") or {}).get("critical", 0):
+        return "reviewer returned accept with critical findings"
+    return ""
+
+
 def render_md(data: dict) -> str:
     lines = [
         f"# 审查 — {data.get('task_title') or data.get('target_run')}",
@@ -347,6 +361,8 @@ def render_md(data: dict) -> str:
         f"- 被审：{data.get('target_run')}（{data.get('target_agent')}）",
         f"- 结论：**{data.get('verdict')}**",
     ]
+    if data.get("error"):
+        lines += ["", f"- 审查未完成：{data['error']}"]
     if data.get("summary"):
         lines += ["", data["summary"]]
     counts = data.get("counts") or {}
@@ -439,6 +455,7 @@ def run_review(
 
     finished = RUNNER.wait(rid, timeout=timeout)
     run_dir = config.HOME / "runs" / rid
+    run_dir.mkdir(parents=True, exist_ok=True)
     final_path = run_dir / "final.md"
     final = _read_text(final_path, 200_000)
     parsed = normalize(extract_json_object(final))
@@ -453,6 +470,12 @@ def run_review(
         **parsed,
         "raw_reply": final,
     }
+    data["error"] = result_error(data)
+    data["ok"] = not data["error"]
+    # An interrupted worker can leave plausible JSON. Only raw_reply is evidence
+    # of what it said; verdict is consumed by older callers on its own.
+    if not data["ok"] and data["verdict"] != "unparsed":
+        data["verdict"] = "unknown"
     (run_dir / "review.json").write_text(
         json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
     )
@@ -474,18 +497,15 @@ def run_review(
             summary=summary,
         )
 
-    ok = parsed["verdict"] != "unparsed"
-    data["error"] = (
-        ""
-        if ok
-        else finished.get("error") or "reviewer did not return a parseable verdict"
-    )
     db.append_event(
         rid,
         db.next_seq(rid),
         "review.done",
         {
-            "verdict": parsed["verdict"],
+            "ok": data["ok"],
+            "status": data["status"],
+            "error": data["error"],
+            "verdict": data["verdict"],
             "counts": parsed["counts"],
             "summary": parsed["summary"],
             "target_run": target_run_id,
@@ -493,7 +513,7 @@ def run_review(
             "path": str(run_dir / "review.json"),
         },
     )
-    return {**data, "ok": ok}
+    return data
 
 
 def _digest(path: Path) -> str:

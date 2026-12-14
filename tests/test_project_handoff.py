@@ -61,6 +61,52 @@ def test_sync_preserves_human_and_check_failures(project, monkeypatch):
     assert 'daemon_version_mismatch' in handoff.check()['errors']
 
 
+@pytest.mark.parametrize('heading', ['关键路径与真实状态', '4. 关键路径（项目相对路径）', '关键路径'])
+def test_path_check_handles_mixed_content(project, heading):
+    handoff.init()
+    handoff.sync()
+    path = project / 'HANDOFF.md'
+    content = path.read_text(encoding='utf-8').replace('## 关键路径', f'''## {heading}
+- `experiments/missing.json` and [spec](docs/a%20b.md#part)
+- [valid](HANDOFF.md#intro), [site](https://example.org/guide), [anchor](#intro)
+- `n=20`, `0.5352`, `org/model`, `python -m pytest`
+```text
+`sample.py`
+```
+## Other
+- `outside.py`
+''')
+    path.write_text(content, encoding='utf-8')
+    assert set(handoff.check()['errors']) == {
+        'path_missing: experiments/missing.json', 'path_missing: docs/a b.md',
+    }
+    for rel in ('experiments/missing.json', 'docs/a b.md'):
+        (project / rel).parent.mkdir(exist_ok=True)
+        (project / rel).touch()
+    assert handoff.check()['ok']
+
+
+def test_mixed_section_distinguishes_file_mentions_from_path_declarations():
+    text = '''## 4. 关键路径与真实状态
+实验说明使用 `anatomy.json` 和 `org/model`，结果在 `experiments/scores.json`。
+- `missing.md` 是明确列出的文件
+- [配置](config.toml)
+## 关键路径
+入口是 `start.py`。
+'''
+    assert list(handoff._key_paths(text)) == ['experiments/scores.json', 'missing.md', 'config.toml', 'start.py']
+
+
+def test_path_check_covers_legacy_bare_paths_and_multiple_sections(project):
+    handoff.init()
+    handoff.sync()
+    path = project / 'HANDOFF.md'
+    content = path.read_text(encoding='utf-8').replace('## 关键路径', '## 关键路径\n- `missing_dir`')
+    content += '\n## 5. 关键路径与真实状态\n- `more.md`\n'
+    path.write_text(content, encoding='utf-8')
+    assert set(handoff.check()['errors']) == {'path_missing: missing_dir', 'path_missing: more.md'}
+
+
 def test_committing_the_synced_console_is_not_drift(project):
     handoff.init()
     handoff.append('人工内容')

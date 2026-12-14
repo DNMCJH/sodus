@@ -316,6 +316,20 @@ def mcp_cmd(args) -> int:
     return mcp_server.serve()
 
 
+def _daemon_version(status: dict | None = None) -> tuple[bool, str]:
+    if status is None:
+        status = daemon.status()
+    if not status.get("up"):
+        return True, f"CLI {config.VERSION}, daemon offline"
+    if status.get("home_mismatch"):
+        return False, "daemon uses a different state directory"
+    version = status.get("version")
+    detail = f"CLI {config.VERSION}, daemon {version or 'unknown'}"
+    if version != config.VERSION:
+        return False, detail + ". When idle, run sodus down then sodus up."
+    return True, detail
+
+
 def up_cmd(args) -> int:
     """Start the daemon detached and say where it is."""
     result = daemon.start(port=args.port, wait=args.wait)
@@ -326,6 +340,9 @@ def up_cmd(args) -> int:
         return 1
     verb = "already up" if result.get("already") else "up"
     print(f"PASS  {verb}  pid={result.get('pid')}  {result.get('url')}")
+    matched, detail = _daemon_version(result)
+    if not matched:
+        print(f"WARN  {detail}")
     return 0
 
 
@@ -430,6 +447,7 @@ def doctor(args) -> int:
         ("home", home),
         ("token", token),
         ("database", database),
+        ("version", _daemon_version),
         ("agents", agent_readiness),
         ("sessions", sessions_check),
         ("secrets", secrets_check),

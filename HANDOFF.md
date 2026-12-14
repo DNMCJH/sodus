@@ -1,9 +1,9 @@
 ---
-title: Sodus v0.12 release handoff
+title: Sodus review integrity handoff
 updated: 2026-12-14
 version: 0.12.0
-status: released
-snapshot_at: 2026-12-14 05:10:30 +0800
+status: local-development
+snapshot_at: 2026-12-14 11:37:00 +0800
 ---
 
 # Sodus Handoff
@@ -14,7 +14,7 @@ Sodus 是跨 Harness、跨模型的 Agent 协作控制平面，负责任务状�
 
 ## 1. 当前唯一优先事项
 
-v0.12.0 已发布并通过远端验证。Release tag 指向 `945deeb3c8e45e4946a705bad1561f4e85ddffc1`，GitHub Actions Windows Python 3.11、3.12、3.13 全部通过。下一阶段按产品路线先设计一个垂直场景的单 Agent 与协作流程配对评测，当前尚未启动。
+先用一份新代码改动验证独立审查的增量价值。固定源码和验收标准，让单 Agent 与协作流程分别给出结论，再按可复现的漏检和误报核对结果。`codex/sodus-review-integrity` 已完成本地可靠性修订，正式发布版本仍为 v0.12.0。
 
 ## 2. 当前禁止事项
 
@@ -34,9 +34,13 @@ v0.12.0 已发布并通过远端验证。Release tag 指向 `945deeb3c8e45e4946a
 
 ## 4. 状态快照
 
-- snapshot_at 为 `2026-12-14 05:10:30 +0800`（Asia/Shanghai）。
-- 候选分支为 `codex/sodus-0.12-reliability`。
-- 基线提交为 `0377b046414675483d33db0f3e2371adbdf65e24`。
+- snapshot_at 为 `2026-12-14 11:37:00 +0800`（Asia/Shanghai）。
+- 开发分支 `codex/sodus-review-integrity` 基于 `33780a3`，使用 v0.12.0 的包版本号。
+- Measured 本地开发分支经 `sodus.verify` 执行 `python -m pytest --tb=short`，1192 项通过，pytest 耗时 233.02 秒。实际 CLI 审查预览成功，明确指定不存在的 run 时 `audit` 完成 0/1、退出 1。
+- Unverified 这轮修订的远端 CI、用户验收与 12 项配对实验。
+
+### v0.12.0 发布记录
+
 - Checked 远端 `main` 的发布提交为 `945deeb3c8e45e4946a705bad1561f4e85ddffc1`。
 - Checked `v0.11.0` tag 解引用到 `0377b046414675483d33db0f3e2371adbdf65e24`。
 - Checked `v0.12.0` 为 annotated tag，解引用到 `945deeb3c8e45e4946a705bad1561f4e85ddffc1`。
@@ -55,7 +59,8 @@ v0.12.0 已发布并通过远端验证。Release tag 指向 `945deeb3c8e45e4946a
 - `sodus/state.py`、`sodus/__init__.py`、`pyproject.toml` 记录版本来源。
 - `openapi.yaml`、`skills/sodus/references/cli.md` 记录对外接口版本描述。
 - `tests/test_runner_review_gate.py`、`tests/test_review.py`、`tests/test_plan.py` 覆盖审查、父子运行和 DAG 行为。
-- `CHANGELOG.md` 记录 0.12.0 候选变更。
+- `CHANGELOG.md` 记录 0.12.0 发布变更。
+- `docs/cli.md` 记录审查退出码、自动筛选范围、版本诊断及路径语法。回归测试见 `tests/test_audit.py`、`tests/test_project_handoff.py` 和 `tests/test_daemon.py`。
 - `docs/roadmap-agent-interface.md` 将 JSON-RPC 收束提案标为非当前开发主线。
 - Obsidian 会话路线文档记录产品方向、Agent 特有失效模式、公开编排参考、入口边界与 Sodus 1.0 目标。
 
@@ -71,7 +76,7 @@ v0.12.0 已发布并通过远端验证。Release tag 指向 `945deeb3c8e45e4946a
 - 源码、OpenAPI 与 0.12.0 wheel metadata 已核验一致。
 - 已将旧 JSON-RPC 路线标为历史提案。
 
-### 发布前待办
+### v0.12.0 发布核对
 
 - [x] 再跑完整 `python -m pytest` 并记录结果。
 - [x] 查看完整 diff 和暂存文件清单。
@@ -82,8 +87,9 @@ v0.12.0 已发布并通过远端验证。Release tag 指向 `945deeb3c8e45e4946a
 
 ## 7. 排序任务队列
 
-1. v0.12.0 发布与远端读回均已完成。
-2. 下一阶段先设计单 Agent 与多模型协作的配对评测，再根据证据确定是否扩展编排工作流。
+1. [ ] 选一个未参与本次排错的改动，冻结输入、预期行为和独立测试，完成首个配对样本。
+2. [ ] 比较检出的真实缺陷、误报、额外成本、耗时及人工介入，判断下一类任务是否值得引入额外审查。
+3. [ ] 补测审查中断、取消与守护进程重启后，计划节点和后继任务的一致性。
 
 
 ## 8. 状态刷新命令
@@ -98,9 +104,9 @@ gh release view v0.12.0 --repo DNMCJH/sodus
 
 ## 9. 新会话启动与协作协议
 
-Sodus v0.12.0 已发布，tag、Release 与 GitHub Actions 结果已读回。若继续开发，先刷新远端与工作区状态，再设计一个垂直场景的单 Agent 基线配对评测。
+继续 Sodus 审查可靠性工作。先核对 Git 分支与发布标签、CLI 和在线服务版本，检查 `sodus handoff check --json`。从新样本开始首组配对评测，已知回归用例留给日常测试。
 
-当前由单一集成者在候选分支开发。仓库指导不允许未授权子代理或并行修改。之后若需要并行工作，先建立独立 worktree 并明确文件所有权。
+本轮由 Codex 负责集成。DSH 在独立源码快照上做只读分析。后续并行修改应先明确工作目录与文件所有权。
 
 ## 接力日志
 
@@ -109,9 +115,10 @@ Sodus v0.12.0 已发布，tag、Release 与 GitHub Actions 结果已读回。若
 - 2026-12-14 04:56:59 +0800 — 只读审查回归断言通过，完整套件 1165 passed in 266.28s，wheel 重建成功。
 - 2026-12-14 05:08:24 +0800 — 提交 `945deeb` 推送至 `main`，CI run `49163418676` 三版本全通过，`v0.12.0` tag 与 Release 已读回。
 
+- 2026-12-14 11:37:00 +0800 本地修订覆盖批量审查、审查结果持久化、交接路径和后台版本检查。独立检查发现的三类问题已通过回归复现。
+
 ## State Commit
 
-- 已验证：阻塞审查拒绝/异常/未完成路径、advisory 行为、MCP 工具协议、版本输出和 0.12.0 wheel metadata。
-- 尚未验证：后续产品评测尚未开始，未纳入本次 0.12 发布。
-- 证据：`python -m pytest`（1165 passed，266.28 秒），审查只读参数定向测试通过，`python -m build --wheel --no-isolation` 成功，CLI 与 pip metadata 均为 0.12.0，handoff audit 通过。
-- 下一步：设计一个垂直场景的单 Agent 与协作流程配对评测。
+- 已验证本地 1192 项测试、审查预览和批量审查失败退出码。审查运行结果、`review.json`、`review.done` 公共字段有一致性回归测试。
+- 正式发布的 CI 证据对应 `945deeb`。当前分支的多模型净收益仍待配对评测。
+- 下一步用 15 至 30 分钟冻结首个样本的输入、独立验收用例与评分规则。

@@ -8,10 +8,12 @@ to die with the terminal that started it.
 from __future__ import annotations
 
 import json
+import re
 import time
 from pathlib import Path
+from urllib.parse import urlencode
 
-from ... import config, report, verify
+from ... import config, report, review, verify
 from ..client import call, fmt_event
 
 
@@ -206,8 +208,28 @@ def tdd_cmd(args) -> int:
     return 0
 
 
+def _review_result(submission: dict, target: str, *, dry_run: bool = False) -> dict:
+    row = submission["row"]
+    result = submission["result"]
+    if not isinstance(result, dict):
+        return {"ok": False, "error": "invalid review result"}
+    if row.get("status") != "completed":
+        error = row.get("error") or result.get("error") or f"pipeline {row.get('status')}"
+    elif result.get("target_run", target) != target:
+        error = "review target does not match the requested run"
+    elif result.get("dry_run", False) is not dry_run:
+        error = "review mode does not match the request"
+    elif dry_run and result.get("ok") is True:
+        return result
+    else:
+        error = review.result_error(result)
+    if error or result.get("ok") is not True:
+        return {**result, "ok": False, "error": error or "review failed", "verdict": "unknown"}
+    return result
+
+
 def review_cmd(args) -> int:
-    res = _submit(
+    submission = _submit(
         "review",
         {
             "target_run_id": args.run,
@@ -217,8 +239,11 @@ def review_cmd(args) -> int:
             "dry_run": args.dry_run,
         },
         label=args.run,
-    )["result"]
-    if not res:
+    )
+    res = _review_result(submission, args.run, dry_run=args.dry_run)
+    if not res.get("ok"):
+        print(f"review failed: {res.get('error')}")
+        print(f"  run={res.get('review_run')}")
         return 1
     if args.dry_run:
         print(
@@ -228,10 +253,6 @@ def review_cmd(args) -> int:
         )
         print(f"  files: {', '.join(res['context_files']) or '(none)'}")
         return 0
-    if not res.get("ok"):
-        print(f"review failed: {res.get('error')}")
-        print(f"  run={res.get('review_run')}")
-        return 1
     counts = res.get("counts") or {}
     print(
         f"review {res['review_run']} by {res['reviewer']}  verdict={res['verdict']}  "
@@ -336,36 +357,22 @@ def report_cmd(args) -> int:
 
 def audit_cmd(args) -> int:
     """Review multiple runs based on criteria."""
-    runs_to_review = []
-
-    # If explicit run IDs provided, use those
+    if args.since and not re.fullmatch(r"[1-9][0-9]*d", args.since):
+        print("Invalid --since: expected a positive number of days, e.g. 7d")
+        return 1
     if args.runs:
-        runs_to_review = args.runs
+        runs_to_review = list(dict.fromkeys(args.runs))
     else:
-        # Query for recent runs based on filters
         try:
-            # Get recent runs from daemon
-            all_runs = call("GET", "/runs")
-
-            # Apply filters
-            filtered = all_runs
-            if args.since:
-                # Parse "7d" into seconds
-                if args.since.endswith("d"):
-                    days = int(args.since[:-1])
-                    cutoff = time.time() - (days * 86400)
-                    filtered = [r for r in filtered if r.get("started_at", 0) > cutoff]
-
-            if args.task:
-                filtered = [r for r in filtered if r.get("task_id") == args.task]
-
-            if args.failed_only:
-                filtered = [r for r in filtered if r.get("status") == "failed"]
-            else:
-                # Only review completed runs by default
-                filtered = [r for r in filtered if r.get("status") == "completed"]
-
-            runs_to_review = [r["id"] for r in filtered]
+            query = "?" + urlencode({"task_id": args.task}) if args.task else ""
+            status = "failed" if args.failed_only else "completed"
+            cutoff = time.time() - int(args.since[:-1]) * 86400 if args.since else None
+            runs_to_review = [
+                r["id"] for r in call("GET", "/runs" + query)
+                if (r.get("kind") or "work") == "work" and r.get("status") == status
+                and (not args.task or r.get("task_id") == args.task)
+                and (cutoff is None or (r.get("started_at") or 0) > cutoff)
+            ]
         except Exception as e:
             print(f"Failed to query runs: {e}")
             return 1
@@ -380,14 +387,17 @@ def audit_cmd(args) -> int:
     for run_id in runs_to_review:
         print(f"\n→ Reviewing {run_id}...", flush=True)
         try:
-            res = _submit("review", {
+            submission = _submit("review", {
                 "target_run_id": run_id,
                 "by": args.by,
                 "focus": "periodic audit",
                 "scope": "task",
                 "dry_run": False,
-            }, label=run_id)["result"]
-            results.append({"run_id": run_id, **res})
+            }, label=run_id)
+            res = _review_result(submission, run_id)
+            if not res["ok"]:
+                print(f"  Failed: {res['error']}")
+            results.append({**res, "run_id": run_id})
         except Exception as e:
             print(f"  Failed: {e}")
             results.append({"run_id": run_id, "ok": False, "error": str(e)})
@@ -398,8 +408,8 @@ def audit_cmd(args) -> int:
     print("=" * 70)
 
     total = len(results)
-    successful = sum(1 for r in results if r.get("ok"))
-    accepted = sum(1 for r in results if r.get("verdict") == "accept")
+    successful = sum(r["ok"] is True for r in results)
+    accepted = sum(r["ok"] is True and r.get("verdict") == "accept" for r in results)
 
     print(f"Total runs audited: {total}")
     print(f"Reviews completed: {successful} / {total}")
@@ -426,7 +436,7 @@ def audit_cmd(args) -> int:
                     if f.get("severity") in ("critical", "high"):
                         print(f"  [{f['severity'].upper()}] {r['run_id']} - {f.get('file', '?')}:{f.get('line', '?')} - {f['issue']}")
 
-    return 0 if accepted == successful else 1
+    return 0 if accepted == total else 1
 
 
 # ---------------------------------------------------------------------------

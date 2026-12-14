@@ -126,6 +126,7 @@ def status(port: int = DEFAULT_PORT) -> dict:
     info = health_info(port) if up else {}
     return {
         "up": up,
+        "version": info.get("version"),
         "home_mismatch": bool(up) and not same_home(info),
         "remote_home": info.get("home") or "",
         "port": port,

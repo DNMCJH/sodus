@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.parse import unquote
 
 from . import config, ledger
 
@@ -41,6 +42,7 @@ SECTIONS = (
 PENDING_ALIASES = ('未决/风险', '未决与风险', '未决 / 待你拍板', '未决')
 DECISION_LOG_ALIASES = ('决策记录', '决策记录（已定，别重复问）')
 STATUS_ALIASES = ('实时状态', '实时状态（机器段）')
+PATH_ALIASES = ('关键路径', '关键路径与真实状态')
 
 _DECISION_HEADING_RE = re.compile(r'^###\s+(D-\d{3,})\s+(.+?)\s*$', re.M)
 _DECISION_ID_RE = re.compile(r'\bD-(\d{3,})\b')
@@ -999,6 +1001,47 @@ def _console_only_commit(root: Path, recorded: str, console: str) -> bool:
     return changed == [relative]
 
 
+def _key_paths(content: str):
+    """Read explicit local links and path-like code spans in key path sections."""
+    active = False
+    mixed = False
+    fence = ''
+    for line in content.splitlines():
+        if fence:
+            if line.strip().startswith(fence) and not line.strip().strip(fence[0]):
+                fence = ''
+            continue
+        marker = re.match(r'^ {0,3}(`{3,}|~{3,})', line)
+        if marker:
+            fence = marker[1]
+            continue
+        if re.match(r'^#{1,2}\s', line):
+            active = _find_section(line, PATH_ALIASES)[0] is not None
+            mixed = '关键路径与真实状态' in line
+            continue
+        if not active:
+            continue
+        for match in re.finditer(r'`([^`]+)`|\[[^\]]*\]\((<[^>]+>|[^)]+)\)', line):
+            code, link = match.groups()
+            if link:
+                # Resolve local Markdown targets only. Do not probe URLs or shares.
+                target = re.split(r'[?#]', link.strip().strip('<>'), maxsplit=1)[0]
+                rel = unquote(target)
+            else:
+                rel = code.strip()
+                # Mixed status sections contain metrics, commands and model IDs.
+                declared = re.fullmatch(r'\s*(?:(?:[-*+]|\d+\.)\s+)?', line[:match.start()])
+                has_dir = '/' in rel or '\\' in rel
+                if mixed and not declared and not has_dir:
+                    continue
+                standalone = declared and not line[match.end():].strip()
+                if not standalone and not re.search(r'\.[a-zA-Z][\w-]*$|[/\\]$', rel):
+                    continue
+            if not rel or rel.startswith(('//', '\\\\')) or re.match(r'^[a-zA-Z][\w+.-]*:', rel):
+                continue
+            yield rel
+
+
 def check(cwd=None, remote=False):
     data = show(cwd, remote)
     errors = []
@@ -1018,8 +1061,7 @@ def check(cwd=None, remote=False):
     head = git(root, 'rev-parse', 'HEAD')
     if data['head'] != head and not _console_only_commit(root, data['head'], data['path']):
         warnings.append('head_mismatch')
-    section = re.search(r'^## 关键路径\s*\n(.*?)(?=^## |\Z)', data['content'], re.M | re.S)
-    for rel in re.findall(r'`([^`]+)`', section.group(1) if section else ''):
+    for rel in dict.fromkeys(_key_paths(data['content'])):
         if not (root / rel).exists():
             errors.append('path_missing: ' + rel)
     content = data['content']

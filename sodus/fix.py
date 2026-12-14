@@ -116,7 +116,7 @@ def run_fix(
     }
 
     review = latest_review(task["id"], target_run_id)
-    if review_first or not review or review.get("verdict") == "accept":
+    if review_first or not review or review.get("verdict") not in ("revise", "reject"):
         fresh = review_mod.run_review(target_run_id)
         result["forced_review"] = fresh.get("review_run")
         if not fresh.get("ok"):
@@ -227,6 +227,7 @@ def run_fix(
     result["ok"] = bool(
         final
         and final.get("verify", {}).get("ok")
+        and review.get("ok") is True
         and review.get("verdict") == "accept"
         and not final.get("tests_changed")
     )

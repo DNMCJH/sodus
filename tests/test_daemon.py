@@ -47,6 +47,24 @@ def test_start_is_idempotent_when_already_up(monkeypatch):
     assert result["ok"] and result["already"] is True
 
 
+def test_version_drift_is_visible_without_stopping_a_daemon(monkeypatch, capsys):
+    from sodus.cli import build_parser
+    from sodus.cli.commands import system
+
+    monkeypatch.setattr(daemon, 'read_state', lambda: {'pid': 77, 'port': 4199})
+    monkeypatch.setattr(daemon, 'health', lambda port: True)
+    monkeypatch.setattr(daemon, 'health_info', lambda port: {'version': '0.0.1'})
+    args = build_parser().parse_args(['up'])
+    assert args.func(args) == 0
+    output = capsys.readouterr().out
+    assert '0.0.1' in output and daemon.config.VERSION in output and 'sodus down' in output
+    assert system._daemon_version()[0] is False
+    monkeypatch.setattr(daemon, 'health_info', lambda port: {'version': daemon.config.VERSION})
+    assert system._daemon_version()[0] is True
+    monkeypatch.setattr(daemon, 'health', lambda port: False)
+    assert system._daemon_version()[0] is True
+
+
 def test_stop_without_a_record_says_so(tmp_path, monkeypatch):
     monkeypatch.setattr(daemon, "state_path", lambda: tmp_path / "daemon.json")
     monkeypatch.setattr(daemon, "health", lambda port, timeout=1.0: True)
