@@ -27,7 +27,7 @@ def roots() -> list[tuple[Path, str, str]]:
                 sessions = home / "sessions"
                 if sessions.is_dir():
                     out.append((sessions, profile_dir.name, home.name))
-    user = Path.home() / ".codex" / "sessions"
+    user = config.harness_home("codex") / "sessions"
     if user.is_dir():
         out.append((user, "", ""))
     return out

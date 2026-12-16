@@ -2,25 +2,82 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
+from pathlib import Path
+from urllib.parse import quote, urlencode
 
 from ..client import call, watch
 
 
+def _filters(parser):
+    parser.add_argument("--harness", help="filter explicit candidates by CLI family")
+    parser.add_argument("--billing", action="append", help="allow this billing source; repeatable")
+
+
+def _dispatch_args(args):
+    fields = {"candidates": args.candidate}
+    for field in ("harness", "billing", "model", "input_kinds"):
+        value = getattr(args, field, None)
+        if value:
+            fields[field] = value
+    return fields
+
+
+def dispatch_preview(args) -> int:
+    result = call("POST", "/dispatch/preview", _dispatch_args(args))
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    return 0 if result.get("selected") else 1
+
+
 def add(sub) -> None:
+    p = sub.add_parser("dispatch", help="preview an ordered set of routes without starting work")
+    p.add_argument("candidate", nargs="+", metavar="ROUTE")
+    p.add_argument("--model", help="require a matching explicit CLI model")
+    p.add_argument("--input-kind", dest="input_kinds", action="append", help="require native input support, e.g. text")
+    _filters(p)
+    p.set_defaults(func=dispatch_preview)
+
     p = sub.add_parser("task", help="create a task")
     p.add_argument("goal")
+    p.add_argument("--request-id")
     p.add_argument("--accept", default="")
     p.add_argument("--title", default="")
     p.set_defaults(func=task)
 
+    p = sub.add_parser("assess", help="record an external judgment without changing machine checks")
+    p.add_argument("run")
+    p.add_argument("--source", choices=("manual","external"), required=True)
+    p.add_argument("--verdict", choices=("accepted","rejected","inconclusive"), required=True)
+    p.add_argument("--reason", required=True)
+    p.add_argument("--evidence", type=Path, required=True, help="local evidence file, only its SHA-256 is sent")
+    p.add_argument("--request-id", required=True)
+    p.set_defaults(func=assess)
+
+    p = sub.add_parser("revise", help="append an explicit task correction without dispatch")
+    p.add_argument("task")
+    p.add_argument("correction")
+    p.add_argument("--expected-revision", type=int, required=True)
+    p.add_argument("--request-id", required=True)
+    p.add_argument("--accept", help="replace the current acceptance requirements")
+    p.set_defaults(func=revise)
+
     p = sub.add_parser("tasks", help="list tasks")
     p.set_defaults(func=tasks)
 
+    p = sub.add_parser("queue", help="list waiting and active runs or cancel a waiting run")
+    p.add_argument("--cancel", metavar="RUN")
+    p.set_defaults(func=queue_cmd)
+
     p = sub.add_parser("run", help="start (or resume) a run for a task")
+    p.add_argument("--queue",action="store_true",help="persist and return a run ID, wait for capacity in the daemon")
     p.add_argument("task", nargs="?")
+    p.add_argument("--request-id")
+    p.add_argument("--candidate", action="append", help="allow this explicit dispatch route; repeatable")
+    p.add_argument("--expect-dispatch", help="require this preview fingerprint")
+    _filters(p)
     p.add_argument(
         "--continue",
         dest="continue_run",
@@ -95,11 +152,14 @@ def add(sub) -> None:
     p.add_argument("--task", default=None)
     p.set_defaults(func=runs)
 
-    p = sub.add_parser("show", help="raw run record as JSON")
+    p = sub.add_parser("show", help="task context or raw run record as JSON")
+    p.add_argument("--run-id", help="specific work run of the task")
+    p.add_argument("--full-handoff", action="store_true", help="read the complete verified handoff file")
     p.add_argument("run")
     p.set_defaults(func=show)
 
-    p = sub.add_parser("handoff", help="print the handoff a run produced")
+    p = sub.add_parser("handoff", help="print a task or run handoff")
+    p.add_argument("--scope", choices=("run", "task"), default="task")
     p.add_argument("run")
     p.set_defaults(func=handoff)
 
@@ -112,9 +172,49 @@ def task(args) -> int:
     t = call(
         "POST",
         "/tasks",
-        {"goal": args.goal, "acceptance": args.accept, "title": args.title},
+        {"goal": args.goal, "acceptance": args.accept, "title": args.title,
+         **({"request_id": args.request_id} if args.request_id else {})},
     )
     print(t["id"])
+    return 0
+
+
+def _deny_worker() -> None:
+    if os.environ.get("SODUS_ROLE") == "worker" or int(os.environ.get("SODUS_DEPTH", "0")) != 0:
+        raise ValueError("recursion_denied")
+
+
+def assess(args) -> int:
+    _deny_worker()
+    rid = quote(args.run, safe="")
+    run = call("GET", f"/runs/{rid}")
+    tid = quote(run["task_id"], safe="")
+    context = call("GET", f"/tasks/{tid}/context?run_id={rid}")
+    subject = context.get("assessment_subject")
+    if not subject:
+        raise ValueError("no stable assessment subject for this work run")
+    try:
+        with args.evidence.open("rb") as evidence:
+            if not os.fstat(evidence.fileno()).st_size:
+                raise ValueError("empty evidence file")
+            digest = hashlib.file_digest(evidence, "sha256").hexdigest()
+    except OSError as exc:
+        raise ValueError(f"cannot read assessment evidence: {exc}") from exc
+    result = call("POST", f"/runs/{rid}/assessments", dict(
+        source=args.source, verdict=args.verdict, reason=args.reason,
+        evidence_sha256=digest, subject=subject, request_id=args.request_id))
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    return 0
+
+
+def revise(args) -> int:
+    _deny_worker()
+    body = dict(correction=args.correction, expected_revision=args.expected_revision,
+                request_id=args.request_id)
+    if args.accept is not None:
+        body["acceptance"] = args.accept
+    result = call("POST", f"/tasks/{quote(args.task, safe='')}/revisions", body)
+    print(json.dumps(result, indent=2, ensure_ascii=False))
     return 0
 
 
@@ -122,6 +222,16 @@ def tasks(args) -> int:
     for t in call("GET", "/tasks"):
         print(f"{t['id']}  {t['status']:<10} {t['title']}")
     return 0
+
+
+def queue_cmd(args) -> int:
+    if args.cancel:
+        _deny_worker()
+        data = call("POST", "/queue/" + quote(args.cancel,safe="") + "/cancel", {})
+    else:
+        data = call("GET", "/queue")
+    print(json.dumps(data, indent=2, ensure_ascii=False))
+    return int(bool(args.cancel) and not data.get("cancelled"))
 
 
 def run(args) -> int:
@@ -147,6 +257,21 @@ def run(args) -> int:
         "clarify_first": getattr(args, "clarify", False),
     }
 
+    if getattr(args,"queue",False):
+        body["queue"] = True
+    if args.candidate:
+        if route or args.continue_run or args.resume_session or args.profile or args.effort:
+            raise ValueError("candidate dispatch cannot override a route, session or profile")
+        body["dispatch"] = _dispatch_args(args)
+        body["model"] = ""
+        if args.expect_dispatch:
+            body["dispatch"]["expected"] = args.expect_dispatch
+    elif args.expect_dispatch or args.harness or args.billing:
+        raise ValueError("dispatch filters require --candidate")
+    if getattr(args, "request_id", None):
+        body["request_id"] = args.request_id
+        if args.resume_session and not args.task:
+            raise ValueError("--request-id with --resume requires an existing task")
     if args.continue_run:
         # Same conversation, new turn: the previous run row is the only place
         # the vendor session id is recorded, so a killed run that persisted it
@@ -165,8 +290,11 @@ def run(args) -> int:
                 file=sys.stderr,
             )
             return 1
+        if args.task and args.task != previous["task_id"]:
+            raise ValueError("continue_run belongs to another task")
         body.update(
             {
+                "continue_run": args.continue_run,
                 "task_id": previous["task_id"],
                 "route": route
                 or previous.get("route")
@@ -176,8 +304,8 @@ def run(args) -> int:
                 "cwd": args.cwd or previous.get("cwd"),
                 "parent_run_id": previous["id"],
                 "note": args.note or f"继续 {previous['id']} 的会话",
-                "effort": args.effort or previous.get("effort") or "",
-                "model": args.model or previous.get("model") or "",
+                "effort": args.effort,
+                "model": args.model,
                 "session_id": session_id,
                 "session_mode": "resume",
             }
@@ -223,7 +351,7 @@ def run(args) -> int:
 
     r = call("POST", "/runs", body)
     print(f"run {r['id']} ({r.get('route') or body.get('route') or ''})")
-    return watch(r["id"])
+    return 0 if body.get("queue") else watch(r["id"])
 
 
 def runs(args) -> int:
@@ -239,12 +367,34 @@ def runs(args) -> int:
 
 
 def show(args) -> int:
-    print(json.dumps(call("GET", f"/runs/{args.run}"), indent=2, ensure_ascii=False))
+    if args.run.startswith("task-"):
+        path = f"/tasks/{quote(args.run, safe='')}/context"
+        query = {}
+        if args.run_id:
+            query["run_id"] = args.run_id
+        if args.full_handoff:
+            query["full_handoff"] = "1"
+        if query:
+            path += "?" + urlencode(query)
+        result = call("GET", path)
+        if args.full_handoff and (result.get("handoff") or {}).get("truncated"):
+            raise RuntimeError("daemon cannot provide full_handoff")
+        if result.get("context_version") != 1 or result.get("task_id") != args.run:
+            raise RuntimeError("daemon does not support context_version=1")
+    else:
+        if getattr(args, "run_id", None):
+            raise ValueError("--run-id requires a task ID")
+        result = call("GET", f"/runs/{args.run}")
+    print(json.dumps(result, indent=2, ensure_ascii=False))
     return 0
 
 
 def handoff(args) -> int:
-    h = call("GET", f"/runs/{args.run}/handoff")
+    suffix = "?scope=run" if getattr(args, "scope", "task") == "run" else ""
+    h = call("GET", f"/runs/{args.run}/handoff" + suffix)
+    if suffix and h.get("from_run_id") != args.run:
+        print("No exact handoff for this run")
+        return 1
     print(h.get("text") or "(no handoff)")
     return 0
 

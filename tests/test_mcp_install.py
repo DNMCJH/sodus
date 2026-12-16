@@ -10,7 +10,10 @@ from sodus.cli.commands import mcp
 @pytest.fixture
 def home(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, 'home', classmethod(lambda cls: tmp_path))
-    monkeypatch.delenv('XDG_CONFIG_HOME', raising=False)
+    from sodus import config
+    monkeypatch.setattr(config, "HOME", tmp_path / "sodus")
+    for key in ("XDG_CONFIG_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "OPENCODE_CONFIG_DIR"):
+        monkeypatch.delenv(key, raising=False)
     monkeypatch.delenv('OPENCODE_CONFIG', raising=False)
     monkeypatch.setenv('DSH_HOME', str(tmp_path / 'dsh'))
     return tmp_path

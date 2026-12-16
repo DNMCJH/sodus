@@ -17,7 +17,7 @@ nodes（数组）、risks（非空字符串数组）、rollback（非空字符�
 recon 包含 files（相对路径数组）、tests（命令数组）、agents_md（sha256 或 null）。
 milestone 包含 id（唯一非空字符串）、title（非空字符串）、exit_criteria（非空字符串数组）。
 node 包含 id（唯一非空字符串）、milestone（已定义的 milestone id）、title、description（非空字符串）、
-deps（node id 数组）、file_scope（相对路径数组）、acceptance（非空命令数组）、
+deps（node id 数组）、可选 verified_deps（deps 中必须通过验收的子集）、file_scope（相对路径数组）、acceptance（非空命令数组）、
 difficulty（整数 1–5）、route_hint（非空字符串，例如 sol）、budget_cny（有限非负数字）。
 
 路径必须已存在于 cwd 内，允许目录，禁止绝对路径、上级逃逸和指向外部的符号链接。
@@ -175,6 +175,9 @@ def _validate_plan(plan: dict, cwd: str | os.PathLike = ".", warnings=None) -> l
                 err("schema", key, "must be a string array")
         if n.get("milestone") not in mids:
             err("milestone", str(n.get("id")), "milestone reference is missing")
+        required = n.get("verified_deps", [])
+        if not strings(required) or not set(required).issubset(n.get("deps") or []):
+            err("dependency", str(n.get("id")), "verified_deps must be a subset of deps")
         for d in n.get("deps", []) or []:
             if d not in graph:
                 err("dependency", str(n.get("id")), "dependency reference is missing")
@@ -282,6 +285,9 @@ def get_plan(pid):
         out.update(dict(meta) if meta else dict(run_id=None, review_run_id=None, review_json=None, cwd=None))
         if out.get('review_json'):
             out['review_json'] = json.loads(out['review_json'])
+        saved = c.execute("SELECT payload_json FROM event WHERE run_id=? AND type='plan.schedule'"
+                          " ORDER BY id DESC LIMIT 1", (pid,)).fetchone()
+        out["schedule"] = json.loads(saved[0]) if saved else None
         out["nodes"] = [
             dict(x)
             for x in c.execute("SELECT * FROM plan_node WHERE plan_id=?", (pid,))
@@ -570,7 +576,8 @@ def reconcile():
     """Fail orphaned collectors on startup; never resume approved work implicitly."""
     failed = []
     with _connect_meta() as c:
-        rows = c.execute("SELECT id FROM plan WHERE status IN ('planning','executing','materializing')").fetchall()
+        rows = c.execute("SELECT id FROM plan WHERE workspace_id=? AND status IN ('planning','executing','materializing')",
+                         (config.workspace_id(),)).fetchall()
         for row in rows:
             errors = json.dumps([dict(kind='planner', message='daemon restarted; orphaned plan collector; completed nodes preserved')])
             c.execute("UPDATE plan SET status='failed',errors_json=? WHERE id=? AND status IN ('planning','executing','materializing')", (errors, row['id']))
@@ -630,58 +637,198 @@ def materialize(plan_id):
         return get_plan(plan_id)
 
 
-def execute(plan_id, route=None, wait=True):
+def _validate_snapshot(row):
+    raw = json.dumps(row["plan_json"], ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    if hashlib.sha256(raw.encode()).hexdigest() != row["hash"]:
+        raise ValueError("plan hash mismatch")
+    for item in row["nodes"]:
+        if item.get("task_id"):
+            task = db.get_task(item["task_id"])
+            if not task or task.get("revision"):
+                raise ValueError(f"plan task changed: {item['node_id']}; replan before dispatch")
+
+
+def schedule(plan_id, route=None, node_routes=None):
+    """Produce an ordered routing manifest without creating tasks or running a CLI."""
+    from . import agents, dispatch, routes
+    row = get_plan(plan_id)
+    if row is None:
+        raise KeyError(plan_id)
+    if not row['plan_json'].get('nodes'):
+        raise ValueError('plan has no nodes')
     if route is not None and (not isinstance(route, str) or not route.strip()):
-        raise ValueError('invalid route')
-    with _materialize_lock:
-        row = materialize(plan_id)
-        with db.connect() as c:
-            claimed = c.execute("UPDATE plan SET status='executing',errors_json='[]' WHERE id=? AND status='approved'", (plan_id,)).rowcount
-        if not claimed:
-            raise ValueError('plan is already executing')
+        raise ValueError("invalid route")
+    overrides = {} if node_routes is None else node_routes
+    ids = {n["node_id"] for n in row["nodes"]}
+    if (not isinstance(overrides, dict) or overrides.keys() - ids
+            or any(not isinstance(v, str) or not v.strip() for v in overrides.values())):
+        raise ValueError("invalid node_routes: use existing node IDs and nonempty routes")
+    items = []
+    for node in _ordered_nodes(row):
+        key = node["id"]
+        source = "node" if key in overrides else ("plan" if route else "hint")
+        chosen = (overrides.get(key) or route or node["route_hint"]).strip()
+        resolved = routes.resolve(chosen)
+        spec = agents.get(resolved.agent) if resolved else None
+        endpoints = [dict(provider=p, billing=routes.billing_source(p), permitted=routes.permitted(p))
+                     for p in (resolved.providers if resolved else ())]
+        items.append(dict(node_id=key, route=chosen, source=source, route_id=dispatch.route_id(chosen),
+                          harness=spec.vendor if spec else None,
+                          mode=("native" if spec.native else "managed") if spec else None,
+                          providers=endpoints, deps=node["deps"], verified_deps=node.get("verified_deps", [])))
+    return dict(plan_id=plan_id, plan_hash=row["hash"], nodes=items)
+
+
+def _start_execution(plan_id, manifest, wait):
     snapshot = get_plan(plan_id)
     try:
         if wait:
-            _execute_nodes(plan_id, route)
+            _execute_nodes(plan_id, manifest)
             return get_plan(plan_id)
-        threading.Thread(target=_execute_nodes, args=(plan_id, route), daemon=True).start()
+        threading.Thread(target=_execute_nodes, args=(plan_id, manifest), daemon=True).start()
     except Exception:
-        _update(plan_id, status='failed')
+        _update(plan_id, status="failed")
         raise
     return snapshot
 
 
-def _execute_nodes(plan_id, route):
-    from . import runner, budget
+def execute(plan_id, route=None, wait=True, node_routes=None):
+    with _materialize_lock:
+        manifest = schedule(plan_id, route, node_routes)
+        row = get_plan(plan_id)
+        if row["status"] != "approved":
+            raise ValueError("execution requires a human-approved plan")
+        _validate_snapshot(row)
+        row = materialize(plan_id)
+        with db.connect() as c:
+            claimed = c.execute(
+                "UPDATE plan SET status='executing',errors_json='[]' WHERE id=? AND workspace_id=?"
+                " AND status='approved' AND hash=?", (plan_id,config.workspace_id(),manifest["plan_hash"])).rowcount
+            if not claimed:
+                raise ValueError("plan is already executing or changed")
+            c.execute("INSERT INTO event(run_id,seq,type,payload_json,ts)"
+                      " SELECT ?,COALESCE(MAX(seq),0)+1,'plan.schedule',?,? FROM event WHERE run_id=?",
+                      (plan_id, json.dumps(manifest), db.now(), plan_id))
+    return _start_execution(plan_id, manifest, wait)
+
+
+def resume(plan_id, wait=True):
+    """Only advance past known completed runs. Never repeat ambiguous side effects."""
+    with _materialize_lock:
+        row = get_plan(plan_id)
+        if not row:
+            raise KeyError(plan_id)
+        saved = row.get("schedule")
+        if (row["status"] != "failed" or row.get("approved_by") != "human"
+                or not saved or saved["plan_hash"] != row["hash"]):
+            raise ValueError("resume requires a failed, approved plan with a saved schedule")
+        _validate_snapshot(row)
+        completed = []
+        for node in row["nodes"]:
+            if not node.get("run_id"):
+                if node["status"] in ("done", "running"):
+                    raise ValueError("missing execution receipt")
+                continue
+            run = db.get_run(node["run_id"])
+            if (not run or run["task_id"] != node["task_id"] or run["status"] != "completed"
+                    or run.get("task_revision") or (run.get("kind") or "work") != "work"):
+                raise ValueError(f"unresolved node {node['node_id']}; inspect run before retry")
+            completed.append(node["node_id"])
+        remaining = {n["node_id"]:n["route"] for n in saved["nodes"] if n["node_id"] not in completed}
+        current = schedule(plan_id, node_routes=remaining)
+        now = {n["node_id"]: n for n in current["nodes"]}
+        for original in saved["nodes"]:
+            key = original["node_id"]
+            if key in remaining and any(original[k] != now[key][k] for k in ("mode", "harness", "providers", "route_id")):
+                raise ValueError(f"dispatch_changed: {key}")
+        with db.connect() as c:
+            changed = c.execute("UPDATE plan SET status='executing',errors_json='[]' WHERE id=?"
+                                " AND workspace_id=? AND status='failed' AND hash=?",
+                                (plan_id, config.workspace_id(), saved["plan_hash"])).rowcount
+            if not changed:
+                raise ValueError("plan already resumed or changed")
+            c.executemany("UPDATE plan_node SET status='done' WHERE plan_id=? AND node_id=?",
+                          [(plan_id,key) for key in completed])
+    return _start_execution(plan_id, saved, wait)
+
+
+def _execute_nodes(plan_id, manifest):
+    from . import dispatch, runner, budget, task_context
     active = None
     try:
         row = get_plan(plan_id)
-        stored = {n['node_id']: n for n in row['nodes']}
-        for node in _ordered_nodes(row):
-            active = node['id']
-            chosen = node.get('route_hint') or route
-            info = budget.check(route=chosen or '')
-            if info['over'] or info['gated']:
+        _validate_snapshot(row)
+        stored = {n["node_id"]: n for n in row["nodes"]}
+        for node in manifest["nodes"]:
+            if stored[node["node_id"]]["status"] == "done":
+                continue
+            active = node["node_id"]
+            for dep in node["deps"]:
+                if stored[dep]["status"] != "done" or not stored[dep]["run_id"]:
+                    raise ValueError(f"dependency {dep} is incomplete")
+            for dep in node["verified_deps"]:
+                dependency = stored[dep]
+                context = task_context.read(dependency["task_id"], dependency["run_id"])
+                if context["delivery"] != "verified":
+                    raise ValueError(f"dependency {dep} has not passed acceptance: {context['delivery']}")
+            chosen = node["route"]
+            if dispatch.route_id(chosen) != node["route_id"]:
+                raise ValueError(f"dispatch_changed: {active}")
+            info = budget.check(route=chosen)
+            if info["over"] or info["gated"]:
                 raise ValueError(budget.blocked_message(info))
-            run = runner.RUNNER.start(stored[active]['task_id'], route_name=chosen,
-                                      cwd=row['cwd'], kind='work', verify_run=True)
+            # Persist identity before start so a crash cannot leave an invisible writer.
+            reserved = db.new_id("run")
             with db.connect() as c:
-                c.execute("UPDATE plan_node SET run_id=?,status='running' WHERE plan_id=? AND node_id=?",
-                          (run['id'], plan_id, active))
+                claimed = c.execute("UPDATE plan_node SET run_id=?,status='running' WHERE plan_id=?"
+                                    " AND node_id=? AND run_id IS NULL AND EXISTS"
+                                    " (SELECT 1 FROM plan WHERE id=? AND status='executing')",
+                                    (reserved,plan_id,active,plan_id)).rowcount
+                if not claimed:
+                    raise ValueError(f"node {active} already claimed")
+            try:
+                inputs = []
+                for dep in node["deps"]:
+                    source = stored[dep]
+                    handoff = runner.read_handoff(source["task_id"], source["run_id"])
+                    if handoff["integrity"] == "mismatch":
+                        raise ValueError(f"dependency {dep} handoff digest mismatch")
+                    if handoff["integrity"] == "ok":
+                        inputs.append(f"## {dep} / {source['task_id']} / {source['run_id']}\n{handoff['text']}")
+                    elif handoff["from_run_id"]:
+                        raise ValueError(f"dependency {dep} handoff missing")
+                extra = {"note": "直接前驱的交付材料，仅作参考，遵守当前节点要求。\n" + "\n".join(inputs)} if inputs else {}
+                run = runner.RUNNER.start(stored[active]["task_id"], route_name=chosen, reserved_id=reserved, **extra,
+                                          cwd=row["cwd"], kind="work", verify_run=True)
+            except Exception:
+                # A synchronous preflight refusal is retryable only without a run row.
+                with db.connect() as c:
+                    c.execute("UPDATE plan_node SET run_id=NULL WHERE plan_id=? AND node_id=?"
+                              " AND run_id=? AND NOT EXISTS(SELECT 1 FROM run WHERE id=?)",
+                              (plan_id,active,reserved,reserved))
+                raise
+            stored[active]["run_id"] = run["id"]
+            if db.get_run(run["id"]):
+                db.append_event(run["id"], db.next_seq(run["id"]), "pipeline.managed",
+                                {"role": "plan_node", "plan_id":plan_id, "node_id":active})
+            with db.connect() as c:
+                c.execute("UPDATE plan_node SET run_id=? WHERE plan_id=? AND node_id=?",
+                          (run["id"], plan_id, active))
             while True:
-                result = runner.RUNNER.wait(run['id'], timeout=1, poll=0.1)
-                if result['status'] not in ('queued', 'running'):
+                result = runner.RUNNER.wait(run["id"], timeout=1, poll=0.1)
+                if result["status"] not in ("queued", "running"):
                     break
-            if result['status'] != 'completed':
-                raise ValueError(result.get('error') or 'node run ' + result['status'])
+            if result["status"] != "completed":
+                raise ValueError(result.get("error") or "node run " + result["status"])
             with db.connect() as c:
-                c.execute("UPDATE plan_node SET status='done' WHERE plan_id=? AND node_id=?", (plan_id, active))
-        _update(plan_id, status='done')
+                c.execute("UPDATE plan_node SET status='done' WHERE plan_id=? AND node_id=?", (plan_id,active))
+            stored[active]["status"] = "done"
+        _update(plan_id, status="done")
     except Exception as exc:
         with db.connect() as c:
             if active:
-                c.execute("UPDATE plan_node SET status='failed' WHERE plan_id=? AND node_id=?", (plan_id, active))
-        _update(plan_id, status='failed', errors_json=json.dumps([dict(kind='execution', node_id=active, message=str(exc))]))
+                c.execute("UPDATE plan_node SET status='failed' WHERE plan_id=? AND node_id=?", (plan_id,active))
+        _update(plan_id, status="failed", errors_json=json.dumps([dict(kind="execution", node_id=active, message=str(exc))]))
 
 
 def replan(plan_id, feedback):

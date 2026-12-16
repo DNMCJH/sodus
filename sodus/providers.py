@@ -33,6 +33,7 @@ from . import config
 ANTHROPIC = "anthropic"
 OPENAI = "openai"
 DEEPSEEK = "deepseek"
+NATIVE = "native"  # The CLI owns authentication and the model API.
 
 
 @dataclass(frozen=True)
@@ -199,7 +200,14 @@ MINIMAX_MODEL = os.environ.get("SODUS_MINIMAX_MODEL", "MiniMax-M3.1-Flash")
 
 
 def _builtin() -> dict[str, Provider]:
+    protocols = {"codex": OPENAI, "opencode": OPENAI, "claude": ANTHROPIC, "dsh": DEEPSEEK,
+                 "pi": NATIVE, "agy": NATIVE}
+    native = {f"native-{v}": Provider(name=f"native-{v}", protocol=protocols[v],
+                                      key_secret="DEEPSEEK_API_KEY" if v == "dsh" else None,
+                                      note="Explicit user harness profile")
+              for v in config.native_vendors()}
     return {
+        **native,
         # The relay speaks two protocols because it fronts several vendors.
         # Two names, one key: sharing a credential is the interesting fact and
         # it should be visible, not implied by a shared config file.
@@ -250,6 +258,10 @@ def _builtin() -> dict[str, Provider]:
             note="DSH 的官方端点",
         ),
     }
+
+
+def is_native(provider: Provider, vendor: str) -> bool:
+    return provider == _builtin().get(f"native-{vendor}")
 
 
 def path() -> Path:

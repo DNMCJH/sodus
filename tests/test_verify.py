@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from pathlib import Path
 
 from sodus import config, db, verify
 
@@ -75,3 +76,37 @@ def test_test_file_hashes_tracks_relative_paths(tmp_path):
     (tmp_path / "test_root.py").write_text("assert 2\n", encoding="utf-8")
     hashes = verify.test_file_hashes(tmp_path)
     assert set(hashes) == {"tests/test_a.py", "test_root.py"}
+
+
+def test_each_verification_keeps_its_output(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "HOME", tmp_path)
+    task = db.create_task("repeat the same check")
+    tid = task["id"]
+    rid = db.create_run(tid, "codex", str(tmp_path))["id"]
+    for text in ("first result", "second result"):
+        result = dict(cmd=["pytest"], ok=True, exit=0, output=text)
+        verify.persist(rid, tid, "green", result)
+    rows = db.artifacts_for(rid)
+    assert len(rows) == len({row["path"] for row in rows}) == 2
+    assert all(verify._digest(Path(r["path"])) == r["hash"] for r in rows)
+    events = [e for e in db.events_after(rid) if e["type"] == "verify.green"]
+    paths = [Path(e["payload"]["path"]) for e in events]
+    assert [p.read_text(encoding="utf-8").splitlines()[-1] for p in paths] == [
+        "first result", "second result"
+    ]
+
+
+def test_hashes_include_all_tests_and_non_python(tmp_path):
+    d = tmp_path / "tests"
+    d.mkdir()
+    for i in range(60):
+        (d / f"test_{i}.py").write_text("pass")
+    (tmp_path / "logic.test.ts").write_text("test()")
+    (tmp_path / "api_test.go").write_text("test()")
+    assert len(verify.test_file_hashes(tmp_path)) == 62
+
+
+def test_red_does_not_count_an_unrelated_pytest_failure():
+    unrelated = {"ok": False, "exit": 1, "output": "FAILED tests/test_other.py::test_old"}
+    assert not verify.expected_red(unrelated, "pytest", ["tests/test_requested.py"])
+    assert verify.expected_red(unrelated, "pytest", ["tests/test_other.py"])

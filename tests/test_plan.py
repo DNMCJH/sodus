@@ -124,7 +124,7 @@ def test_v5_migration(valid):
                 c.execute(
                     "SELECT value FROM meta WHERE key='schema_version'"
                 ).fetchone()[0]
-                == "8"
+                == "11"
             )
             assert (
                 c.execute("SELECT title FROM task WHERE id='old'").fetchone()[0]
@@ -765,7 +765,8 @@ def test_execute_requires_approved(valid, status):
 
 
 @pytest.mark.parametrize('failure', [None, 'run', 'budget', 'start'])
-def test_execute_dag(executable, monkeypatch, failure):
+@pytest.mark.parametrize("override,expected", [(None,"sol"),("native-codex","native-codex")])
+def test_execute_dag(executable, monkeypatch, failure, override, expected):
     from sodus import runner, budget
     pid, repo = executable
     starts, checks = [], []
@@ -784,11 +785,14 @@ def test_execute_dag(executable, monkeypatch, failure):
         return {'id': 'work-' + str(len(starts))}
     monkeypatch.setattr(runner.RUNNER, 'start', start)
     monkeypatch.setattr(runner.RUNNER, 'wait', lambda *a, **kw: {'status': 'failed' if failure == 'run' else 'completed'})
-    row = plan.execute(pid, route='fallback')
+    row = plan.execute(pid, route=override)
     nodes = {n['node_id']: n for n in row['nodes']}
     assert row['status'] == ('done' if failure is None else 'failed')
     assert len(starts) == (2 if failure is None else 1)
-    assert starts[0][1] == dict(route_name='sol', cwd=str(repo), kind='work', verify_run=True)
+    for _, kwargs in starts:
+        assert kwargs["reserved_id"].startswith("run-")
+        assert kwargs == dict(route_name=expected, cwd=str(repo), kind='work', verify_run=True,
+                              reserved_id=kwargs["reserved_id"])
     if failure is None:
         assert [x[0] for x in starts] == ['test', 'second']
         assert all(n['status'] == 'done' and n['run_id'] for n in nodes.values())
@@ -852,7 +856,7 @@ def test_v7_to_v8_preserves_nodes(valid):
         assert row['nodes'][0]['run_id'] is None
         assert row['plan_json'] == value
         with db.connect() as c:
-            assert c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] == '8'
+            assert c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] == '11'
 
 
 @pytest.mark.parametrize('action,extra,payload', [
@@ -869,3 +873,278 @@ def test_cli_execution_actions(monkeypatch, capsys, action, extra, payload):
     monkeypatch.setattr(client, 'call', call)
     assert main(['plan', action, 'p', *extra]) == 0
     assert calls == [('POST', '/plans/p/' + action, payload)]
+
+
+@pytest.mark.parametrize("result,launches", [("red", 1), ("missing", 1), ("ok", 2), ("stale", 1)])
+def test_verified_dependency_is_not_just_a_successful_process(valid, monkeypatch, result, launches):
+    import hashlib
+    from sodus import budget, runner, verify
+    value, repo = valid
+    child = copy.deepcopy(value["nodes"][0])
+    child.update(id="consumer", deps=["n1"], verified_deps=["n1"])
+    value["nodes"].append(child)
+    pid = plan.import_plan(value, repo)
+    plan._update(pid, status="approved", approved_by="human", approved_at=db.now())
+    monkeypatch.setattr(budget, "check", lambda **kw: dict(over=False, gated=False))
+    seen = []
+    def start(tid, **kwargs):
+        seen.append(tid)
+        row = db.create_run(tid, "fake", str(repo))
+        db.update_run(row["id"], status="completed")
+        f = repo / "example"
+        f.write_bytes(b"one")
+        db.add_artifact(row["id"], tid, "file", str(f), hashlib.sha256(b"one").hexdigest(), "example")
+        cmd = ["python", "-m", "pytest"] if result != "missing" else ["smoke"]
+        ok = result != "red"
+        verify.persist(row["id"], tid, "green" if ok else "red", dict(cmd=cmd, ok=ok, exit=int(not ok)))
+        if result == "stale":
+            f.write_bytes(b"two")
+        return row
+    monkeypatch.setattr(runner.RUNNER, "start", start)
+    row = plan.execute(pid)
+    assert len(seen) == launches
+    assert row["status"] == ("done" if launches == 2 else "failed")
+    if launches == 1:
+        assert next(n for n in row["nodes"] if n["node_id"] == "consumer")["run_id"] is None
+
+
+def test_verified_deps_must_be_dependencies(valid):
+    value, repo = valid
+    value["nodes"][0]["verified_deps"] = ["absent"]
+    assert any(e["kind"] == "dependency" for e in plan.validate_plan(value, repo))
+
+
+def test_plan_route_override_and_per_node_binding(executable,monkeypatch):
+    from sodus import runner, budget
+    pid,repo=executable
+    seen=[]
+    def start(tid,**kw):
+        seen.append(kw["route_name"])
+        return db.create_run(tid,"fake",str(repo),rid=kw.get("reserved_id",""))
+    monkeypatch.setattr(runner.RUNNER,"start",start)
+    monkeypatch.setattr(runner.RUNNER,"wait",lambda *a,**kw:dict(status="completed"))
+    monkeypatch.setattr(budget,"check",lambda **kw:dict(over=False,gated=False))
+    with pytest.raises(ValueError):
+        plan.execute(pid,route="native-codex",node_routes={"typo":"dsh"})
+    assert not seen and not db.list_tasks()
+    schedule=plan.schedule(pid,route="native-codex",node_routes={"n2":"dsh"})
+    assert not db.list_tasks()
+    assert [(r["node_id"],r["route"]) for r in schedule["nodes"]]==[("n1","native-codex"),("n2","dsh")]
+    result=plan.execute(pid,route="native-codex",node_routes={"n2":"dsh"})
+    assert seen==["native-codex","dsh"] and result["status"]=="done"
+    assert result["schedule"]["nodes"]==schedule["nodes"]
+
+
+def test_route_override_never_loses_to_hint(executable,monkeypatch):
+    from sodus import runner,budget
+    pid,_=executable
+    seen=[]
+    def start(tid,**kw):
+        seen.append(kw["route_name"])
+        raise RuntimeError("probe only")
+    monkeypatch.setattr(runner.RUNNER,"start",start)
+    monkeypatch.setattr(budget,"check",lambda **kw:dict(over=False,gated=False))
+    plan.execute(pid,route="native-codex")
+    assert seen==["native-codex"]
+
+
+def test_plan_resume_skips_finished_nodes_and_reuses_assignment(executable, monkeypatch):
+    from sodus import budget,runner
+    pid,repo=executable
+    seen=[]
+    def start(tid,**kw):
+        seen.append(kw["route_name"])
+        row=db.create_run(tid,"stub",str(repo),rid=kw["reserved_id"])
+        db.update_run(row["id"],status="completed")
+        return row
+    monkeypatch.setattr(runner.RUNNER,"start",start)
+    monkeypatch.setattr(budget,"check",lambda **kw:dict(over=False,gated=kw["route"]=="dsh"))
+    first=plan.execute(pid,route="native-codex",node_routes={"n2":"dsh"})
+    assert first["status"]=="failed" and seen==["native-codex"]
+    db._SCHEMA_READY.clear()
+    monkeypatch.setattr(budget,"check",lambda **kw:dict(over=False,gated=False))
+    final=plan.resume(pid)
+    assert final["status"]=="done" and seen==["native-codex","dsh"]
+    assert len(db.list_runs())==2
+    with pytest.raises(ValueError):
+        plan.resume(pid)
+
+
+@pytest.mark.parametrize("outcome", ["completed","running","failed","unknown","changed"])
+def test_interrupted_plan_reconciles_receipt_before_any_repeat(executable,monkeypatch,outcome):
+    from sodus import runner,budget
+    pid,repo=executable
+    monkeypatch.setattr(budget,"check",lambda **kw:dict(over=False,gated=False))
+    with monkeypatch.context() as patch:
+        patch.setattr(plan,"_execute_nodes",lambda *a:None)
+        row=plan.execute(pid,route="dsh")
+    first=next(n for n in row["nodes"] if n["node_id"]=="n1")
+    rid="run-preexisting"
+    if outcome!="unknown":
+        run=db.create_run(first["task_id"],"dsh",str(repo),rid=rid)
+        db.update_run(rid,status="completed" if outcome=="changed" else outcome)
+    with db.connect() as c:
+        c.execute("UPDATE plan_node SET run_id=?,status='running' WHERE plan_id=? AND node_id='n1'",(rid,pid))
+    assert plan.reconcile()==[pid]
+    assert len(db.list_runs())==(0 if outcome=="unknown" else 1)
+    if outcome=="changed":
+        db.revise_task(first["task_id"],dict(correction="new scope",request_id="revision",expected_revision=0))
+    seen=[]
+    def start(tid,**kw):
+        seen.append(tid)
+        record=db.create_run(tid,"dsh",str(repo),rid=kw["reserved_id"])
+        db.update_run(record["id"],status="completed")
+        return record
+    monkeypatch.setattr(runner.RUNNER,"start",start)
+    if outcome=="completed":
+        assert plan.resume(pid)["status"]=="done"
+        assert len(seen)==1 and first["task_id"] not in seen
+    else:
+        with pytest.raises(ValueError):
+            plan.resume(pid)
+        assert not seen
+
+
+def test_plan_drift_requires_fresh_approval_before_any_dispatch(executable,monkeypatch):
+    from sodus import runner
+    pid,repo=executable
+    monkeypatch.setattr(runner.RUNNER,"start",lambda *a,**kw:pytest.fail("dispatched"))
+    with db.connect() as c:
+        c.execute("UPDATE plan SET hash='modified' WHERE id=?",(pid,))
+    with pytest.raises(ValueError,match="hash"):
+        plan.execute(pid)
+    assert not db.list_tasks()
+
+
+def test_dependency_handoff_crosses_task_boundary_without_other_runs(executable, monkeypatch):
+    import hashlib
+    from sodus import runner,budget
+    pid,repo=executable
+    seen=[]
+    def start(tid,**kw):
+        seen.append(kw)
+        r=db.create_run(tid,"stub",str(repo),rid=kw["reserved_id"])
+        db.update_run(r["id"],status="completed")
+        path=config.HOME/"runs"/r["id"]/"handoff.md"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"X"*4500+b"preserve-last-rule")
+        db.add_handoff(tid,r["id"],str(path),hashlib.sha256(path.read_bytes()).hexdigest())
+        other=db.create_run(tid,"other",str(repo))
+        db.update_run(other["id"],status="completed")
+        bad=path.parent.parent/other["id"]/"handoff.md"
+        bad.parent.mkdir()
+        bad.write_bytes(b"unrelated conclusion")
+        db.add_handoff(tid,other["id"],str(bad),hashlib.sha256(bad.read_bytes()).hexdigest())
+        return r
+    monkeypatch.setattr(runner.RUNNER,"start",start)
+    monkeypatch.setattr(budget,"check",lambda **kw:dict(over=False,gated=False))
+    row=plan.execute(pid,route="codex",node_routes={"n2":"dsh"})
+    assert row["status"]=="done" and len(seen)==2
+    assert "preserve-last-rule" in seen[1]["note"]
+    assert "unrelated conclusion" not in seen[1]["note"] and seen[0]["reserved_id"] in seen[1]["note"]
+
+
+def test_resume_rejects_changed_provider_model(executable,monkeypatch):
+    from sodus import budget,providers
+    from dataclasses import replace
+    pid,_=executable
+    monkeypatch.setattr(budget,"check",lambda **kw:dict(over=True,gated=False))
+    assert plan.execute(pid,route="codex")["status"]=="failed"
+    providers.upsert(replace(providers.get("relay-openai"),model="another-model"))
+    with pytest.raises(ValueError,match="dispatch_changed"):
+        plan.resume(pid)
+    assert not db.list_runs()
+
+
+def test_mcp_plan_preview_can_read_but_never_approve(executable,monkeypatch,mcp_http):
+    from sodus import mcp
+    pid,_=executable
+    monkeypatch.delenv("SODUS_ROLE",raising=False)
+    monkeypatch.delenv("SODUS_DEPTH",raising=False)
+    def call(**args):
+        return mcp.call_tool("sodus_plan",{"plan_id":pid,**args})
+    preview=call(action="schedule",route="codex",node_routes={"n2":"dsh"})
+    assert not preview["isError"],preview
+    data=json.loads(preview["content"][0]["text"])
+    assert [x["harness"] for x in data["nodes"]]==["codex","dsh"]
+    assert call(action="approve")["isError"]
+    assert not db.list_tasks()
+    monkeypatch.setenv("SODUS_ROLE","worker")
+    for action in ("execute","resume"):
+        result=call(action=action)
+        assert result["isError"] and "recursion_denied" in str(result)
+    assert not call()["isError"]
+    assert not db.list_runs()
+    monkeypatch.delenv("SODUS_ROLE")
+    with monkeypatch.context() as patch:
+        patch.setattr(plan,"_execute_nodes",lambda *args:None)
+        result=call(action="execute",route="codex",node_routes={"n2":"dsh"})
+    assert not result["isError"],result
+    assert json.loads(result["content"][0]["text"])["status"]=="executing"
+    assert call(action="execute")["isError"]
+    assert plan.reconcile()==[pid]
+    with monkeypatch.context() as patch:
+        patch.setattr(plan,"_execute_nodes",lambda *args:None)
+        result=call(action="resume")
+    assert not result["isError"],result
+    assert json.loads(result["content"][0]["text"])["status"]=="executing"
+
+
+def test_mcp_plan_transfers_full_output_between_two_harness_processes(executable,monkeypatch,mcp_http,tmp_path):
+    """Two offline vendor dialects, real workers, locks, database, HTTP and MCP."""
+    from dataclasses import replace
+    import sys
+    import time
+    from sodus import agents,mcp,task_context
+    pid,repo=executable
+    monkeypatch.delenv("SODUS_ROLE",raising=False)
+    monkeypatch.delenv("SODUS_DEPTH",raising=False)
+    monkeypatch.setattr(config,"load_secrets",lambda:{})
+    homes={}
+    workers={}
+    for vendor in ("codex","claude"):
+        home=tmp_path/vendor
+        home.mkdir()
+        homes[vendor]=dict(native=True,home=str(home))
+        script=tmp_path/(vendor+".py")
+        prelude=("import sys,json,os\ns=sys.stdin.read()\n"
+                 "assert os.environ['SODUS_ROLE']=='worker'\n"
+                 "assert 'ANTHROPIC_AUTH_TOKEN' not in os.environ and 'OPENAI_API_KEY' not in os.environ\n")
+        if vendor=="codex":
+            script.write_text(prelude+
+                "assert os.environ['CODEX_HOME'].endswith('codex')\n"
+                "print(json.dumps(dict(type='thread.started',thread_id='first')))\n"
+                "print(json.dumps(dict(type='item.completed',item=dict(type='agent_message',"
+                "text='a'*4600+'HANDOFF-END-7129'))))\n")
+        else:
+            script.write_text(prelude+
+                "assert os.environ['CLAUDE_CONFIG_DIR'].endswith('claude')\n"
+                "assert 'HANDOFF-END-7129' in s and 'n1 / task-' in s\n"
+                "print(json.dumps(dict(type='system',subtype='init',session_id='second')))\n"
+                "print(json.dumps(dict(type='result',result='received complete payload')))\n")
+        workers["native-"+vendor]=(sys.executable,"-B","-X","utf8",str(script))
+    config.config_path().write_text(json.dumps({"harnesses":homes,
+        "routing":{"allowed_providers":list(workers)}}))
+    get=agents.get
+    def offline(name):
+        spec=get(name)
+        if name in workers:
+            return replace(spec,command=workers[name])
+        return spec
+    monkeypatch.setattr(agents,"get",offline)
+    result=mcp.call_tool("sodus_plan",dict(plan_id=pid,action="execute",route="native-codex",
+                                          node_routes={"n2":"native-claude"}))
+    assert not result["isError"],result
+    deadline=time.monotonic()+20
+    while time.monotonic()<deadline:
+        row=plan.get_plan(pid)
+        if row["status"]!="executing":
+            break
+        time.sleep(.05)
+    assert row["status"]=="done",row.get("errors_json")
+    nodes={n["node_id"]:n for n in row["nodes"]}
+    views=[task_context.read(nodes[key]["task_id"]) for key in ("n1","n2")]
+    assert [v["run"]["route"] for v in views]==["native-codex","native-claude"]
+    assert views[0]["handoff"]["truncated"] and "received complete payload" in views[1]["handoff"]["text"]
+    assert all(v["delivery"]=="unverified" for v in views)
+    assert not db.write_holder(str(repo)) and db.count_runs()==2

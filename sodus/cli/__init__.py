@@ -67,6 +67,8 @@ DEBUG_COMMANDS = (
     "unlock",
     # runs
     "tasks",
+    "revise",
+    "assess",
     "watch",
     "stop",
     "handoff",
@@ -99,6 +101,9 @@ DEBUG_COMMANDS = (
     "observe",
     # evidence: read-only harness fingerprints over run history
     "harness-stats",
+    "capabilities",
+    "dispatch",
+    "queue",
     "replay-episodes",
 )
 
@@ -246,7 +251,7 @@ def main(argv: list[str] | None = None, prog: str | None = None) -> int:
     # happen before any command reads providers or routes. `migrate-home` is
     # exempt: it may be the command that creates ~/.sodus, and ensure_ready
     # would make the target non-empty before the copy runs.
-    if args.cmd != "migrate-home":
+    if args.cmd != "migrate-home" and getattr(args.func, "__name__", "") != "capabilities_cmd":
         from .. import profiles
 
         try:

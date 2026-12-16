@@ -15,6 +15,7 @@ from pathlib import Path
 
 import zstandard
 
+from .. import config
 from . import model
 
 FILENAME = "session.v4.jsonl.zstd"
@@ -24,13 +25,10 @@ def default_root() -> Path:
     env = os.environ.get("DSH_SESSIONS")
     if env:
         return Path(env).expanduser()
-    home = os.environ.get("DSH_HOME")
-    if home:
-        return Path(home).expanduser() / "sessions"
-    return Path.home() / ".dsh" / "sessions"
+    return config.harness_home("dsh") / "sessions"
 
 
-ROOT = default_root()
+ROOT: Path | None = None
 
 
 def _load(path: Path) -> list[dict]:
@@ -104,10 +102,11 @@ def messages(rows: list[dict], include_reasoning: bool = False) -> list[dict]:
 
 
 def files() -> list[tuple[Path, float]]:
-    if not ROOT.exists():
+    root = ROOT or default_root()
+    if not root.exists():
         return []
     out = []
-    for path in ROOT.rglob(FILENAME):
+    for path in root.rglob(FILENAME):
         try:
             out.append((path, path.stat().st_mtime))
         except OSError:

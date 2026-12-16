@@ -423,11 +423,11 @@ def _harness(path: Path) -> str:
         chosen = "codex"
     else:
         chosen = "other"
-        dsh = os.environ.get("DSH_HOME")
-        if dsh:
+        for vendor in ("dsh", "codex"):
             try:
-                path.resolve().relative_to(Path(dsh).expanduser().resolve())
-                chosen = "dsh"
+                path.resolve().relative_to(config.harness_home(vendor, user_home=_user_home()).resolve())
+                chosen = vendor
+                break
             except (ValueError, OSError):
                 pass
     _HARNESS_CACHE[key] = chosen
@@ -457,10 +457,8 @@ def _project_files(root: Path) -> list[Path]:
 
 def _global_files() -> list[Path]:
     home = _user_home()
-    out = [home / ".claude" / "CLAUDE.md", home / ".codex" / "AGENTS.md"]
-    dsh = os.environ.get("DSH_HOME")
-    if dsh:
-        out.append(Path(dsh).expanduser() / "AGENTS.md")
+    out = [config.harness_home(v, user_home=home) / filename for v, filename in (
+        ("claude","CLAUDE.md"), ("codex","AGENTS.md"), ("dsh","AGENTS.md"))]
     out.append(home / ".sodus" / "AGENTS.md")
     return [path for path in out if path.is_file()]
 

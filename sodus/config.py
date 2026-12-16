@@ -256,3 +256,70 @@ def review_timeout() -> float:
         return value if math.isfinite(value) and value > 0 else 900.0
     except (TypeError, ValueError):
         return 900.0
+
+
+HARNESS_VENDORS = ("codex", "claude", "dsh", "opencode", "pi", "agy")
+EXPLICIT_MODEL_VENDORS = ("pi", "agy")
+
+
+def harness_options(vendor: str) -> dict:
+    entries = load_config().get("harnesses", {})
+    opts = entries.get(vendor) if isinstance(entries, dict) else None
+    return opts if isinstance(opts, dict) else {}
+
+
+def harness_model(vendor: str) -> str | None:
+    """New adapters remain in standby until an operator selects an exact model."""
+    if vendor not in EXPLICIT_MODEL_VENDORS:
+        return None
+    value = harness_options(vendor).get("model")
+    if not isinstance(value, str) or not value.strip():
+        return None
+    return value.strip()
+
+
+def native_vendors() -> list[str]:
+    options = load_config().get("harnesses", {})
+    if not isinstance(options, dict):
+        return []
+    return [name for name in HARNESS_VENDORS
+            if isinstance(options.get(name), dict) and options[name].get("native") is True]
+
+
+def harness_home(vendor: str, *, user_home: Path | None = None) -> Path:
+    user = user_home or Path.home()
+    if vendor == "agy":
+        # The CLI uses both .gemini/config and .gemini/antigravity-cli.
+        # It does not expose a verified config-root override.
+        return user / ".gemini"
+    default = {
+        "pi": ("PI_CODING_AGENT_DIR", user / ".pi" / "agent"),
+        "codex": ("CODEX_HOME", user / ".codex"),
+        "claude": ("CLAUDE_CONFIG_DIR", user / ".claude"),
+        "dsh": ("DSH_HOME", user / ".dsh"),
+        "opencode": ("OPENCODE_CONFIG_DIR", Path(os.environ.get("XDG_CONFIG_HOME") or user / ".config") / "opencode"),
+    }
+    key, fallback = default[vendor]
+    raw = harness_options(vendor).get("home") or os.environ.get(key) or fallback
+    if not isinstance(raw, (str, Path)):
+        raise ValueError(f"harnesses.{vendor}.home must be a path")
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        raise ValueError(f"harnesses.{vendor}.home must be absolute")
+    return path
+
+
+def claude_mcp_path() -> Path:
+    if harness_options("claude").get("home") or os.environ.get("CLAUDE_CONFIG_DIR"):
+        return harness_home("claude") / ".claude.json"
+    return Path.home() / ".claude.json"
+
+
+def json_mcp_path(vendor: str) -> Path:
+    if vendor == "pi":
+        return harness_home("pi") / "mcp.json"
+    if vendor == "agy":
+        return harness_home("agy") / "config" / "mcp_config.json"
+    if vendor == "claude":
+        return claude_mcp_path()
+    raise ValueError(f"unknown MCP host: {vendor}")

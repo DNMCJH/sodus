@@ -14,13 +14,14 @@ adding a backend touches neither.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import providers
+from . import config, providers
 
 #: Claude Code's headless contract. MiniMax serves the same stream format, and
 #: so does anything else that implements the Anthropic protocol.
@@ -67,16 +68,29 @@ class AgentSpec:
     #: paid prompt on every attempt. A harness that ignores those files sets
     #: this to False and the runner injects `## 已验证事实` instead.
     reads_memory_files: bool = True
+    native: bool = False
+    input_kinds: tuple[str, ...] = ("text",)
+
+    @property
+    def model_required(self) -> bool:
+        return self.vendor in config.EXPLICIT_MODEL_VENDORS
+
+    @property
+    def supports_effort(self) -> bool:
+        return self.vendor in ("codex", "claude", "pi", "agy")
 
     def accepts_protocol(self, protocol: str) -> bool:
         return protocol in self.accepts
 
 
+def _dsh_command() -> tuple[str, ...]:
+    entry = os.environ.get("SODUS_DSH_BIN") or "dsh"
+    if Path(entry).suffix.lower() in (".js", ".mjs", ".cjs"):
+        return (os.environ.get("SODUS_NODE") or "node", entry, "headless", "--json", "-")
+    return (entry, "headless", "--json", "-")
+
+
 def _specs() -> dict[str, AgentSpec]:
-    dsh_bin = os.environ.get(
-        "SODUS_DSH_BIN",
-        str(Path(r"A:\dsh\node_modules\@deepseek-ai\dsh\lib\bin.js")),
-    )
     return {
         "claude": AgentSpec(
             name="claude",
@@ -103,13 +117,7 @@ def _specs() -> dict[str, AgentSpec]:
         "dsh": AgentSpec(
             name="dsh",
             vendor="dsh",
-            command=(
-                os.environ.get("SODUS_NODE", "node"),
-                dsh_bin,
-                "headless",
-                "--json",
-                "-",
-            ),
+            command=_dsh_command(),
             accepts=(providers.DEEPSEEK,),
             resume_mode="flag",
             fork_mode="",  # no native fork; `branch` seeds a new session instead
@@ -147,15 +155,48 @@ def registry() -> dict[str, AgentSpec]:
     return SPECS
 
 
+def _native_command(vendor: str) -> tuple[str, ...]:
+    if vendor == "pi":
+        return ("pi", "--print", "--mode", "json", "--offline")
+    exe = shutil.which("agy")
+    if not exe and os.name == "nt" and os.environ.get("LOCALAPPDATA"):
+        # An already-running terminal may predate the installer's PATH update.
+        candidate = Path(os.environ["LOCALAPPDATA"]) / "agy" / "bin" / "agy.exe"
+        if candidate.is_file():
+            exe = str(candidate)
+    return (exe or "agy",)
+
+
 def get(name: str) -> AgentSpec | None:
-    return SPECS.get(name)
+    if name in SPECS:
+        return SPECS[name]
+    vendor = name.removeprefix("native-") if name.startswith("native-") else None
+    if not vendor or vendor not in config.native_vendors():
+        return None
+    if vendor in config.EXPLICIT_MODEL_VENDORS:
+        return AgentSpec(name=name, vendor=vendor, command=_native_command(vendor),
+                         accepts=(providers.NATIVE,), resume_mode="flag", native=True)
+    base = SPECS["opencode-glm" if vendor == "opencode" else vendor]
+    command = {
+        "codex": ("codex", "exec", "--json", "--skip-git-repo-check"),
+        "claude": ("claude", "-p", "--output-format", "stream-json", "--verbose"),
+        "dsh": _dsh_command(),
+        "opencode": ("opencode", "run", "--format", "json"),
+    }[vendor]
+    return AgentSpec(name=name, vendor=vendor, command=command, accepts=base.accepts,
+                     resume_mode=base.resume_mode, fork_mode=base.fork_mode, native=True)
 
 
 def unavailable(spec: AgentSpec) -> list[str]:
     """Reasons this CLI cannot run at all, independent of any endpoint."""
     out: list[str] = []
     exe = spec.command[0]
-    if spec.vendor == "dsh":
+    if spec.vendor == "agy" and config.harness_options("agy").get("home"):
+        out.append("agy does not support a custom home")
+    if spec.native and config.harness_options(spec.vendor).get("home"):
+        if not config.harness_home(spec.vendor).is_dir():
+            out.append(f"harnesses.{spec.vendor}.home is not an existing directory")
+    if spec.vendor == "dsh" and spec.command[1] != "headless":
         if not shutil.which(exe):
             out.append(f"command not found: {exe}")
         elif not Path(spec.command[1]).is_file():
@@ -168,6 +209,8 @@ def unavailable(spec: AgentSpec) -> list[str]:
 
 def missing(spec: AgentSpec, provider: providers.Provider, secrets: dict[str, str]) -> list[str]:
     out = unavailable(spec)
+    if spec.model_required and not model_argument(spec, config.harness_model(spec.vendor)):
+        out.append(f"harnesses.{spec.vendor}.model not selected or invalid")
     out.extend(providers.missing(provider, secrets))
     out.extend(name for name in spec.secrets if not secrets.get(name))
     if not spec.accepts_protocol(provider.protocol):
@@ -194,16 +237,26 @@ def build_env(
         value = secrets.get(name)
         if value:
             env[name] = value
+    if spec.native and not providers.is_native(provider, spec.vendor):
+        raise ValueError("native profile cannot use a custom provider")
     env.update(providers.env(provider, secrets))
     if "ANTHROPIC_AUTH_TOKEN" in env:
         # Claude Code prefers x-api-key when an Anthropic key is inherited;
         # that would quietly outrank the token the provider just supplied.
         env.pop("ANTHROPIC_API_KEY", None)
-    if home is not None:
+    if spec.native and spec.vendor != "agy":
+        key = {"claude": "CLAUDE_CONFIG_DIR", "codex": "CODEX_HOME", "pi": "PI_CODING_AGENT_DIR",
+               "dsh": "DSH_HOME", "opencode": "OPENCODE_CONFIG_DIR"}[spec.vendor]
+        if spec.vendor != "claude" or config.harness_options("claude").get("home") or os.environ.get(key):
+            env[key] = str(config.harness_home(spec.vendor))
+    elif home is not None:
         if spec.vendor == "claude":
             env["CLAUDE_CONFIG_DIR"] = str(home)
         elif spec.vendor == "codex":
             env["CODEX_HOME"] = str(home)
+    # A nested Sodus MCP must point to the same data directory and workspace.
+    env["SODUS_HOME"] = str(config.HOME.resolve())
+    env["SODUS_WORKSPACE"] = config.workspace_id()
     env["SODUS_RUN"] = "1"
     env["SODUS_ROLE"] = "worker"
     try:
@@ -212,6 +265,29 @@ def build_env(
         depth = 0
     env["SODUS_DEPTH"] = str(depth + 1)
     return env
+
+
+def model_argument(spec: AgentSpec, requested: str | None) -> str | None:
+    if spec.model_required:
+        if not isinstance(requested, str) or not requested or requested.startswith("-"):
+            return None
+        if spec.vendor == "pi":
+            # Pi accepts fuzzy names. Only send provider-qualified IDs.
+            if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.:/+-]+", requested):
+                return None
+        elif any(not ch.isprintable() for ch in requested):
+            return None
+        return requested
+    if requested and (spec.vendor in ("codex", "claude") or
+                      (spec.vendor == "opencode" and "/" in requested)):
+        return requested
+    return None
+
+
+def stdin_message(spec: AgentSpec, prompt: str) -> str:
+    if spec.vendor == "agy":
+        return json.dumps({"event":"user","message":{"content":prompt}}, ensure_ascii=False) + "\n"
+    return prompt
 
 
 def argv(
@@ -233,7 +309,24 @@ def argv(
     others read it from stdin and would see a stray argument.
     """
     cmd = list(spec.command)
-    if readonly and spec.vendor == "codex":
+    if spec.model_required:
+        configured = config.harness_model(spec.vendor)
+        if not model_argument(spec, configured) or (model and configured != model):
+            raise ValueError(f"{spec.vendor} model is unset or changed")
+        model = configured
+    if spec.vendor == "agy":
+        cmd += ["--input-format","stream-json","--output-format","stream-json",
+                "--sandbox","--disable-slash-commands"]
+    if spec.native and readonly:
+        if spec.vendor == "pi":
+            cmd += ["--no-extensions", "--no-mcp", "--tools", "read,grep,find,ls"]
+        elif spec.vendor == "agy":
+            cmd += ["--mode", "plan"]
+        elif spec.vendor == "claude":
+            cmd += ["--permission-mode", "plan"]
+        elif spec.vendor == "codex":
+            cmd += ["--sandbox", "read-only"]
+    elif readonly and spec.vendor == "codex":
         # Codex's sandbox helper (read-only or workspace-write) is cancelled on this
         # Windows host (ShellExecuteExW 1223), so the run cannot execute shell at all.
         # Plan/review isolation is provided by the temporary worktree cwd; the prompt
@@ -241,21 +334,20 @@ def argv(
         pass
     elif readonly and spec.vendor == "claude":
         cmd[cmd.index("--permission-mode") + 1] = "plan"
-    chosen = model or provider.model
+    chosen = model_argument(spec, model or provider.model)
     if chosen:
         if spec.vendor == "codex":
             cmd += ["-c", f'model="{chosen}"']
-        elif spec.vendor == "claude":
+        elif spec.vendor in ("claude", "pi", "agy"):
             cmd += ["--model", chosen]
         elif spec.vendor == "opencode":
-            # `-m` is `provider/model` in opencode's own namespace. The relay's
-            # OpenAI face names `gpt-6.1-sol`, which is not one of them, so only
-            # a qualified name is passed on rather than an invalid flag.
-            if "/" in chosen:
-                cmd += ["-m", chosen]
-        # dsh has no per-run model flag; the run record still keeps the intent.
+            cmd += ["-m", chosen]
     if effort:
-        if spec.vendor == "claude":
+        if spec.model_required and not re.fullmatch(r"[a-z]+",effort):
+            raise ValueError("invalid effort")
+        if spec.vendor == "pi":
+            cmd += ["--thinking", effort]
+        elif spec.vendor in ("claude", "agy"):
             cmd += ["--effort", effort]
         elif spec.vendor == "codex":
             cmd += ["-c", f'model_reasoning_effort="{effort}"']
@@ -295,6 +387,10 @@ def _with_session(cmd: list[str], spec: AgentSpec, session_id: str, mode: str) -
         raise ValueError(f"{spec.vendor} has no native fork; seed a new session instead")
     if not spec.resume_mode:
         raise ValueError(f"{spec.vendor} cannot continue a session")
+    if spec.vendor in ("pi","agy"):
+        if mode != "resume" or not re.fullmatch(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}", session_id):
+            raise ValueError("full native session UUID required")
+        return [*cmd, "--session" if spec.vendor == "pi" else "--conversation", session_id]
     if spec.vendor == "dsh":
         # dsh reads the prompt from "-", so the flag must come before it
         return cmd[:-1] + ["--session-id", session_id, cmd[-1]]
@@ -305,7 +401,10 @@ def _with_session(cmd: list[str], spec: AgentSpec, session_id: str, mode: str) -
         return out
     if spec.vendor == "codex":
         verb = "fork" if mode == "fork" else "resume"
-        # `codex exec resume <id> [flags]` — the subcommand sits right after exec
+        # Sandbox belongs to exec, not the resume/fork subcommand.
+        if "--sandbox" in cmd:
+            pos = cmd.index("--sandbox")
+            return [*cmd[:2], *cmd[pos:pos+2], verb, session_id, *cmd[2:pos], *cmd[pos+2:]]
         return [*cmd[:2], verb, session_id, *cmd[2:]]
     if spec.vendor == "opencode":
         # `opencode run -s <id> [--fork] "<prompt>"`; the prompt is appended

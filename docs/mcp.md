@@ -19,11 +19,17 @@ python -m sodus mcp        # 或装好之后：sodus mcp
 
 | 工具 | 参数 | 返回 |
 |---|---|---|
-| `sodus_ask`（别名 `sodus_ask`） | `request_id`、`text`（必填），`cwd`、`route`、`follow_up_of`（可选） | `POST /ask` 的 JSON（新建 202，幂等重试 200） |
-| `sodus_ask_status`（别名 `sodus_ask_status`） | `id` | `GET /ask/{id}` 的 JSON；过期 410 错误原文 |
-| `sodus_task_create` | `title`、`description`、`acceptance`（可选） | `task_id` + 任务记录 |
-| `sodus_run` | `task_id`、`route`（默认 claude）、`cwd`（默认进程 cwd）、`wait`（默认 false） | `run_id`、状态；`wait=true` 阻塞到结束 |
-| `sodus_run_status` | `run_id` | 状态、成本/币种/计价依据、`verify`（ok/red/none） |
+| `sodus_ask` | `request_id`、`text`（必填），`cwd`、`route`、`follow_up_of`（可选） | `POST /ask` 的 JSON（新建 202，幂等重试 200） |
+| `sodus_ask_status` | `id` | `GET /ask/{id}` 的 JSON；过期 410 错误原文 |
+| `sodus_task_create` | `title`、`description` 必填，可选 `acceptance`、`request_id` | `task_id` + 任务记录 |
+| `sodus_dispatch_preview` | `candidates` 必填，可选 `harness`、`model`、`billing` | 预览匹配结果、实际提供方和拒绝理由，不派工 |
+| `sodus_plan` | `plan_id` 必填，`action` 默认 `status`，可选 `schedule`、`execute`、`resume` | 查状态、预览分配，或明确推进已有且已批准的计划 |
+| `sodus_capabilities` | 可选 `route` 或 `run_id`，两者互斥 | 路由配置预览或指定工作执行的观测证据 |
+| `sodus_task_revise` | `task_id`、`expected_revision`、`correction`、`request_id`，可选 `acceptance` | 追加更正，显式提供验收要求时替换，返回新修订或首次写入回执 |
+| `sodus_task_context` | `task_id` 必填，可选 `run_id`、`full_handoff` | 只读目标、工作执行、检查与证据，返回 `context_version=1` |
+| `sodus_run` | `task_id`、可选 `request_id`、`route`（默认由服务决定）、`cwd`、`wait`（默认 false）、`continue_run`、`session_mode`、`note`、`dispatch`、`queue` | `run_id`、状态；`wait=true` 阻塞到结束 |
+| `sodus_queue` | 默认 `action=list`，取消使用 `action=cancel` 和 `run_id` | 活动和等待项、资源限额、排队时长、阻塞原因，或取消结果 |
+| `sodus_run_status` | `run_id` | 状态、成本/币种/计价依据、`verify`（ok/red/none）与 `delivery`（当前交付判断） |
 | `sodus_proposals` | 无 | 未处理的提案（分支、stat、文件） |
 | `sodus_cost_today` | 无 | 今日（本地 0 点起）按 agent 分组的成本 |
 | `sodus_memory_remember` | `text`、`source`（可选） | daemon 写入项目 AGENTS.md 的事实，重复不追加 |
@@ -31,8 +37,9 @@ python -m sodus mcp        # 或装好之后：sodus mcp
 | `sodus_handoff_show` | `cwd`（可选） | 只读项目控制台：path/project_root/exists/snapshot_at/head/content |
 | `sodus_handoff_list` | 无 | 只读已知项目元数据，无正文 |
 | `sodus_handoff_check` | `cwd`（可选） | 只读校验：ok/errors 与元数据 |
+| `sodus_handoff_decisions` | `cwd`、`all`、`status` | 已知项目的待决事项 |
 
-当前共 14 个工具名（含 ask 别名）。handoff 工具仅通过带 token 的 daemon HTTP GET
+当前共 19 个工具名。handoff 工具仅通过带 token 的 daemon HTTP GET
 读取当前项目或 task/run 已知项目，不提供 init/append/sync 写工具；更新由人显式运行
 本地 `sodus handoff` CLI。check 的校验失败表现为 `ok: false`，越界/鉴权失败为工具错误。
 
@@ -42,17 +49,56 @@ python -m sodus mcp        # 或装好之后：sodus mcp
 `wait=true` 最多等 `SODUS_MCP_WAIT` 秒（默认 600），超时返回当前状态并带
 `wait_timed_out: true` —— 别把"等到了超时"读成"跑完了"。
 
+## 持久排队
+
+`sodus_run` 显式传 `queue=true` 时，后台可在当前客户端退出后继续等待资源。建议同时传唯一 `request_id`，重试同一次提交时保留它。旧服务必须先升级到支持 `queue` 的版本。客户端的 `wait=true` 只控制轮询。未传 `queue` 时不自动排队。
+
+`sodus_run_status` 和 `sodus_task_context` 在 `scheduling` 中提供领取阶段、等待秒数、Harness、当前提供方和上一次阻塞原因。新工具 `sodus_queue` 的查询对应 `GET /queue`，取消对应 `POST /queue/{id}/cancel`。取消和领取互斥。取消时若任务已取得名额，返回 `cancelled=false`。工作进程不能通过此接口取消任务。见 [排队与恢复](cli.md#排队与恢复)。
+
+## 连接与后台恢复
+
+[Pi 的 MCP 配置](https://docs.pi.dev/latest/mcp) 写入 `~/.pi/agent/mcp.json`，也可使用自定义 Pi 目录。[Antigravity CLI 的全局 MCP 配置](https://antigravity.google/docs/cli/mcp/) 写入 `~/.gemini/config/mcp_config.json`。分别用 `pi mcp list` 和 `agy mcp list` 验证宿主读取。MCP 服务已启用只表示宿主可以找到工具，不能据此确认模型已登录。
+
+可选 `daemon.restart_on_mcp=true`。新 MCP 进程首次请求或后续请求发现默认端口失联时，先确认有本机服务记录且旧 PID 已退出，再串行拉起后台。工作进程不负责恢复。显式 `sodus down` 清除记录后需手动 `sodus up`。未启用时沿用原来的离线提示。该设置不注册系统启动项，不改变任务恢复选项，也不重发已提交的写请求。
+
+## 调度前先检查
+
+`sodus_dispatch_preview` 接受候选路由数组。可选 `input_kinds` 只做能力筛选。当前仅支持 `["text"]`，例如请求视频会收到 `unsupported_input`。任务与派工接口拒绝尚不支持的附件字段，不传输媒体内容。名单外的入口不参与选择。符合当前通道限制、有本地启动条件且预算可用的入口中，本地与已确认套餐用量优先，同级按输入顺序。无可用项时返回 `selected=null`。预览不验证真实账号权限和剩余额度。跨客户端先确认 daemon 的 `/health` 包含 `dispatch` 和 `plan_schedule`。
+
+```json
+{"candidates":["native-codex","dsh"],"harness":"codex"}
+```
+
+派工时将原条件放进 `sodus_run.dispatch`。可以把预览的 `selected.fingerprint` 作为 `dispatch.expected`。单次派工固定选中的提供方。调用者不得同时指定其他路由或原生会话。重复提交使用同一个 `request_id`。用 `sodus_task_context` 对照 `dispatch`、`attempts`、`delivery`。Codex 会话回放中的 `receipt.context_model` 来源为原生上下文，`receipt.plan_type` 保留宿主返回的原值，均不能证明实际扣款。工具声明和调用记录分别展示。
+
+`sodus_plan` 的 `schedule` 与 `execute` 支持 `route` 和 `node_routes`，例如 `{"plan_id":"plan-…","action":"schedule","route":"native-codex","node_routes":{"check":"dsh"}}`。状态查询默认只读，执行与恢复返回异步结果，继续用同一 ID 查询。恢复使用原分配。MCP 不提供计划批准操作。旧客户端若未发现新增工具，需要重新加载 MCP 连接。
+
+## 跨客户端接手
+
+1. `sodus_task_create` 提交目标、用户修正与验收要求。只记录显式提供的内容。
+2. 在另一个客户端用 `sodus_task_context` 查询 `task_id`。若已有工作执行，默认跳过审查子运行。带 `run_id` 时只取指定任务内的工作执行。查询不会写报告、重新派发或续写原生会话。
+3. 按需要用现有工具完成下一步。只有明确发起工作才调用 `sodus_run`。省略路由时新版使用服务配置，旧行为可用 `route=claude` 显式保留。
+
+补充约束时先读 `task.revision`，用 `sodus_task_revise` 追加。冲突后重读。修订会进入新执行和原生续接的提示。旧执行的 `task_revision` 与当前不符时 `delivery=stale`。需要交接尾部时显式设置 `full_handoff=true`。外部验收用本地 [CLI](cli.md#修订与外部验收) 提交，MCP 仅展示判断。
+
+只传 `task_id` 开新会话。传同任务的 `continue_run` 和 `note` 续接原生会话，目录、路由、提供方和配置沿用原执行。默认 `session_mode=resume`，支持原生分叉的适配器也可选 `fork`。查看 `attempts[].continuation` 判断会话是否得到确认。会话丢失或回执冲突时停止，不自动改走另一条路。
+
+重复请求可使用 `request_id`。服务按工作区、操作类型和编号持久去重。返回 `request_id_conflict` 表示同键不同内容，`request_failed` 表示首次启动已拒绝，`request_pending` 表示尚无可核实的执行记录。保留原请求号先核对，勿将超时等同于失败。旧服务缺少 `request_id` 能力时客户端会拒绝带编号的写请求，缺少 `context_version` 时拒绝把普通任务行当作完整接力。
+
+`delivery=verified` 只针对记录的输入和匹配的验收命令。自然语言要求、缺少材料、证据过期或执行中的检查不能自动标成通过。执行中按时间发现超过 50 份文件会标记 `artifacts_truncated`，存在其他写入者或清单不完整时保留为未验收。费用和实际型号看 `attempts`，其中 `requested_model`、`sent_model`、`reported_model` 分列请求、CLI 参数与回执。没有回执时不推断实际型号。
+
 ## 一条命令安装宿主配置
 
 ```powershell
 sodus mcp install --host codex,claude,dsh,opencode
+sodus mcp install --host pi,agy
 sodus mcp install --check
 sodus mcp install --uninstall --host claude
 ```
 
-安装会备份配置为 `.bak-<timestamp>`，重复执行不会产生 diff；`--dry-run` 只预览。DSH 默认读取 `DSH_HOME`，也可用 `--dsh-home` 指定；未设置时提示“跳过 DSH”。DSH YAML 编辑需要 PyYAML（`python -m pip install PyYAML`），缺少时明确报错且不写配置。
+安装会备份配置为 `.bak-<timestamp>`，重复执行不会产生 diff；`--dry-run` 只预览。DSH 依次查找 `--dsh-home`、配置中的 `home`、`DSH_HOME` 和已存在的 `~/.dsh`。未找到时提示跳过。DSH YAML 编辑需要 PyYAML（`python -m pip install PyYAML`），缺少时明确报错且不写配置。
 
-默认检查全部宿主；`--check` 输出 `configured/missing/drift`，仅全齐时退出 0，否则退出 1。Codex 写 `~/.codex/config.toml` 的 `[mcp_servers.sodus]`，Claude 写 `~/.claude.json` 的 `mcpServers.sodus`，DSH 写 `$DSH_HOME/cordis.patch.yml` 的 insert 项；启动命令为绝对路径 `A:\Anaconda\python.exe`，参数为 `["-m", "sodus", "mcp"]`。请先安装本项目（`python -m pip install -e .`），再重启宿主。
+默认检查原有四个宿主，另加配置中已启用原生入口的 Pi 和 Antigravity。未配置目录的 DSH 可能跳过。`--check` 输出 `configured/missing/drift`，已检查的宿主全部匹配时退出 0，发现缺失或漂移时退出 1。Codex 写 `~/.codex/config.toml` 的 `[mcp_servers.sodus]`，Claude 写 `~/.claude.json` 的 `mcpServers.sodus`，DSH 写 `$DSH_HOME/cordis.patch.yml` 的 insert 项；启动命令为当前 Python 解释器的绝对路径（Windows 优先用同目录的 `pythonw.exe`），参数为 `["-m", "sodus", "mcp"]`。请先安装本项目（`python -m pip install -e .`），再重启宿主。
 
 ## 接进 Claude Code
 
@@ -125,7 +171,7 @@ stdout 会是三行 JSON（通知没有回复）；stderr 会有 `sodus mcp: rea
 `sodus_ask` 设置 `origin=mcp`，将进程 `SODUS_DEPTH`（默认 0）作为
 `X-Sodus-Depth` 转发；使用 CLI 同一 localhost 地址与 Bearer token。
 `SODUS_ROLE=worker` 或 `SODUS_DEPTH>=1` 时，`sodus_ask`、`sodus_ask`、
-`sodus_run`、`sodus_task_create` 在进程内返回 `isError=true`、`recursion_denied`，
+`sodus_run`、`sodus_task_create`、`sodus_task_revise` 在进程内返回 `isError=true`、`recursion_denied`，
 不会创建任务或发送 HTTP。状态查询仍可使用；不提供会话推送或写回。
 HTTP 仍兜底拒绝 depth>=1；直接 HTTP 故意省略深度头的 worker 是已知限制。
 

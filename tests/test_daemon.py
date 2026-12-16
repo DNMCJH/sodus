@@ -109,3 +109,34 @@ def test_up_refuses_a_foreign_daemon(monkeypatch):
     result = daemon.start()
     assert result["ok"] is False
     assert "different state directory" in result["error"]
+
+
+def test_windows_pid_comparison_survives_localized_output(monkeypatch):
+    import os
+    import subprocess
+    import pytest
+
+    if os.name != "nt":
+        pytest.skip("Windows tasklist")
+    proc = subprocess.CompletedProcess([], 0, stdout="信息: 没有运行的任务".encode("gbk"))
+    monkeypatch.setattr(daemon.subprocess, "run", lambda *a, **k: proc)
+    assert not daemon.alive(122)
+    proc.stdout = b'"name122","123","Console","1","122 K"'
+    assert not daemon.alive(122)
+    assert daemon.alive(123)
+    proc.returncode = 1
+    assert daemon.alive(122)
+
+
+def test_stop_never_signals_a_reused_pid_or_foreign_daemon(monkeypatch):
+    import pytest
+    monkeypatch.setattr(daemon,"read_state",lambda:dict(pid=7777,port=9999))
+    monkeypatch.setattr(daemon,"alive",lambda pid:True)
+    monkeypatch.setattr(daemon,"health",lambda port:False)
+    monkeypatch.setattr(daemon,"clear_state",lambda:pytest.fail("lost unresolved state"))
+    monkeypatch.setattr(daemon.subprocess,"run",lambda *a,**kw:pytest.fail("unverified signal"))
+    monkeypatch.setattr(daemon.os,"kill",lambda *a,**kw:pytest.fail("unverified signal"))
+    for info in ({},{"pid":7778,"home":daemon.config.home_id()},{"pid":7777,"home":"elsewhere"}):
+        monkeypatch.setattr(daemon,"health_info",lambda port:info)
+        result=daemon.stop(port=9999)
+        assert not result["ok"] and not result["stopped"]

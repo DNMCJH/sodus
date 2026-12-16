@@ -43,6 +43,8 @@ def test_reconcile_marks_orphan_failed_with_event(tmp_path, monkeypatch):
     run = db.create_run(task["id"], "dsh", str(tmp_path))
     db.update_run(run["id"], status="running", started_at=time.time() - 5000)
 
+    monkeypatch.setattr(runner.daemon, "alive", lambda pid: False)
+    db.update_run(run["id"], owner_pid=999999)
     fixed = runner.RUNNER.reconcile(900)
     assert [r["id"] for r in fixed] == [run["id"]]
     after = db.get_run(run["id"])

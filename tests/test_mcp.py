@@ -14,8 +14,14 @@ EXPECTED_TOOLS = {
     "sodus_handoff_show", "sodus_handoff_list", "sodus_handoff_check", "sodus_handoff_decisions",
     "sodus_ask", "sodus_ask_status",
     "sodus_task_create",
+    "sodus_task_context",
+    "sodus_task_revise",
+    "sodus_capabilities",
+    "sodus_dispatch_preview",
+    "sodus_plan",
     "sodus_run",
     "sodus_run_status",
+    "sodus_queue",
     "sodus_proposals",
     "sodus_cost_today",
     "sodus_memory_remember",
@@ -99,7 +105,7 @@ def test_tools_list_returns_every_tool(home):
     reply = call("tools/list")
     tools = reply["result"]["tools"]
     assert {item["name"] for item in tools} == EXPECTED_TOOLS
-    assert len(tools) == 13
+    assert len(tools) == 19
 
 
 def test_every_tool_has_an_object_input_schema(home):
@@ -113,6 +119,8 @@ def test_every_tool_has_an_object_input_schema(home):
     required = {item["name"]: set(item["inputSchema"]["required"]) for item in tools}
     assert required["sodus_task_create"] == {"title", "description"}
     assert required["sodus_run"] == {"task_id"}
+    assert required["sodus_task_revise"] == {"task_id", "expected_revision", "request_id", "correction"}
+    assert required["sodus_task_context"] == {"task_id"}
     assert required["sodus_run_status"] == {"run_id"}
 
 
@@ -420,3 +428,22 @@ def test_daemon_unavailable_has_start_hint(monkeypatch):
     result = tool('sodus_cost_today')
     assert result['result']['isError']
     assert 'sodus up' in result['text']
+
+
+@pytest.mark.parametrize("default,provided,expected", [
+    ("sol", None, "sol"), ("sol", "claude", "claude"), ("", None, "claude"),
+])
+def test_run_route_defaults_owned_by_daemon(home, monkeypatch, default, provided, expected):
+    from sodus import runner
+    (config.HOME / "config.json").write_text(json.dumps({"routing": {"default": default}}))
+    task = db.create_task("minimal work")
+    seen = []
+    def start(**kwargs):
+        seen.append(kwargs["route_name"])
+        return db.create_run(task["id"], "stub", str(home))
+    monkeypatch.setattr(runner.RUNNER, "start", start)
+    params = {"task_id": task["id"], "cwd": str(home)}
+    if provided:
+        params["route"] = provided
+    assert not tool("sodus_run", params)["result"]["isError"]
+    assert seen == [expected]

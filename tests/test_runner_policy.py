@@ -181,8 +181,9 @@ def test_an_explicit_route_is_recorded_as_the_operators_choice(home, stub, tmp_p
     assert payload["chosen_by"] == "operator"
     assert payload["chosen_route"] == "codex"
     assert payload["requested_route"] == "codex"
-    # The assessment is context, not authority: policy would have said dsh.
-    assert payload["recommend"]["route"] == "dsh"
+    # An explicit run must not compute an unrelated recommendation.
+    assert payload["recommend"] == {"skipped": "explicit_route"}
+    assert payload["scoring"] == {}
     assert not any(e["type"] == "policy.fallback" for e in db.events_after(run["id"]))
 
 
@@ -228,3 +229,34 @@ def test_runner_passes_readonly_to_attempt(home, stub, tmp_path, monkeypatch):
     run = runner.RUNNER.start(task['id'], 'codex', cwd=str(tmp_path), readonly=True, kind='plan')
     assert runner.RUNNER.wait(run['id'], timeout=10)['status'] == 'completed'
     assert seen == [True]
+
+
+def test_explicit_route_skips_ranking_and_keeps_effort(home, stub, tmp_path, monkeypatch):
+    ranked = []
+    def rank(*a):
+        ranked.append(True)
+        return {"route": "dsh", "effort": "low"}
+    monkeypatch.setattr(runner.policy, "recommend", rank)
+    monkeypatch.setattr(routes, "resolve_for_run", lambda name: routes.Route(name, "fake", ("p0",), effort="high"))
+    result = _run(tmp_path, goal="Fix one typo", route="codex")
+    assert result["effort"] == "high"
+    assert ranked == []
+
+
+@pytest.mark.parametrize("name", ["auto", "codex"])
+def test_required_review_cannot_be_lost(home, stub, tmp_path, monkeypatch, name):
+    def fail(*args, **kwargs):
+        raise RuntimeError("planner down")
+    monkeypatch.setattr(runner.coordinator, "plan", fail)
+    tid = db.create_task("work")["id"]
+    with pytest.raises(RuntimeError, match="review"):
+        runner.RUNNER.start(tid, name, cwd=str(tmp_path), force_review=True)
+    assert not db.list_runs(tid)
+
+
+def test_model_family_not_cli_family(monkeypatch):
+    choices = {"gem": routes.Route("gem", "codex", ("a",), "gemini-4-neon"),
+               "m4": routes.Route("m4", "claude", ("b",), "MiniMax-M4")}
+    monkeypatch.setattr(routes, "resolve", choices.get)
+    assert runner.coordinator._family("gem") == "gemini"
+    assert runner.coordinator._family("m4") == "minimax"

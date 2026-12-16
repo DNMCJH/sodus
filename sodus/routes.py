@@ -149,6 +149,8 @@ def resolve(name: str) -> Route | None:
     same-named built-in route, so the fallback only matters for a new agent
     whose route has not been written yet.
     """
+    if name.startswith("native-") and name[7:] in config.native_vendors():
+        return Route(name, name, (name,), model=config.harness_model(name[7:]))
     table = load()
     if name in table:
         return table[name]
@@ -170,10 +172,16 @@ def problems(route: Route) -> list[str]:
         return out
     primary = table.get(route.primary)
     for name in route.providers:
+        if spec and spec.native and (name != spec.name or route.name != spec.name):
+            out.append("native profiles require their own explicit route")
+        if name.startswith("native-") and (not spec or not spec.native):
+            out.append("native provider requires an enabled native profile")
         provider = table.get(name)
         if provider is None:
             out.append(f"unknown provider: {name}")
             continue
+        if spec and spec.native and not providers.is_native(provider, spec.vendor):
+            out.append("native profile cannot use a custom provider")
         if spec is not None and not spec.accepts_protocol(provider.protocol):
             out.append(f"{spec.name} cannot speak {provider.protocol} ({name})")
         if primary is not None and provider.protocol != primary.protocol:
@@ -190,6 +198,51 @@ def resolve_for_run(name: str) -> Route:
         known = ", ".join(sorted(load()))
         raise ValueError(f"unknown route: {name} (known: {known})")
     return route
+
+
+def billing_source(provider: str) -> str:
+    """Operator declaration, never inferred from the CLI name or token cost."""
+    policy = config.load_config().get("routing") or {}
+    mapping = policy.get("billing", {}) if isinstance(policy, dict) else {}
+    source = mapping.get(provider) if isinstance(mapping, dict) else None
+    return source if source in ("subscription", "api", "relay", "credits", "local") else "unknown"
+
+
+def included(provider: str) -> bool:
+    policy = config.load_config().get("routing") or {}
+    confirmed = policy.get("included_available", []) if isinstance(policy, dict) else []
+    source = billing_source(provider)
+    return source == "local" or (source == "subscription" and isinstance(confirmed, list)
+                                 and provider in confirmed)
+
+
+def permitted(provider: str) -> bool:
+    policy = config.load_config().get("routing") or {}
+    if not isinstance(policy, dict):
+        return False
+    if "allowed_providers" in policy:
+        allowed = policy["allowed_providers"]
+        if not isinstance(allowed, list) or provider not in allowed:
+            return False
+    if policy.get("included_only"):
+        # A subscription label alone does not confirm remaining included usage.
+        return included(provider)
+    return True
+
+
+def restricted() -> bool:
+    policy = config.load_config().get("routing") or {}
+    return not isinstance(policy, dict) or bool(policy.get("included_only") or "allowed_providers" in policy)
+
+
+def model_family(model: str) -> str:
+    name = (model or "").lower().rsplit("/", 1)[-1]
+    for prefix, family in (("gemini", "gemini"), ("claude", "anthropic"), ("gpt", "openai"),
+                           ("minimax", "minimax"), ("deepseek", "deepseek"), ("glm", "glm"),
+                           ("qwen", "qwen"), ("kimi", "kimi"), ("step-", "stepfun")):
+        if name.startswith(prefix):
+            return family
+    return "unknown"
 
 
 def ready(name: str, secrets: dict[str, str] | None = None) -> bool:
@@ -212,5 +265,5 @@ def ready(name: str, secrets: dict[str, str] | None = None) -> bool:
     return any(
         not agents.missing(spec, table[provider], secrets)
         for provider in route.providers
-        if provider in table
+        if provider in table and permitted(provider)
     )

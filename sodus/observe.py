@@ -28,13 +28,13 @@ from . import config, db, ledger, pricing
 
 HARNESS = "dsh"
 PROVIDER = "deepseek"
-DEFAULT_MODEL = "deepseek-flash"
+DEFAULT_MODEL = "unknown"
 FRAME_GLOB = "sessions/**/session.v4.jsonl.zstd"
-DEFAULT_ROOT = r"A:\dsh\home"
+
 
 
 def root() -> Path:
-    return Path(os.environ.get("SODUS_DSH_HOME") or DEFAULT_ROOT)
+    return Path(os.environ.get("SODUS_DSH_HOME") or config.harness_home("dsh")).expanduser()
 
 
 def session_files(root_dir: Path | None = None) -> list[Path]:
@@ -62,7 +62,7 @@ def _read_text(path: Path) -> str:
     try:
         import zstandard
     except ImportError:
-        exe = shutil.which("zstd") or r"A:\Anaconda\Library\bin\zstd.exe"
+        exe = shutil.which("zstd")
         if not exe or not Path(exe).exists():
             raise RuntimeError(
                 "no zstd decoder: install zstandard or put zstd on PATH"
@@ -102,16 +102,14 @@ def parse_session(path: Path) -> tuple[str, list[dict]]:
         if isinstance(parsed, dict):
             objects.append(parsed)
 
-    model = DEFAULT_MODEL
-    for obj in objects:
-        if obj.get("type") != "request/header":
-            continue
-        config = ((obj.get("data") or {}).get("header") or {}).get("config") or {}
-        if config.get("model"):
-            model = str(config["model"])
-
+    model, provider = DEFAULT_MODEL, ""
     messages: list[dict] = []
     for obj in objects:
+        if obj.get("type") == "request/header":
+            cfg = ((obj.get("data") or {}).get("header") or {}).get("config") or {}
+            model = str(cfg.get("model") or DEFAULT_MODEL)
+            provider = str(cfg.get("provider") or "")
+            continue
         if obj.get("type") != "assistant/message":
             continue
         usage = (obj.get("data") or {}).get("usage")
@@ -121,6 +119,7 @@ def parse_session(path: Path) -> tuple[str, list[dict]]:
         stamp = obj.get("time")
         if seq is None or not isinstance(stamp, (int, float)):
             continue
+        source = ((obj.get("data") or {}).get("message") or {}).get("source") or {}
         messages.append(
             {
                 "seq": int(seq),
@@ -129,7 +128,8 @@ def parse_session(path: Path) -> tuple[str, list[dict]]:
                 "output_tokens": int(usage.get("outputTokens") or 0),
                 "cache_read": int(usage.get("cacheReadTokens") or 0),
                 "cache_write": int(usage.get("cacheWriteTokens") or 0),
-                "model": model,
+                "model": source.get("model") or model,
+                "provider": source.get("provider") or provider,
             }
         )
     return model, messages
@@ -142,9 +142,12 @@ def _observation(path: Path, message: dict) -> dict:
         cache_read=message["cache_read"],
         cache_write=message["cache_write"],
     )
-    amount, currency, basis, _detail = pricing.price(
-        message["model"], PROVIDER, tokens, at=message["at"]
-    )
+    official = message["provider"] == "deepseek-official"
+    amount = currency = basis = None
+    if official:
+        amount, currency, basis, _detail = pricing.price(
+            message["model"], PROVIDER, tokens, at=message["at"]
+        )
     session_id = _session_id(path)
     return {
         "id": f"obs-{HARNESS}-{session_id}-{message['seq']}",
@@ -154,7 +157,7 @@ def _observation(path: Path, message: dict) -> dict:
         "seq": message["seq"],
         "at": message["at"],
         "model": message["model"],
-        "provider": PROVIDER,
+        "provider": PROVIDER if official else "unknown",
         "tokens_json": json.dumps(
             {
                 "input_tokens": message["input_tokens"],
@@ -267,22 +270,28 @@ def observed_runs(
 ) -> list[dict]:
     """Observed messages collapsed into run-shaped rows for the ledger.
 
-    One row per session per local day: the token counts add up exactly, while
-    the run count stays meaningful (a session is not 1,500 runs).
+    Group by session, day, model and provider so a model switch cannot
+    transfer prices or tokens to a different route.
     """
     rows = db.observations(start, end)
-    buckets: dict[tuple[str, str, str], dict] = {}
+    windows = db.dsh_windows(rows[0]["at"], rows[-1]["at"]) if rows else {}
+    buckets: dict[tuple, dict] = {}
     for row in rows:
+        if row["harness"] == HARNESS and any(
+            left <= row["at"] <= right for left, right in windows.get(row["session_id"], ())
+        ):
+            continue
         try:
             tokens = json.loads(row.get("tokens_json") or "{}")
         except ValueError:
             tokens = {}
-        key = (row["session_id"], _day(row["at"]), row["project"] or "")
+        key = (row["session_id"], _day(row["at"]), row["project"] or "", row["model"], row["provider"])
         bucket = buckets.setdefault(
             key,
             {
                 "at": row["at"],
                 "model": row["model"],
+                "provider": row["provider"],
                 "tokens": Counter(),
                 "cost": None,
                 "currency": None,
@@ -314,7 +323,7 @@ def observed_runs(
             {
                 "agent": HARNESS,
                 "route": HARNESS,
-                "provider": PROVIDER,
+                "provider": bucket["provider"],
                 "model": bucket["model"],
                 "status": "completed",
                 "started_at": bucket["at"],

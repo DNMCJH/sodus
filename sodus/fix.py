@@ -96,7 +96,10 @@ def run_fix(
     review_first: bool = False,
     timeout: int = 1800,
     on_run=None,
+    cancelled=None,
 ) -> dict:
+    from .jobs import wait_for_worker
+
     target = db.get_run(target_run_id)
     if not target:
         raise ValueError(f"unknown run: {target_run_id}")
@@ -117,7 +120,7 @@ def run_fix(
 
     review = latest_review(task["id"], target_run_id)
     if review_first or not review or review.get("verdict") not in ("revise", "reject"):
-        fresh = review_mod.run_review(target_run_id)
+        fresh = review_mod.run_review(target_run_id, on_run=on_run)
         result["forced_review"] = fresh.get("review_run")
         if not fresh.get("ok"):
             result["error"] = fresh.get("error") or "review failed"
@@ -142,6 +145,8 @@ def run_fix(
     baseline = verify.test_file_hashes(cwd)
 
     for i in range(1, rounds + 1):
+        if cancelled and cancelled():
+            return dict(result, error="pipeline cancelled")
         if review.get("verdict") == "accept":
             break
         note = FIX_NOTE.format(
@@ -157,6 +162,7 @@ def run_fix(
             parent_run_id=target_run_id,
             note=note,
             include_handoff=False,
+            verify_run=False,
         )
         if on_run:
             on_run(fix_run["id"])
@@ -172,13 +178,12 @@ def run_fix(
                 "verdict": review.get("verdict"),
             },
         )
-        RUNNER.wait(fix_run["id"], timeout=timeout)
-        check = verify.run(detected["cmd"], cwd)
+        if not wait_for_worker(fix_run["id"], task["id"], result, cancelled, timeout=timeout):
+            return result
+        db.append_event(fix_run["id"], db.next_seq(fix_run["id"]), "review.required", {"source": "fix"})
+        check = verify.measured(fix_run["id"], detected["cmd"], cwd)
         verify.persist(fix_run["id"], task["id"], f"fix{i}", check, note=f"after fix round {i}")
-        hashes_now = verify.test_file_hashes(cwd)
-        changed = [
-            name for name, digest in baseline.items() if hashes_now.get(name) != digest
-        ]
+        changed = verify.changed_tests(baseline, cwd)
         if changed:
             db.append_event(
                 fix_run["id"],
@@ -194,11 +199,18 @@ def run_fix(
             "tests_changed": sorted(set(changed)),
         }
         result["rounds"].append(entry)
+        if cancelled and cancelled():
+            return dict(result, error="pipeline cancelled")
+        if changed:
+            db.update_task(task["id"], status="needs_review")
+            return dict(result, error="test baseline changed", tests_changed=changed)
         if not check["ok"]:
             entry["error"] = "tests failed after fix"
             break
 
-        review = review_mod.run_review(target_run_id, by=review.get("reviewer") or "")
+        review = review_mod.run_review(fix_run["id"], by=review.get("reviewer") or "", on_run=on_run)
+        if cancelled and cancelled():
+            return dict(result, error="pipeline cancelled")
         entry["review_verdict"] = review.get("verdict")
         entry["review_run"] = review.get("review_run")
         if not review.get("ok"):
@@ -234,8 +246,7 @@ def run_fix(
     work = db.get_run(final["fix_run"]) if final else target
     verdict = "pass" if final and final["verify"]["ok"] else "unverified"
     final_review = dict(review)
-    # Fix reviews target the original run but judge the repaired tree.
-    final_review.pop("target_run", None)
+    final_review["target_run"] = work["id"]
     if not result["ok"] and final_review.get("verdict") == "accept":
         final_review["verdict"] = "unknown"
     if final and not final["verify"]["ok"]:

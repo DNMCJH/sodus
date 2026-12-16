@@ -167,3 +167,56 @@ def test_the_handoff_names_the_endpoint_that_ran(fake_chain):
     text = Path(config.HOME / "runs" / run["id"] / "handoff.md").read_text(encoding="utf-8")
     assert "端点：good" in text
     assert "回退：bad → good" in text
+
+
+def test_forbidden_provider_is_never_attempted(fake_chain):
+    fake_chain.make("included", "boom")
+    fake_chain.make("extra", "good")
+    fake_chain.chain("included", "extra")
+    (config.HOME / "config.json").write_text(json.dumps({"routing": {
+        "allowed_providers": ["included"], "billing": {"included": "subscription", "extra": "api"}
+    }}))
+    run = runner.RUNNER.start(_task()["id"], "fake", cwd=str(fake_chain.work))
+    done = runner.RUNNER.wait(run["id"], timeout=20)
+    assert done["status"] == "failed"
+    attempts = json.loads(done["usage_json"])["attempts"]
+    assert [x["provider"] for x in attempts] == ["included"]
+    assert attempts[0]["billing"] == "subscription"
+
+
+def test_unconfirmed_billing_is_not_included(fake_chain):
+    fake_chain.make("extra", "good")
+    fake_chain.chain("extra")
+    (config.HOME / "config.json").write_text(json.dumps({"routing": {"included_only": True}}))
+    tid = _task()["id"]
+    with pytest.raises(RuntimeError, match="billing"):
+        runner.RUNNER.start(tid, "fake", cwd=str(fake_chain.work))
+    assert db.list_runs(tid) == []
+
+
+def test_attempt_separates_model_and_billing_sources(fake_chain):
+    fake_chain.make("good", "good")
+    fake_chain.chain("good")
+    row = runner.RUNNER.start(_task()["id"], "fake", cwd=str(fake_chain.work), model="wanted")
+    done = runner.RUNNER.wait(row["id"], timeout=20)
+    attempt, = json.loads(done["usage_json"])["attempts"]
+    assert attempt["requested_model"] == attempt["sent_model"] == "wanted"
+    assert attempt["reported_model"] == "fake"
+    assert attempt["model_status"] == "mismatch" and attempt["billing"] == "unknown"
+
+
+def test_only_confirmed_included_provider_runs_and_history_does_not_change(fake_chain):
+    fake_chain.make("paid", "good")
+    fake_chain.make("included", "good")
+    fake_chain.chain("paid", "included")
+    path = config.HOME / "config.json"
+    settings = {"included_only": True, "included_available": ["included"],
+                "billing": {"paid": "api", "included": "subscription"}}
+    path.write_text(json.dumps({"routing": settings}))
+    rid = runner.RUNNER.start(_task()["id"], "fake", cwd=str(fake_chain.work))["id"]
+    assert runner.RUNNER.wait(rid, timeout=10)["provider"] == "included"
+    settings["included_available"] = []
+    path.write_text(json.dumps({"routing": settings}))
+    with pytest.raises(RuntimeError, match="billing"):
+        runner.RUNNER.start(_task()["id"], "fake", cwd=str(fake_chain.work))
+    assert json.loads(db.get_run(rid)["usage_json"])["attempts"][0]["billing"] == "subscription"

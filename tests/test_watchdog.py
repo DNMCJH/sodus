@@ -111,8 +111,8 @@ def test_a_silent_running_run_is_marked_stalled(home):
     after = db.get_run(run["id"])
     assert after["status"] == "stalled"
     assert lifecycle.needs_attention(after, {}) == "stalled"
-    # The lock is released before the status write; no active lock survives.
-    assert db.active_locks() == []
+    # A silent live writer retains its lock until its process is known to have exited.
+    assert db.write_holder(run["cwd"])["run_id"] == run["id"]
     events = stall_events(run)
     assert len(events) == 1
     payload = events[0]["payload"]

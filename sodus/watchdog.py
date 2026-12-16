@@ -21,8 +21,7 @@ that is thinking through one long turn is the false-positive case; raise
 
 A sweep writes, in this order:
 
-1. release the write lock (before the status write, the order the runner uses:
-   a run that is not moving must free its directory for the next one);
+1. check process ownership and keep the directory locked until a writer has exited;
 2. a conditional ``UPDATE ... WHERE status='running'`` after
    ``lifecycle.can_transition`` -- an illegal or late transition is logged and
    left alone;
@@ -276,10 +275,9 @@ def mark_stalled(finding: dict, log=None) -> dict | None:
     else:
         worker = "not-owned"
 
-    # Free the directory before the status write, as the runner does. If the
-    # conditional UPDATE then loses the race, the lock is still free for the
-    # process that won it.
-    db.release_write(run_id)
+    # A stalled process can still write. Release only after its exit is known.
+    from . import scheduler
+    keep_lock = owned or bool(scheduler.get(run_id)) or not runner.Runner._owner_is_gone(fresh)
     with db.connect() as conn:
         changed = conn.execute(
             "UPDATE run SET status='stalled' WHERE id=? AND status='running'",
@@ -289,6 +287,8 @@ def mark_stalled(finding: dict, log=None) -> dict | None:
         _note(log, f"watchdog: run {run_id} left running before the write; not marked")
         return None
 
+    if not keep_lock:
+        db.release_write(run_id)
     idle = float(finding.get("idle_seconds") or 0.0)
     message = (
         f"无实质进展：最后事件是 {finding.get('last_event') or '?'}，"
@@ -302,6 +302,7 @@ def mark_stalled(finding: dict, log=None) -> dict | None:
         "idle_seconds": round(idle, 1),
         "window_seconds": finding.get("window_seconds"),
         "worker": worker,
+        "lock_retained": keep_lock,
     }
     seq = db.next_seq(run_id)
     db.append_event(run_id, seq, "run.stalled", payload)
@@ -326,7 +327,7 @@ def mark_stalled(finding: dict, log=None) -> dict | None:
     }
     _note(
         log,
-        f"watchdog: {run_id} stalled ({message}); lock released; worker={worker}"
+        f"watchdog: {run_id} stalled ({message}); lock_retained={keep_lock}; worker={worker}"
         + (" (killed)" if killed else ""),
     )
     return result

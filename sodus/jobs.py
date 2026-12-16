@@ -31,6 +31,23 @@ def _emit(pid: str, etype: str, payload: dict) -> None:
         pass
 
 
+def wait_for_worker(rid: str, tid: str, result: dict, cancelled, **kwargs) -> bool:
+    from . import lifecycle, runner
+
+    row = runner.RUNNER.wait(rid, **kwargs)
+    failure = lifecycle.worker_failure(row, rid, tid)
+    if cancelled and cancelled():
+        result.update(ok=False, error="pipeline cancelled", worker_run=rid)
+        return False
+    if not failure:
+        return True
+    result.update(ok=False, **failure)
+    state = failure["worker_status"]
+    if state in ("running", "queued", "stalled", "failed"):
+        db.update_task(tid, status=lifecycle.task_state({}, [row]))
+    return False
+
+
 class Jobs:
     """One thread per pipeline, keyed by its row id."""
 
@@ -86,6 +103,12 @@ class Jobs:
         _emit(pid, "pipeline.started", {"kind": kind})
         on_run = self._on_run(pid)
         try:
+            def cancelled():
+                with self._lock:
+                    return pid in self._cancelled
+
+            if kind in ("tdd", "fix"):
+                params = dict(params, cancelled=cancelled)
             if kind == "tdd":
                 result = tdd.run_tdd(**{**params, "on_run": on_run})
             elif kind == "review":
@@ -95,10 +118,10 @@ class Jobs:
             else:
                 raise ValueError(f"unknown pipeline: {kind}")
             with self._lock:
-                cancelled = pid in self._cancelled
-            status = "stopped" if cancelled else ("failed" if result.get("ok") is False else "completed")
-            if kind == "review" and result.get("ok") is False:
-                status = "failed"
+                stopped = pid in self._cancelled
+            if stopped:
+                result.update(ok=False, error="pipeline cancelled")
+            status = "stopped" if stopped else ("completed" if result.get("ok") is True else "failed")
             # Emit before the status write: a watcher that sees a terminal
             # status must find the events that explain it. Same reasoning as
             # releasing the write lock before recording a run as finished.

@@ -33,7 +33,8 @@ def env(tmp_path, monkeypatch):
     project.mkdir()
     monkeypatch.setattr(config, "HOME", tmp_path / "sodus")
     monkeypatch.setattr(memory, "_user_home", lambda: home)
-    monkeypatch.delenv("DSH_HOME", raising=False)
+    for key in ("DSH_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR"):
+        monkeypatch.delenv(key, raising=False)
     monkeypatch.delenv("SODUS_PROJECT", raising=False)
     monkeypatch.setenv("SODUS_WORKSPACE", "ws-mem")
     return SimpleNamespace(home=home, project=project, tmp=tmp_path)

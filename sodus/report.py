@@ -78,6 +78,8 @@ def _answer_summary(row: dict) -> str:
 
 def collect(task_id: str) -> dict:
     task = db.get_task(task_id)
+    from . import task_context
+    current = task_context.read(task_id) if task else {}
     runs = sorted(
         db.list_runs(task_id, 200), key=lambda r: r.get("started_at") or 0
     )
@@ -87,7 +89,7 @@ def collect(task_id: str) -> dict:
     for run in runs:
         for ev in db.events_filtered(run["id"], ("verify.", "review.")):
             etype = ev["type"]
-            if etype.startswith("verify.") and etype != "verify.tests_changed":
+            if etype.startswith("verify.") and etype not in ("verify.started", "verify.retry", "verify.tests_changed"):
                 verifies.append({"run_id": run["id"], "agent": run["agent"], **ev["payload"]})
             elif etype == "review.done":
                 reviews.append({"run_id": run["id"], **ev["payload"]})
@@ -169,6 +171,8 @@ def collect(task_id: str) -> dict:
 
     return {
         "task": task,
+        "delivery": current.get("delivery", "unknown"),
+        "unmet": current.get("unmet", []),
         "runs": runs,
         "verifies": verifies,
         "reviews": reviews,
@@ -229,6 +233,7 @@ def render_md(data: dict) -> str:
         "",
         f"- 任务：{task.get('id')}",
         f"- 状态：{task.get('status')}",
+        f"- 当前交付：{data.get('delivery', 'unknown')}",
         f"- 目标：{task.get('goal', '')}",
         f"- 验收：{task.get('acceptance') or '（未提供）'}",
         f"- 生成时间：{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(data['generated_at']))}",
@@ -259,7 +264,7 @@ def render_md(data: dict) -> str:
         phase = v.get("phase")
         ok = v.get("ok")
         verdict = "PASS" if ok else "FAIL"
-        if phase == "red":
+        if v.get("expected_failure", phase == "red"):
             verdict += "（预期）"
         lines.append(
             f"| {phase} | {verdict} | {v.get('exit')} | {v.get('duration_ms')}ms | {v.get('path')} |"

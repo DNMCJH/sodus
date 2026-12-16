@@ -75,6 +75,17 @@ _SERVE_SNIPPET = (
 
 
 def call(method: str, path: str, body: dict | None = None, retries: int = 2, *, headers: dict | None = None, timeout: float = 30):
+    if method == "POST" and path in ("/tasks", "/runs") and isinstance(body, dict):
+        needs = [k for k in ("request_id", "continue_run", "dispatch", "queue") if k in body]
+        if needs:
+            available = call("GET", "/health").get("capabilities", [])
+            for capability in needs:
+                if capability not in available:
+                    raise RuntimeError(f"daemon lacks {capability} support; no action started")
+    if (method == "POST" and path.startswith("/plans/") and path.endswith("/execute")
+            and isinstance(body, dict) and (body.get("route") or body.get("node_routes"))
+            and "plan_schedule" not in call("GET", "/health").get("capabilities", [])):
+        raise RuntimeError("daemon lacks plan_schedule; cannot guarantee explicit routes")
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(
         BASE + path,
@@ -107,6 +118,10 @@ def call(method: str, path: str, body: dict | None = None, retries: int = 2, *, 
 def fmt_event(ev: dict) -> str | None:
     t = ev["type"]
     p = ev["payload"]
+    if t == "queue.waiting":
+        return f"  · queued on {p.get('provider')}"
+    if t == "queue.admitted":
+        return f"  · admitted after {p.get('wait_seconds')}s"
     if t == "session":
         return f"  · session {p.get('session_id')} model={p.get('model', '?')}"
     if t == "message":

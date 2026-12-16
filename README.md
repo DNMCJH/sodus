@@ -6,6 +6,29 @@
 本地多 agent 任务编排器。不重写 agent loop，把 Claude Code / Codex / DSH / MiniMax 当 worker 驱动，
 自己只管任务、会话、产物、交接和审计。产品原则见 [docs/vision.md](docs/vision.md)。
 
+## 本地开发版 0.17.0.dev0
+
+任务可以用 `sodus run <task-id> --queue --request-id <id> --route <route> --cwd .` 交给后台排队。用 `sodus debug queue` 查看阻塞原因和资源占用，`sodus debug queue --cancel <run-id>` 只取消未开始的任务。可以按总量、Harness、提供方或共享账号组限制并发。默认保持直接启动语义。升级前先停止旧服务并备份数据库，本版使用 SQLite v11。详见 [排队与恢复](docs/cli.md#排队与恢复)。
+
+新增 Pi 与 Antigravity CLI 两种原生入口。用 `sodus mcp install --host pi,agy` 可以让它们访问 Sodus。反向派工需单独选定型号，未选时 `native-pi` 和 `native-agy` 不接单。详见 [Pi 与 Antigravity](docs/cli.md#pi-与-antigravity)。
+
+本轮优先推进同一台机器上的跨 Harness 调度。先用 `sodus debug dispatch native-codex dsh` 预览可用入口、费用来源和排除理由。没有候选符合条件时停止。多节点任务可用 `sodus plan schedule <id> --route native-codex --assign check=dsh` 预览。**0.15 起显式 --route 覆盖节点 route_hint**，单独的节点分配优先于整份计划。旧版把 --route 当作备用值。详见 [调度与恢复](docs/cli.md#调度与恢复)。
+
+用 `sodus debug capabilities` 检查 CLI、配置来源和可用的续接方式。默认保留现有通道。若想使用已经登录的个人 Harness，在 `~/.sodus/config.json` 中合并 `{"harnesses":{"codex":{"native":true}}}`，再用 `sodus debug capabilities --route native-codex` 只读确认。仅显式选择原生路由时使用该入口。配置方法见 [Harness 接入](docs/cli.md#harness-接入)。
+
+保存目标、追加修订或读取交接均无需启动模型。
+
+```powershell
+$id = sodus task "保留旧数据，下一步重放归档样例" --title "兼容性修复" --accept "python -m pytest -q" --request-id archive-01
+sodus show $id
+sodus debug revise $id "同时保留原文件名" --expected-revision 0 --request-id archive-02
+sodus show $id --full-handoff
+```
+
+在另一个已连接客户端调用 `sodus_task_context` 并传入同一个 `task_id` 即可。查看 `delivery`、`unmet` 和 `next_actions`，不要将进程结束理解成验收通过。普通交接没有自动复制原始聊天或未提交文件。接口与边界见 [交接与重放](docs/cli.md#交接与重放) 及 [MCP](docs/mcp.md)。
+
+**升级注意**　旧版 MCP 在未指明路由时使用 Claude。新版采用服务的 `routing.default`，依赖旧行为的调用方请显式传 `route=claude`。检查当前服务版本、实际通道和费用设置后再派工。0.14 新增功能需要对应版本的服务。首次连接数据库会把旧记录升级为修订 0。不要让新旧版本共用一个正在写入的数据目录。
+
 ## 快速开始
 
 ```powershell
@@ -264,7 +287,7 @@ sodus branch  claude:be6acd2c --note "另起一条"    # 新会话，原会话�
 | Sodus 的 run 建的（`source=run`） | **原地接续** | 这是我们的记录，没有人在读它 |
 | 你自己建的（`source=user`） | **改成从它分叉** | 它就在你自己 CLI 读的存储里；DSH 更直接——GUI 里会多出一轮 |
 
-对 DSH 这条尤其重要：`resume` 写的是 `A:\dsh\home\sessions`，和你 GUI 是同一个存储。
+DSH 只有在执行进程与桌面端指向同一份会话存储时才能直接续接。请先检查 `DSH_HOME` 或原生路由的 `home`。
 所以默认不碰你自己的会话，要原地接续得显式 `--in-place`。
 
 ```powershell
@@ -489,7 +512,7 @@ A:\Anaconda\python.exe sodus.py decisions --last 10
 |---|---|---|
 | claude | `--effort <low\|medium\|high\|xhigh\|max>` | CLI 原生支持 |
 | codex | `-c model_reasoning_effort="<level>"` | 走 config 覆盖 |
-| dsh | 无 per-run 参数 | 档位在 profile 里，当前只记录不生效 |
+| dsh | 无 per-run 参数 | 由 Harness 配置决定，0.14 会拒绝无法传递的显式参数 |
 
 行为约定：
 
@@ -577,7 +600,7 @@ recover.auto_retry()   # {"retried": [...], "skipped": [{"class": "deterministic
 
 writer 写失败测试 → `verify` 必须红 → impl 实现（禁止改测试）→ `verify` 转绿；失败重试 ≤2 次，带失败输出。测试文件前后做 hash 比对，被改动就标记 suspicious。验收只看 exit code。
 
-每次验证都落成证据：完整输出写 `runs/<id>/verify-<phase>.txt`，同时写一条 `verify.red|green` 事件，报告和审查都从这里读，不靠终端回滚。
+每次验证保留独立输出和事件。首份沿用 `runs/<id>/verify-<phase>.txt`，重复验证另取文件名。以每次事件中的实际路径为准。
 
 2026-10-20 用 `%TEMP%\sodus-slug-demo` 实测（一条命令 `sodus tdd task-07b9e79c4e68 --cwd ... --review`）：
 

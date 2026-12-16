@@ -94,6 +94,7 @@ AWAITING_HUMAN_GATES: tuple[str, ...] = ("budget", "cost-cap", "over-budget")
 #: the tests, so a new gate cannot silently fall through to "done".
 SETTLED_GATES: tuple[str, ...] = (
     "not-failed",
+    "managed-step",
     "deterministic",
     "missing-context",
     "task-gone",
@@ -249,6 +250,8 @@ def task_state(task: Mapping[str, Any], runs, reviews=(), verify=None) -> str:
     if not work:
         return "open"
     run = max(work, key=lambda r: r.get("started_at") or r.get("created_at") or 0)
+    if task.get("revision", 0) != run.get("task_revision", 0) and "revision" in task:
+        return "open"
     status = run.get("status")
     if status in ("queued", "running"):
         return "running"
@@ -281,3 +284,17 @@ def ask_state(run: Mapping[str, Any], promoted_task_id=None, expires_at=None, no
     if status == "completed":
         return "answered"
     raise ValueError(f"unknown ask run status: {status!r}")
+
+
+def worker_failure(run: Mapping[str, Any] | None, rid: str, tid: str) -> dict:
+    """A timeout returns a live row. It is not permission to advance a pipeline."""
+    if not run or run.get("id") != rid or run.get("task_id") != tid:
+        return {"worker_status": "unknown", "worker_run": rid, "error": "missing or mismatched worker receipt"}
+    state = run.get("status")
+    if state == "completed" and not run.get("error"):
+        return {}
+    return {
+        "worker_run": rid,
+        "worker_status": state or "unknown",
+        "error": run.get("error") or f"worker {rid} did not complete ({state})",
+    }

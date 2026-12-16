@@ -2,7 +2,7 @@
 
 # Sodus CLI
 
-> 21 个顶层命令，`sodus --help` 一屏读完。低频命令和诊断命令收在 `sodus debug` 下，
+> 23 个顶层命令，`sodus --help` 一屏读完。低频命令和诊断命令收在 `sodus debug` 下，
 > 统计报表收在 `sodus stats` 下。旧名字都还能用（隐藏别名），只是不列在帮助里。
 
 ## 顶层命令
@@ -17,6 +17,7 @@
 | `sodus task "目标"` | 建任务，打印 task-id | `sodus task "修 README 错别字" --accept "pytest 绿"` |
 | `sodus run <task-id>` | 给任务派一次 run 并跟到底 | `sodus run task-abc123 --route auto` |
 | `sodus runs` | 列 run | `sodus runs --task task-abc123` |
+| `sodus show <task-id> [--run-id ID]` | 按任务读取交接，默认取最新工作执行 | `sodus show task-abc123` |
 | `sodus show <run-id>` | 一个 run 的原始记录（JSON） | `sodus show run-abc123` |
 | `sodus proposals` | 待合入的提案 | `sodus proposals --all` |
 | `sodus merge <id>` | 把提案合进主树 | `sodus merge prop-abc123` |
@@ -29,6 +30,82 @@
 | `sodus serve` | 前台跑 HTTP daemon | `sodus serve --port 4199` |
 | `sodus migrate-home` | 把 `~/.sodus` 复制到 `~/.sodus` 并校验；默认 dry-run，`--apply` 才落地 | `sodus migrate-home` |
 | `sodus debug <name>` | 31 个低频/诊断命令，见下 | `sodus debug lineage ses-abc123` |
+
+## 交接与重放
+
+- 只保存时使用 `sodus task "目标、最后修正和下一步" --title "标题" --accept "验收条件" --request-id 编号`。跨会话传递打印出的任务 ID。已有任务但无执行时，`sodus show task-…` 返回 `delivery=open`。查进度无需调用 `run`。
+- 取指定工作执行的完整交接用 `sodus debug handoff run-… --scope run`。默认 `--scope task` 按原约定取任务最新一份交接。缺失、摘要不符或不属于当前工作区时不读其他轮次。任务上下文中的交接正文超过 4000 字符时标记 `truncated`。
+- `task` 和 `run` 可分别传 `--request-id`。编号在工作区和操作内唯一。同一编号仅用于原请求的相同内容。已完成认领时返回原 ID，不同内容返回冲突。首次派工尚未建立执行记录或意外断开时先核实状态，再决定是否用新编号。没有编号时沿用逐次创建语义。
+- 真正运行时，明确指定的路由不再触发全候选评分。显式档位优先，随后使用选定路由和本地配置。使用 `--route auto` 才让策略选择执行者。指定 `--review` 时，无法规划复审就拒绝启动。需要人工确认的取舍与测试结果分别记录。
+
+### Harness 接入
+
+1. 安装要使用的厂商 CLI，先确认它本身能工作。在同一系统用户下运行 `sodus debug capabilities`。只读探测不拉起模型，`installed` 仅说明找到了启动入口。版本只在能读到匹配的本地包元数据时显示。权限、登录、额度和实际可调用的工具仍需分别验证。
+2. 已有托管路由继续生效。个人配置按厂商单独启用。在 `$SODUS_HOME/config.json`（默认 `~/.sodus/config.json`）合并需要的行即可。未列出的厂商保持原样。
+
+```json
+{
+  "harnesses": {
+    "codex": {"native": true},
+    "claude": {"native": true},
+    "dsh": {"native": true},
+    "opencode": {"native": true},
+    "pi": {"native": true},
+    "agy": {"native": true}
+  }
+}
+```
+
+3. 用 `sodus debug capabilities --route native-codex` 检查具体配置。明确选择 `native-codex`、`native-claude`、`native-dsh` 或 `native-opencode` 才会走个人入口。原生路由不加入常规自动候选，不要为其设置同名自定义端点。沿用厂商的无交互权限，可能无法执行需要弹窗批准的操作。各 Harness 自己可能写会话与缓存。托管的 Codex 和 Claude 使用独立配置，DSH 和 OpenCode 可能本来就共用个人目录。
+4. 非默认目录用单个厂商条目中的 `home` 指向已有绝对路径。其次读取 `CODEX_HOME`、`CLAUDE_CONFIG_DIR`、`DSH_HOME`、`OPENCODE_CONFIG_DIR`，最后使用常规位置。DSH 优先查找 PATH 中的 `dsh`，可用 `SODUS_DSH_BIN` 指定程序或 JS 入口，JS 入口支持 `SODUS_NODE`。原生 DSH 当前仍需要现有密钥配置中的 `DEEPSEEK_API_KEY`。Sodus 不复制宿主的私人记忆和其他提供方的密钥。扫码登录、插件和依赖外部环境变量的 MCP 在无交互模式下可能不可用。
+5. 派工会触发实际模型调用。用 `sodus run task-… --route native-codex --cwd .` 启动新会话。要续接已记录的工作执行，用 `sodus run --continue run-… --note "继续检查第二组样本"`。未经确认的原生会话不会回退到新的提供方。个人会话文件可用 `sodus debug resume codex:… --route native-codex --note "…"`，默认分叉，追加到本人会话需显式 `--in-place`。DSH 不支持原生分叉。OpenCode 可按 run 续接，未接入个人历史扫描。
+6. 用 `sodus debug capabilities --run-id run-…` 读取执行证据。配置目录指纹相同只说明路径相同。会话 ID 相同仍可能发生厂商上下文压缩。工具列表、实际调用、缓存用量分开看。模型别名不足以确认具体日期版本，无法传给 CLI 的 DSH 型号或推理档位会被拒绝。
+
+### Pi 与 Antigravity
+
+两条路径可以单独用。宿主通过 MCP 查询 Sodus 不需要为 Sodus 派工另选模型。反向派工需在对应厂商的 `harnesses` 条目中显式设置 `native: true` 和 `model`。只有 `native` 时入口处于待配置状态，调度预览会显示 `model_not_selected`，不会从宿主默认值中猜一个模型。
+
+| 入口 | 型号来源 | 交互方式与约束 |
+|---|---|---|
+| `native-pi` | `harnesses.pi.model` 填 Pi 已配置的完整 `provider/model` | [Pi 官方安装](https://pi.dev/)。单次 JSON 进程，提示从标准输入传入。按原生 ID 续接。配置目录依次为 `home`、`PI_CODING_AGENT_DIR`、`~/.pi/agent`。只读任务关闭扩展与 MCP，仅留读文件和查找工具 |
+| `native-agy` | `harnesses.agy.model` 填当前账号可用的精确模型 ID | [官方安装](https://antigravity.google/docs/getting-started/?app=antigravity&tab=cli)。使用 [双向 stream-json](https://antigravity.google/docs/cli/headless/)。先检查 `agy login --status`，未登录时不会投送正文。沿用标准用户目录，启用沙箱，只读任务使用 plan 模式 |
+
+```powershell
+sodus debug capabilities --route native-pi
+sodus debug capabilities --route native-agy
+sodus debug dispatch native-pi native-agy
+sodus debug dispatch native-pi --billing local --input-kind text
+```
+
+两条路径均要求进程成功退出、收到终态、非空最终文本和会话 ID。续接只接受完整 UUID，不使用最近会话，也不能原生分叉。受限于宿主事件，部分回执可能没有模型或费用字段。模型选择和登录信息分别由用户配置、宿主维护，Sodus 不复制认证文件。
+
+**只使用本地模型。** 先在 Pi 中连接已核实的本地推理服务，设置对应的完整型号。若只允许这一路由，将 `routing.allowed_providers` 设为 `["native-pi"]`，并把 `routing.billing.native-pi` 声明为 `local`，同时设置匹配的默认路由和规划路由。候选预览可再用 `--billing local` 限制。请单独核对模型实际位置。回环地址也可能是外部中转的入口。`local` 是路由声明，Pi 的 `--offline` 关闭启动时联网操作。这些设置均不提供系统级断网保证，宿主插件、MCP 和远程回退策略仍需单独核实。
+
+### 修订与外部验收
+
+- `sodus show task-… --full-handoff` 读取完整交接。可用 `--run-id` 指定执行。默认 4,000 字符只限制预览，摘要不符时不会放行正文。
+- `sodus debug revise task-… "同时保留原文件名" --expected-revision 0 --request-id archive-02` 将更正追加到当前任务。可选 `--accept` **替换**验收要求。版本取自 `task.revision`。正在执行、请求号冲突或版本不符时先重读。旧执行保留原状态，当前交付会显示 `stale`。
+- `sodus debug assess run-… --source external --verdict accepted --reason "独立抽检 20 个原文件名均保留" --evidence ./result.txt --request-id audit-01` 记录本地已有的人工或外部判断。来源可用 `manual` 或 `external`，结论可用 `accepted`、`rejected`、`inconclusive`。仅存证据文件 SHA-256、理由与归属信息。请自行保留证据原件，理由中不要写敏感内容。来源为提交者自述，未签名。使用 `sodus show task-…` 核对 `assessments[].current`，它只表示判断所针对的交付指纹仍匹配。接受不会补齐机器检查，拒绝会提示复核。
+
+### 通道与费用
+
+以下是 `config.json` 的可选局部示例。示例限制只允许当前明确确认仍有包含用量的端点，使用前换成实际的提供方名称。
+
+```json
+{
+  "routing": {
+    "default": "example-route",
+    "allowed_providers": ["example-provider"],
+    "billing": {"example-provider": "subscription"},
+    "included_only": true,
+    "included_available": ["example-provider"]
+  }
+}
+```
+
+`allowed_providers` 限制实际提供方，首次执行和回退均检查。空数组不允许派工。`billing` 只记录用户声明的 `subscription`、`credits`、`api`、`relay` 或 `local`，未声明记 `unknown`。开启 `included_only` 时，只允许 local 和同时列在 `included_available` 的 subscription。未知或额度用尽时移出该列表。限制模式不自动调用外部需求澄清或 Jev 辅助评分。现有费用与预算检查仍生效。
+
+这些字段不查询账户余额、不改变厂商登录方式，也不能把中转请求转换为订阅内调用。未设置限制时沿用原通道配置。若无法核实，直接在当前会话工作并只用任务交接。
 
 ## 后台版本与审查结果
 
@@ -145,13 +222,78 @@ HTTP 只读 `GET /handoff?cwd=...`、`GET /handoffs`、`GET /handoff/check?cwd=.
 相对控制台路径禁止通过 symlink/上级路径逃到项目外；显式绝对配置路径由用户信任。
 不提供写端点、内容聚合或自动 hook。
 
-### Plan execution and replanning (0.8.1)
+## 排队与恢复
 
-`sodus plan execute <id> [--route ROUTE] [--wait|--no-wait]` requires an explicitly
-human-approved plan; the default waits for completion through daemon polling.
-Nodes become tasks once, then run serially in dependency order with verification.
-A node route_hint takes precedence over --route. A failed node or budget refusal
-stops further nodes and marks the plan failed; completed nodes remain recorded.
-`sodus plan replan <id> --feedback TEXT` submits a new asynchronous planner version.
-The new version must be reviewed and manually approved before execution.
-The old plan is unchanged. Use `sodus plan show <new-id>` to inspect progress.
+只对明确允许稍后执行的工作使用 `--queue`。同目录、祖先目录和子目录共享写入互斥，彼此无关的目录可并行。等待者不持有写锁或执行名额。按提交次序考察各任务，暂时阻塞的候选不会卡住其他可运行的任务。即时请求仍可能先获得空闲名额。
+
+```powershell
+$id = sodus task "检查归档兼容性" --request-id archive-task
+sodus run $id --route native-codex --cwd . --queue --request-id archive-check
+sodus debug queue
+sodus show $id
+```
+
+排队返回 run ID，可以关闭终端。用 `sodus debug watch <run-id>` 追踪。取消待执行任务可用 `sodus debug queue --cancel <run-id>`。已经启动时返回未取消，需用 `sodus debug stop <run-id>` 明确请求停止工作进程。停止进程不会撤销已发生的写入。没有排队时沿用现有目录冲突处理，可用 `--wait` 限定等锁时间。
+
+### 并发配置
+
+以下是可合并到 `config.json` 的示例。省略某一层即不限制该层，所有限制必须为正整数。提供方名称以本机 `providers` 配置为准。多个入口共用同一个账号或中转余额时可以定义共享组。
+
+```json
+{
+  "concurrency": {
+    "total": 4,
+    "harnesses": {"codex": 2},
+    "providers": {"deepseek": 1},
+    "groups": {
+      "shared-account": {"limit": 1, "providers": ["relay", "relay-openai"]}
+    }
+  }
+}
+```
+
+并发按同一 Sodus 数据目录计数，包括共用该目录的其他工作区。队列只显示当前工作区内的运行。调度预览中的 `capacity_blocker` 是当时的占用提示，可能为 `total`、`harness:…`、`provider:…` 或 `group:…`。实际名额以领取时的事务为准。容量不足不会触发跨账号付费回退。
+
+### 任务重启边界
+
+- 只接受具体工作路由、明确的候选选择或已确认的原生续接。排队时绑定当时可用的一个端点，不使用执行时回退。不能与 `auto`、提案、强制审查、澄清或等锁时间混用。
+- `waiting` 表示请求已持久化且尚未取得执行权。同版本后台重新启动后重新检查目录、任务修订、路由、权限、额度和预算。发现变动会停止，原因见执行错误。模型额度仍以本机声明为准。
+- `active` 表示已取得名额。后台退出时，若原工作进程仍在运行，继续等待该进程退出并保留写锁。退出后按中断记录文件，交给使用者核对，禁止无依据重发。原生会话 ID 可核实时可用 `--continue` 发起新的明确指令。没有回执时应检查已有产物。
+- `released` 仅表示名额已释放，验证和复审可能尚未结束。`cancelled` 表示还在排队时取消。执行状态与交付验收仍各自独立。
+- 排队不同于把正在运行的进程迁移到另一台机器。升级、降级前请清空或取消等待任务，确认写锁、工作任务与流水线均已结束，备份本地数据库与配置。旧版本应配合升级前的数据库副本使用。
+
+## 调度与恢复
+
+### 单任务
+
+```powershell
+sodus debug dispatch native-codex dsh
+sodus debug dispatch native-codex dsh --harness codex
+sodus debug dispatch codex claude --billing subscription
+```
+
+预览只查本地信息，包含候选端点、计费声明、排除原因和实际可传给 CLI 的型号。设定 `--model` 后，无法由命令行固定该型号的入口不能入选。选择范围限于具名候选，先按本地或已确认包含用量筛选优先级，其余按给定顺序。未声明通道时显示 `unknown`，它仍可能消耗额度。如需禁止额外付费，使用前面的 `included_only` 策略。登录和套餐字段仅作证据，不能代替额度确认。
+
+真正执行的命令会调用模型。以下写法把本次候选限于 Codex，并要求执行条件与预览一致。
+
+```powershell
+$preview = sodus debug dispatch native-codex --harness codex | ConvertFrom-Json
+if ($preview.selected) {
+    sodus run $id --candidate native-codex --harness codex --expect-dispatch $preview.selected.fingerprint --request-id sample-01
+}
+```
+
+`--candidate` 可重复。选定后绑定具体提供方，启动失败不再改走其他候选。与直接 `--route`、`--continue` 或 `--resume` 分开使用。原生续接仍用 `sodus run --continue run-…`。模型变更后应再次检查预览。路径和版本匹配不能排除 Harness 私有设置或服务端别名变化。
+
+### 已批准的多节点计划
+
+```powershell
+sodus plan schedule <id> --route native-codex --assign check=dsh
+sodus plan execute <id> --route native-codex --assign check=dsh --no-wait
+sodus plan show <id>
+sodus plan resume <id> --wait
+```
+
+`schedule` 不创建任务。0.15 的优先级为节点 `--assign`、整体 `--route`、原节点 `route_hint`。0.14 及更早版本优先使用节点提示。计划里的每条路由仍按自身配置运行，可能有提供方回退链。预览列出端点及计费声明，实际可用性和预算在启动时检查。执行要求原有的人工批准。节点按依赖顺序串行，直接前驱的交接按所属任务、执行 ID 和摘要读取。指定 `verified_deps` 才会要求相应前驱通过机器验收。请勿在交接中存放敏感信息。
+
+失败后查看每个节点的 `run_id`。重启不会自动补发。显式 `resume` 仅用于有原分配记录的已批准失败计划。已完成节点跳过，未启动的节点可以继续。无法确认的执行、已有失败执行、已修订任务或已变更的待执行路由配置都会阻止恢复。此时先核对原记录，必要时使用 `sodus plan replan <id> --feedback TEXT` 创建新版本并重新审查。新计划不会覆盖旧计划。

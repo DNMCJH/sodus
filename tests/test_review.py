@@ -224,3 +224,28 @@ def test_review_run_and_evidence_agree(tmp_path, monkeypatch, status, reply, ok,
     assert child["kind"] == "review"
     assert child["parent_run_id"] == target["id"]
     assert start_options["readonly"] is True
+
+
+def test_review_cannot_accept_changed_target(tmp_path, monkeypatch):
+    from sodus import config, db
+    monkeypatch.setattr(config, "HOME", tmp_path / "home")
+    tid = db.create_task("compute")["id"]
+    target = db.create_run(tid, "codex", str(tmp_path))["id"]
+    db.update_run(target, status="completed")
+    f = tmp_path / "calc.py"
+    f.write_bytes(b"before")
+    db.add_artifact(target, tid, "file", str(f), hashlib.sha256(b"before").hexdigest(), f.name)
+    monkeypatch.setattr(review, "pick_reviewer", lambda *a: "judge")
+    def start(*args, **kwargs):
+        row = db.create_run(tid, "judge", str(tmp_path), kind="review", parent_run_id=target)
+        out = config.HOME / "runs" / row["id"]
+        out.mkdir(parents=True)
+        (out / "final.md").write_text('{"verdict":"accept","findings":[]}')
+        f.write_bytes(b"after")
+        db.update_run(row["id"], status="completed")
+        return row
+    monkeypatch.setattr(review.RUNNER, "start", start)
+    r = review.run_review(target)
+    assert not r["ok"] and r["verdict"] == "unknown"
+    assert "changed" in r["error"]
+    assert db.events_filtered(r["review_run"], ("review.done",))[0]["payload"]["ok"] is False

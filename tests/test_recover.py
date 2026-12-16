@@ -762,3 +762,15 @@ def test_summary_mentions_a_start_error():
         {"retried": [], "skipped": [], "errors": [{"run_id": "run-1"}]}
     )
     assert "could not start" in text
+
+
+@pytest.mark.parametrize("kind", ["review", "ask", "plan", "plan_review"])
+def test_recovery_does_not_convert_special_work_to_plain_run(work, kind):
+    row = make_run(work, ORPHAN, kind=kind)
+    assert recover.retry_plan(row)["gate"] == "managed-step"
+
+
+def test_recovery_leaves_pipeline_retries_to_the_pipeline(work):
+    row = make_run(work, ORPHAN)
+    db.append_event(row["id"], 1, "fix.requested", {"round": 1})
+    assert recover.retry_plan(row)["gate"] == "managed-step"

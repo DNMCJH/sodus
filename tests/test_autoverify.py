@@ -131,3 +131,52 @@ def test_the_marker_detector_only_knows_standard_suites(tmp_path):
     assert verify.detect(tmp_path) is None
     (tmp_path / "go.mod").write_text("module x\n", encoding="utf-8")
     assert verify.detect(tmp_path)["kind"] == "go"
+
+
+def test_task_handoff_runs_once_and_status_tracks_evidence(tmp_path, monkeypatch, mcp_http):
+    import json
+    from sodus import mcp, report
+
+    work = _rig(tmp_path, monkeypatch, WRITER)
+    monkeypatch.delenv("SODUS_ROLE", raising=False)
+    monkeypatch.delenv("SODUS_DEPTH", raising=False)
+    (work / "test_output.py").write_text(
+        "from pathlib import Path\ndef test_output():\n    assert Path('out.txt').read_text() == 'done'\n",
+        encoding="utf-8",
+    )
+    def invoke(name, **kw):
+        r = mcp.call_tool("sodus_" + name, kw)
+        assert not r["isError"], r
+        return json.loads(r["content"][0]["text"])
+    tid = invoke("task_create", title="contract", description="Write out.txt", acceptance="python -m pytest -q",
+                 request_id="create-1")["task_id"]
+    args = dict(task_id=tid, route="fake", cwd=str(work), request_id="write-1")
+    started = invoke("run", **args)
+    rid = started["run_id"]
+    assert runner.RUNNER.wait(rid, timeout=60)["status"] == "completed"
+    assert invoke("run", **args)["run_id"] == rid
+    assert len(db.list_runs(tid)) == 1
+    ctx = invoke("task_context", task_id=tid)
+    assert ctx["delivery"] == "verified" and not ctx["unmet"]
+    assert ctx["handoff"]["from_run_id"] == rid
+    assert ctx["attempts"][0]["reported_model"] == "fake"
+    assert invoke("run_status", run_id=rid)["delivery"] == "verified"
+    (work / "out.txt").write_text("changed", encoding="utf-8")
+    assert invoke("task_context", task_id=tid)["delivery"] == "stale"
+    assert invoke("run_status", run_id=rid)["delivery"] == "stale"
+    assert report.collect(tid)["delivery"] == "stale"
+    assert len(db.list_runs(tid)) == 1
+
+
+def test_incomplete_file_inventory_cannot_certify_delivery(tmp_path, monkeypatch):
+    from sodus import task_context
+    many = WRITER.replace('pathlib.Path("out.txt").write_text("done", encoding="utf-8")',
+                          '[pathlib.Path(f"{i}.txt").write_text("done") for i in range(51)]')
+    work = _rig(tmp_path, monkeypatch, many)
+    (work / "test_ok.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+    tid = db.create_task("Generate files", "python -m pytest -q")["id"]
+    row = runner.RUNNER.start(tid, "fake", cwd=str(work))
+    assert runner.RUNNER.wait(row["id"], timeout=60)["status"] == "completed"
+    result = task_context.read(tid)
+    assert result["delivery"] == "unverified"
+    assert result["artifacts_truncated"] and len(result["artifacts"]) == 50

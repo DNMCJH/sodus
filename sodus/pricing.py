@@ -71,6 +71,14 @@ def _basename(model: str) -> str:
     return str(model or "").strip().split("/")[-1]
 
 
+# Published China holiday periods. Weekend days remain off peak.
+# State Council notices 2025-11-04 and 2026-11-06. Retain the year in the quote.
+_HOLIDAYS = {
+    2026: ((1, 1, 3), (2, 15, 23), (4, 4, 6), (5, 1, 5), (6, 19, 21), (9, 25, 27), (10, 1, 7)),
+    2027: ((1, 1, 3), (2, 5, 13), (4, 3, 5), (5, 1, 5), (6, 9, 9), (9, 15, 15), (10, 1, 7)),
+}
+
+
 def is_peak(at: float | None = None) -> bool:
     """Is `at` inside DeepSeek's peak window, in Beijing time?
 
@@ -79,6 +87,8 @@ def is_peak(at: float | None = None) -> bool:
     """
     moment = time.time() if at is None else float(at)
     local = datetime.datetime.fromtimestamp(moment, tz=BEIJING)
+    if any(local.month == m and first <= local.day <= last for m, first, last in _HOLIDAYS.get(local.year, ())):
+        return False
     if local.weekday() >= 5:  # Saturday, Sunday
         return False
     for start, end in PEAK_WINDOWS:
@@ -194,7 +204,7 @@ def price(
                 + usage["output_tokens"] * active["output_peak"]
             )
             / 1_000_000,
-            6,
+            8,
         )
         detail.update(
             {

@@ -101,6 +101,11 @@ def add(sub) -> None:
     p = sub.add_parser("down", help="stop the daemon this machine's state file points at")
     p.set_defaults(func=down_cmd, needs_daemon=False)
 
+    p = sub.add_parser("capabilities", help="local harness and route configuration, without dispatch")
+    p.add_argument("--route", default="")
+    p.add_argument("--run-id", default="", help="read observed evidence of an existing run")
+    p.set_defaults(func=capabilities_cmd, needs_daemon=False)
+
     p = sub.add_parser("agents", help="adapter readiness")
     p.set_defaults(func=agents_cmd)
 
@@ -353,6 +358,15 @@ def down_cmd(args) -> int:
         return 0
     print(f"FAIL  {result.get('note', 'daemon still answering')}")
     return 1
+
+
+def capabilities_cmd(args) -> int:
+    from ... import capabilities
+    try:
+        print(json.dumps(capabilities.describe(args.route, args.run_id), ensure_ascii=False, indent=2))
+    except KeyError:
+        raise ValueError("unknown route or run") from None
+    return 0
 
 
 def agents_cmd(args) -> int:

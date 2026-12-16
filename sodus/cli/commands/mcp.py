@@ -11,6 +11,8 @@ import tempfile
 import tomllib
 from datetime import datetime
 
+from ... import config
+
 def _mcp_command() -> str:
     """The host must not pop a console window for an stdio server.
 
@@ -35,8 +37,8 @@ def _toml_string(value):
 
 def add_install(parser):
     sub = parser.add_subparsers(dest="mcp_command")
-    p = sub.add_parser("install", help="configure Codex / Claude / DSH / opencode MCP")
-    p.add_argument("--host", action="append", help="codex|claude|dsh|opencode; repeat or comma-separate (default: all)")
+    p = sub.add_parser("install", help="configure Codex / Claude / DSH / opencode / Pi / agy MCP")
+    p.add_argument("--host", action="append", help="codex|claude|dsh|opencode|pi|agy; repeat or comma-separate")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true")
     mode.add_argument("--uninstall", action="store_true")
@@ -97,7 +99,7 @@ def _merge(host, text, uninstall):
             obj["mcp_servers"] = tables
         if before_other != after_other:
             raise ValueError("cannot safely preserve unrelated TOML settings")
-    elif host in ("claude", "opencode"):
+    elif host in ("claude", "opencode", "pi", "agy"):
         data = json.loads(text) if text.strip() else {}
         key = 'mcp' if host == 'opencode' else 'mcpServers'
         if not isinstance(data, dict) or not isinstance(data.get(key, {}), dict):
@@ -105,8 +107,10 @@ def _merge(host, text, uninstall):
         current = data.get(key, {}).get('sodus')
         if current is not None and not isinstance(current, dict):
             raise ValueError("sodus must be an object")
-        expected = ({"type": "local", "command": [COMMAND, *ARGS], "enabled": True}
-                    if host == 'opencode' else dict(expected, type="stdio"))
+        if host == "opencode":
+            expected = {"type": "local", "command": [COMMAND, *ARGS], "enabled": True}
+        elif host == "claude":
+            expected["type"] = "stdio"
         if uninstall:
             data.get(key, {}).pop('sodus', None)
         else:
@@ -156,19 +160,26 @@ def _merge(host, text, uninstall):
 
 
 def install(args):
-    hosts = list(dict.fromkeys(h.strip() for item in (args.host or ['codex,claude,dsh,opencode']) for h in item.split(',')))
-    if any(h not in ('codex', 'claude', 'dsh', 'opencode') for h in hosts):
-        raise ValueError("--host must be codex|claude|dsh|opencode")
+    defaults = ["codex","claude","dsh","opencode"] + [
+        v for v in config.native_vendors() if v in ("pi","agy")]
+    hosts = list(dict.fromkeys(h.strip() for item in (args.host or defaults) for h in item.split(',')))
+    if any(h not in config.HARNESS_VENDORS for h in hosts):
+        raise ValueError("--host must be codex|claude|dsh|opencode|pi|agy")
     failed = False
     for host in hosts:
-        dsh_home = args.dsh_home or os.environ.get('DSH_HOME')
-        if host == 'dsh' and not dsh_home:
-            print('dsh: missing — 跳过 DSH：未设置 DSH_HOME / --dsh-home')
-            continue
-        path = {'codex': Path.home() / '.codex/config.toml', 'claude': Path.home() / '.claude.json',
-                'opencode': Path(args.opencode_config or os.environ.get('OPENCODE_CONFIG') or
-                    str(Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'opencode/opencode.json')),
-                'dsh': Path(dsh_home or '.') / 'cordis.patch.yml'}[host]
+        if host == "dsh":
+            path = Path(args.dsh_home).expanduser() if args.dsh_home else config.harness_home("dsh")
+            if not (args.dsh_home or os.environ.get("DSH_HOME") or config.harness_options("dsh").get("home") or path.is_dir()):
+                print("dsh: missing — 跳过 DSH：未找到配置目录")
+                continue
+            path = path / "cordis.patch.yml"
+        elif host == "codex":
+            path = config.harness_home("codex") / "config.toml"
+        elif host in ("claude","pi","agy"):
+            path = config.json_mcp_path(host)
+        else:
+            path = Path(args.opencode_config or os.environ.get("OPENCODE_CONFIG")
+                        or config.harness_home("opencode") / "opencode.json")
         try:
             text = path.read_text(encoding='utf-8') if path.exists() else ''
             state, updated = _merge(host, text, args.uninstall)

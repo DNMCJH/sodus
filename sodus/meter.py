@@ -74,8 +74,8 @@ def _deepseek(provider: providers.Provider, secrets: dict[str, str]) -> Reading 
         return None
     try:
         body = _get_json(DEEPSEEK_BALANCE, token)
-        info = (body.get("balance_infos") or [{}])[0]
-        return Reading(value=float(info["total_balance"]), unit="cny", kind="balance")
+        info = next((item for item in body.get("balance_infos", []) if item.get("currency") == "CNY"), None)
+        return Reading(value=float(info["total_balance"]), unit="cny", kind="balance") if info else None
     except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, ValueError, KeyError):
         return None
 
@@ -99,7 +99,7 @@ def read(
         return None
     if settle_from is None:
         return first
-    while time.time() < deadline and first.value <= settle_from.value:
+    while time.time() < deadline and delta(settle_from, first) == 0:
         time.sleep(0.8)
         again = reader(provider, secrets)
         if again is None:

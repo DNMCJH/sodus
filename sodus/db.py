@@ -270,7 +270,33 @@ def _migrate_v8(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE plan_execution ADD COLUMN feedback TEXT")
 
 
-_MIGRATIONS = ((2, _migrate_v2), (3, _migrate_v3), (4, _migrate_v4), (5, _migrate_v5), (6, _migrate_v6), (7, _migrate_v7), (8, _migrate_v8))
+def _migrate_v9(conn: sqlite3.Connection) -> None:
+    conn.execute("""CREATE TABLE IF NOT EXISTS operation_request (
+        workspace_id TEXT NOT NULL, action TEXT NOT NULL, request_id TEXT NOT NULL,
+        digest TEXT NOT NULL, target_id TEXT NOT NULL, created_at REAL NOT NULL, failed INTEGER DEFAULT 0,
+        PRIMARY KEY(workspace_id,action,request_id))""")
+
+
+def _migrate_v10(conn: sqlite3.Connection) -> None:
+    for table, column in (("task", "revision"), ("run", "task_revision")):
+        if column not in {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0")
+    conn.execute("""CREATE TABLE IF NOT EXISTS task_revision (
+        id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, task_id TEXT NOT NULL REFERENCES task(id),
+        revision INTEGER NOT NULL, correction TEXT NOT NULL, previous_acceptance TEXT,
+        acceptance TEXT, created_at REAL NOT NULL, UNIQUE(workspace_id,task_id,revision))""")
+
+
+def _migrate_v11(conn: sqlite3.Connection) -> None:
+    conn.execute("""CREATE TABLE IF NOT EXISTS run_schedule (
+        run_id TEXT PRIMARY KEY REFERENCES run(id), workspace_id TEXT NOT NULL,
+        harness TEXT NOT NULL, provider TEXT NOT NULL, phase TEXT NOT NULL,
+        queued_at REAL NOT NULL, admitted_at REAL, released_at REAL,
+        reason TEXT NOT NULL DEFAULT '', worker_pid INTEGER, ticket_json TEXT)""")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_run_schedule_state ON run_schedule(phase,workspace_id,queued_at)")
+
+
+_MIGRATIONS = ((2, _migrate_v2), (3, _migrate_v3), (4, _migrate_v4), (5, _migrate_v5), (6, _migrate_v6), (7, _migrate_v7), (8, _migrate_v8), (9, _migrate_v9), (10, _migrate_v10), (11, _migrate_v11))
 
 
 SCHEMA_VERSION = max(version for version, _ in _MIGRATIONS)
@@ -487,6 +513,31 @@ def observations(start: float | None = None, end: float | None = None) -> list[d
         return [dict(row) for row in c.execute(sql, args)]
 
 
+def dsh_windows(start: float, end: float) -> dict[str, list[tuple[float, float]]]:
+    """Bound overlap to this workspace's recorded, metered turns, not entire sessions."""
+    with connect() as c:
+        runs = c.execute(
+            "SELECT started_at,ended_at,session_ref_json,usage_json FROM run WHERE workspace_id=?"
+            " AND agent IN ('dsh','native-dsh') AND started_at<=? AND ended_at>=?"
+            " AND session_ref_json IS NOT NULL AND usage_json IS NOT NULL",
+            (config.workspace_id(), end + 0.001, start),
+        ).fetchall()
+    result = {}
+    for row in runs:
+        try:
+            ref = json.loads(row["session_ref_json"])
+            usage = json.loads(row["usage_json"])
+            sid = ref["session_id"].removeprefix("session-")
+            if not sid or not any(usage.get(k) for k in ("input_tokens","output_tokens","cache_read","cache_write")):
+                continue
+            attempt = (usage.get("attempts") or [{}])[-1]
+            left, right = (attempt.get(k) or row[k] for k in ("started_at", "ended_at"))
+            result.setdefault(sid, []).append((int(left * 1000) / 1000, float(right)))
+        except (KeyError, ValueError, TypeError, AttributeError, IndexError):
+            continue
+    return result
+
+
 def observation_cursor(key: str) -> dict | None:
     with connect() as c:
         row = c.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
@@ -575,19 +626,87 @@ def runs_for_session(sid: str) -> list[dict]:
     return [dict(r) for r in rows]
 
 
+class RequestConflict(ValueError):
+    pass
+
+
+def claim_request(conn, action: str, body: dict) -> tuple[str, bool]:
+    """Reserve a resource ID before dispatch. Unresolved claims must never be replayed."""
+    key = body.get("request_id")
+    if not isinstance(key, str) or not key.strip() or len(key) > 160:
+        raise ValueError("request_id must be a non-empty string up to 160 characters")
+    args = {k: v for k, v in body.items() if k != "request_id"}
+    digest = hashlib.sha256(json.dumps(args, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    ident = new_id(action)
+    ws = config.workspace_id()
+    inserted = conn.execute(
+        "INSERT INTO operation_request(workspace_id,action,request_id,digest,target_id,created_at)"
+        " VALUES (?,?,?,?,?,?) ON CONFLICT(workspace_id,action,request_id) DO NOTHING",
+        (ws, action, key, digest, ident, now()),
+    ).rowcount
+    if inserted:
+        return ident, True
+    row = conn.execute(
+        "SELECT digest,target_id,failed FROM operation_request WHERE workspace_id=? AND action=? AND request_id=?",
+        (ws, action, key),
+    ).fetchone()
+    if row["digest"] != digest:
+        raise RequestConflict("request_id_conflict")
+    if row["failed"]:
+        raise RequestConflict(f"request_failed: {row['target_id']}")
+    return row["target_id"], False
+
+
+def create_task_once(body: dict) -> tuple[dict, bool]:
+    """Insert the task, its session and the replay mapping in one transaction."""
+    with connect() as conn:
+        tid, first = (claim_request(conn, "task", body)
+                      if "request_id" in body else (new_id("task"), True))
+        if first:
+            goal = body.get("goal", "")
+            session = body.get("session_id")
+            if not session:
+                session = new_id("ses")
+                conn.execute(
+                    "INSERT INTO session(id, workspace_id, workspace, title, created_at)"
+                    " VALUES(?,?,?,?,?)",
+                    (session, config.workspace_id(), str(Path.cwd()), "", now()),
+                )
+            conn.execute(
+                "INSERT INTO task(id, workspace_id, session_id, title, goal, acceptance, created_at)"
+                " VALUES(?,?,?,?,?,?,?)",
+                (tid, config.workspace_id(), session, body.get("title") or goal[:60],
+                 goal, body.get("acceptance", ""), now()),
+            )
+    result = get_task(tid)
+    if not result:
+        raise RequestConflict("request_target_missing")
+    return result, first
+
+
+def reserve_run(body: dict) -> tuple[str, dict | None]:
+    with connect() as conn:
+        rid, first = claim_request(conn, "run", body)
+    if first:
+        return rid, None
+    run = get_run(rid)
+    if not run:
+        raise RequestConflict(f"request_pending: {rid}; check previous attempt before resubmitting")
+    return rid, run
+
+
 def create_task(
     goal: str, acceptance: str = "", session_id: str | None = None, title: str = ""
 ) -> dict:
-    tid = new_id("task")
-    if not session_id:
-        session_id = create_session(str(Path.cwd()))["id"]
+    return create_task_once(dict(goal=goal, acceptance=acceptance, session_id=session_id, title=title))[0]
+
+
+def reject_request(rid: str) -> None:
+    """A rejected claim without a run must not look like a live dispatch."""
     with connect() as c:
-        c.execute(
-            "INSERT INTO task(id, workspace_id, session_id, title, goal, acceptance, created_at)"
-            " VALUES(?,?,?,?,?,?,?)",
-            (tid, config.workspace_id(), session_id, title or goal[:60], goal, acceptance, now()),
-        )
-    return get_task(tid)
+        c.execute("UPDATE operation_request SET failed=1 WHERE workspace_id=? AND action='run'"
+                  " AND target_id=? AND NOT EXISTS (SELECT 1 FROM run WHERE id=?)",
+                  (config.workspace_id(), rid, rid))
 
 
 def get_task(tid: str) -> dict:
@@ -597,6 +716,69 @@ def get_task(tid: str) -> dict:
             (tid, config.workspace_id()),
         ).fetchone()
     return dict(row) if row else {}
+
+
+def task_revisions(task: dict) -> list[dict]:
+    """Return the history as of the supplied snapshot, never a later correction."""
+    if not task.get("revision"):
+        return []
+    with connect() as c:
+        rows = c.execute(
+            "SELECT * FROM task_revision WHERE workspace_id=? AND task_id=? AND revision<=? ORDER BY revision",
+            (config.workspace_id(), task["id"], task["revision"]),
+        ).fetchall()
+    if len(rows) != task["revision"]:
+        raise RequestConflict("incomplete task revision history")
+    return [dict(row) for row in rows]
+
+
+def revise_task(tid: str, body: dict) -> tuple[dict, bool]:
+    if not isinstance(body, dict) or body.keys() - {"correction", "expected_revision", "request_id", "acceptance"}:
+        raise ValueError("invalid revision fields")
+    expected = body.get("expected_revision")
+    if type(expected) is not int or expected < 0:
+        raise ValueError("expected_revision must be a non-negative integer")
+    for key in ("correction", "acceptance"):
+        if key == "acceptance" and key not in body:
+            continue
+        if not isinstance(body.get(key), str) or not body[key].strip():
+            raise ValueError(f"{key} must be non-empty")
+    ws = config.workspace_id()
+    with connect() as c:
+        # This first write serializes competing corrections and run reservations.
+        ident, first = claim_request(c, "revision", {**body, "task_id": tid})
+        if first:
+            task = c.execute("SELECT * FROM task WHERE id=? AND workspace_id=?", (tid, ws)).fetchone()
+            if not task:
+                raise KeyError(tid)
+            if task["revision"] != expected:
+                raise RequestConflict("task_revision_changed")
+            busy = c.execute(
+                "SELECT 1 FROM run r LEFT JOIN write_lock w ON w.run_id=r.id AND w.released_at IS NULL"
+                " WHERE r.task_id=? AND r.workspace_id=? AND"
+                " (r.status IN ('queued','running','stalled') OR w.run_id IS NOT NULL) LIMIT 1",
+                (tid, ws),
+            ).fetchone()
+            pipeline = c.execute(
+                "SELECT 1 FROM pipeline WHERE workspace_id=? AND status IN ('queued','running')"
+                " AND instr(params_json,?)>0 LIMIT 1", (ws, tid),
+            ).fetchone()
+            executing = c.execute(
+                "SELECT 1 FROM plan_node n JOIN plan p ON n.plan_id=p.id WHERE n.task_id=?"
+                " AND p.workspace_id=? AND p.status IN ('executing','materializing') LIMIT 1", (tid, ws),
+            ).fetchone()
+            if busy or pipeline or executing:
+                raise RequestConflict("task_busy")
+            acceptance = body.get("acceptance", task["acceptance"])
+            c.execute("INSERT INTO task_revision(id,workspace_id,task_id,revision,correction,"
+                      "previous_acceptance,acceptance,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                      (ident, ws, tid, expected + 1, body["correction"], task["acceptance"], acceptance, now()))
+            c.execute("UPDATE task SET revision=?, acceptance=?, status='open' WHERE id=? AND workspace_id=?",
+                      (expected + 1, acceptance, tid, ws))
+        row = c.execute("SELECT * FROM task_revision WHERE id=? AND workspace_id=?", (ident, ws)).fetchone()
+        if not row:
+            raise RequestConflict("request_target_missing")
+        return dict(row), first
 
 
 def set_run_session_ref(run_id: str, session_ref: dict) -> bool:
@@ -652,6 +834,8 @@ def create_run(
     owner_pid: int | None = None,
     owner_host: str = "",
     kind: str = "work",
+    expected_revision: int | None = None,
+    admission: dict | None = None,
 ) -> dict:
     """Create a run, optionally taking the write lock on its directory.
 
@@ -669,7 +853,8 @@ def create_run(
         try:
             _insert_run(rid, task_id, agent, cwd, parent_run_id, note, effort, model,
                         route, provider, profile, key if lock else "",
-                        owner_pid=owner_pid, owner_host=owner_host, kind=kind)
+                        owner_pid=owner_pid, owner_host=owner_host, kind=kind,
+                        expected_revision=expected_revision, admission=admission)
             return get_run(rid)
         except Busy as busy:
             if attempt == 0 and release_if_finished(busy.holder):
@@ -694,12 +879,20 @@ def _insert_run(
     owner_pid: int | None = None,
     owner_host: str = "",
     kind: str = "work",
+    expected_revision: int | None = None,
+    admission: dict | None = None,
 ) -> None:
     with connect() as c:
+        c.execute("BEGIN IMMEDIATE")
+        snapshot = c.execute("SELECT revision FROM task WHERE id=? AND workspace_id=?",
+                             (task_id, config.workspace_id())).fetchone()
+        revision = snapshot["revision"] if snapshot else 0
+        if expected_revision is not None and (not snapshot or revision != expected_revision):
+            raise RequestConflict("task_revision_changed")
         c.execute(
             "INSERT INTO run(id, workspace_id, task_id, agent, cwd, parent_run_id, note,"
-            " kind, effort, model, route, provider, profile, owner_pid, owner_host, started_at)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " kind, effort, model, route, provider, profile, owner_pid, owner_host, started_at, task_revision)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 rid,
                 config.workspace_id(),
@@ -716,9 +909,16 @@ def _insert_run(
                 profile,
                 os.getpid() if owner_pid is None else owner_pid,
                 owner_host or socket.gethostname(),
-                now(),
+                now(), revision,
             ),
         )
+        if lock_key:
+            conflict = overlapping_writer(c, lock_key)
+            if conflict:
+                raise Busy(lock_key, conflict)
+        if admission:
+            from . import scheduler
+            scheduler.register(c,rid,admission)
         if not lock_key:
             return
         try:
@@ -742,9 +942,20 @@ def holder_of(conn: sqlite3.Connection, key: str) -> dict:
     return dict(row) if row else {}
 
 
+def overlapping_writer(conn, key: str) -> dict:
+    target = Path(key)
+    for row in conn.execute("SELECT l.*, r.agent, r.route, r.status AS run_status"
+                            " FROM write_lock l LEFT JOIN run r ON r.id=l.run_id"
+                            " WHERE l.released_at IS NULL ORDER BY l.acquired_at"):
+        root = Path(row["cwd"])
+        if target.is_relative_to(root) or root.is_relative_to(target):
+            return dict(row)
+    return {}
+
+
 def write_holder(cwd: str) -> dict:
     with connect() as c:
-        return holder_of(c, str(Path(cwd).resolve()))
+        return overlapping_writer(c, str(Path(cwd).resolve()))
 
 
 def release_write(run_id: str) -> None:
@@ -770,7 +981,8 @@ def release_if_finished(holder: dict) -> bool:
     with connect() as c:
         row = c.execute("SELECT status FROM run WHERE id=?", (run_id,)).fetchone()
     status = row["status"] if row else None
-    if status in ("completed", "failed") or status is None:
+    # Merge locks are intentionally not backed by run rows.
+    if status in ("completed", "failed"):
         release_write(run_id)
         return True
     return False
@@ -794,6 +1006,10 @@ def lock_path(path: str, owner: str) -> tuple[bool, dict]:
     """
     key = str(Path(path).resolve())
     with connect() as c:
+        c.execute("BEGIN IMMEDIATE")
+        conflict = overlapping_writer(c,key)
+        if conflict:
+            return False, conflict
         try:
             c.execute(
                 "INSERT INTO write_lock(id, workspace_id, cwd, run_id, acquired_at)"
@@ -895,32 +1111,65 @@ def runs_in_window(
         return [dict(row) for row in c.execute(sql, args).fetchall()]
 
 
-def verify_states(run_ids: list[str]) -> dict[str, str]:
-    """Per-run verification mark.
-
-    'ok'   a test run passed for this run
-    'red'  tests ran and failed
-    'none' nothing was ever executed — the status is only an exit code
-
-    Kept out of the run row on purpose: an exit code is a fact, and whether the
-    work was checked is a different fact that must not be flattened into it.
-    """
+def verification_checks(run_ids: list[str]) -> dict[str, list[dict]]:
+    """Latest attempt per command within each run, in start order."""
     if not run_ids:
         return {}
     marks = ",".join("?" * len(run_ids))
     with connect() as c:
         rows = c.execute(
-            f"SELECT run_id, type FROM event WHERE run_id IN ({marks})"
-            " AND type IN ('verify.green', 'verify.red')",
-            tuple(run_ids),
+            f"SELECT e.run_id,e.type,e.payload_json,e.seq FROM event e JOIN run r ON r.id=e.run_id"
+            f" WHERE r.workspace_id=? AND e.run_id IN ({marks}) AND e.type LIKE 'verify.%'"
+            " ORDER BY e.run_id,e.seq,e.id",
+            (config.workspace_id(), *run_ids),
         ).fetchall()
-    out: dict[str, str] = {}
+    grouped = {}
+    started = set()
     for row in rows:
-        if row["type"] == "verify.green":
-            out[row["run_id"]] = "ok"
-        elif out.get(row["run_id"]) != "ok":
-            out[row["run_id"]] = "red"
-    return out
+        rid, phase = row["run_id"], row["type"][7:]
+        data = json.loads(row["payload_json"])
+        if data.get("expected_failure") or phase == "retry":
+            continue
+        cmd = data.get("cmd") or []
+        key = json.dumps(cmd)
+        attempt = data.get("check_id")
+        bucket = grouped.setdefault(rid, {})
+        if phase == "tests_changed":
+            bucket["baseline"] = {"state": "changed", "files": data.get("files", [])}
+            continue
+        if phase == "started":
+            if attempt:
+                started.add((rid, attempt))
+            state = "pending"
+        else:
+            if phase not in ("green", "red", "infra", "invalid_red") and not data.get("formal"):
+                continue
+            if (rid, attempt) in started and bucket.get(key, {}).get("check_id") != attempt:
+                continue
+            if data.get("stale"):
+                state = "stale"
+            elif phase in ("invalid_red", "infra") or data.get("infra"):
+                state = "error"
+            elif phase == "red" or data.get("ok") is False:
+                state = "red"
+            else:
+                state = "ok" if phase == "green" or data.get("ok") is True else "unknown"
+        bucket[key] = dict(cmd=cmd, check_id=attempt, state=state, seq=row["seq"],
+                           path=data.get("path"), sha256=data.get("sha256"), exit=data.get("exit"),
+                           subject=data.get("subject"))
+    return {rid: list(items.values()) for rid, items in grouped.items() if items}
+
+
+def check_mark(checks: list[dict]) -> str:
+    """Keep legacy ok/red/none spelling. Never let one success hide an open check."""
+    states = {check["state"] for check in checks}
+    if states & {"red", "error", "changed", "stale"}:
+        return "red"
+    return "ok" if states == {"ok"} else "none"
+
+
+def verify_states(run_ids: list[str]) -> dict[str, str]:
+    return {rid: check_mark(items) for rid, items in verification_checks(run_ids).items()}
 
 
 def count_runs(kind: str | None = None) -> int:
@@ -1121,12 +1370,12 @@ def add_handoff(task_id: str, from_run_id: str, path: str, digest: str) -> None:
         )
 
 
-def latest_handoff(task_id: str) -> dict:
+def latest_handoff(task_id: str, run_id: str | None = None) -> dict:
     with connect() as c:
         row = c.execute(
             "SELECT * FROM handoff WHERE task_id=? AND workspace_id=?"
-            " ORDER BY created_at DESC LIMIT 1",
-            (task_id, config.workspace_id()),
+            " AND (? IS NULL OR from_run_id=?) ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            (task_id, config.workspace_id(), run_id, run_id),
         ).fetchone()
     return dict(row) if row else {}
 

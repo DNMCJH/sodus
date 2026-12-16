@@ -306,3 +306,48 @@ def test_garbage_does_not_raise():
     assert adapters.parse("claude", "not json") == []
     assert adapters.parse("nope", "{}")[0]["type"] == "raw"
     assert adapters.parse("opencode", "") == []
+
+
+def test_codex_inclusive_prompt_and_mcp_events():
+    usage, = adapters.parse("codex", json.dumps({"type":"turn.completed",
+        "usage":{"input_tokens":1500,"cached_input_tokens":1000,"output_tokens":12}}))
+    assert (usage["input_tokens"],usage["cache_read"],usage["output_tokens"]) == (500,1000,12)
+    item = dict(type="mcp_tool_call",id="one",server="docs",tool="search",arguments={"text":"private"})
+    call, = adapters.parse("codex",json.dumps(dict(type="item.started",item=item)))
+    assert call["name"] == "mcp__docs__search" and "private" not in str(call)
+    result, = adapters.parse("codex",json.dumps(dict(type="item.completed",item=dict(item,status="failed"))))
+    assert result["type"]=="tool_result" and result["ok"] is False
+    failed, = adapters.parse("codex",json.dumps(dict(type="turn.failed",error=dict(message="unavailable"))))
+    assert failed["type"]=="error" and failed["message"]=="unavailable"
+
+
+def test_claude_reports_declarations_without_private_configuration():
+    event, = adapters.parse("claude",json.dumps(dict(type="system",subtype="init",session_id="id",
+        tools=["tool"],skills=["private"],plugins=[{"path":"private"}],
+        mcp_servers=[dict(name="private",status="connected"),dict(name="other",status="failed")])))
+    assert event["declared"] == dict(tools=1,skills=1,plugins=1,mcp_servers=2,mcp_connected=1)
+    assert "private" not in str(event)
+    unknown, = adapters.parse("claude",json.dumps(dict(type="system",subtype="init",session_id="id")))
+    assert not unknown.get("declared") and unknown.get("tools") is None
+
+
+def test_claude_stream_avoids_duplicates_and_restored_session_cost(tmp_path,monkeypatch):
+    import io
+    from types import SimpleNamespace
+    from sodus import agents,runner
+    worker = runner.Runner()
+    monkeypatch.setattr(worker,"_emit",lambda *a:None)
+    step = dict(type="assistant",message=dict(id="one",usage={"input_tokens":10,"output_tokens":2}))
+    result = dict(type="result",total_cost_usd=8.0,usage={"input_tokens":20,"output_tokens":5})
+    for resume,summary in [("",True),("sess",True),("",False)]:
+        events = [step,step]+([result] if summary else [])
+        proc = SimpleNamespace(stdout=io.StringIO("".join(json.dumps(x)+"\n" for x in events)))
+        usage = dict.fromkeys(("input_tokens","output_tokens","cache_read","cache_write"),0)
+        attempt = dict(output_lines=0,usage=usage,resume_from=resume,texts=[])
+        worker._pump("test",proc,tmp_path/"raw",agents.get("claude"),attempt)
+        assert usage["input_tokens"]==(20 if summary else 10)
+        assert usage["output_tokens"]==(5 if summary else 2)
+        if summary and not resume:
+            assert usage["cost"] == 8.0
+        if resume:
+            assert usage.get("cost") is None and usage["reported_session_cost_usd"] == 8.0

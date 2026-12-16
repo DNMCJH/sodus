@@ -27,6 +27,7 @@ import threading
 import time
 from pathlib import Path
 
+from . import scheduler
 from . import adapters, agents, aplane, budget, clarify, config, coordinator, db, handoff, harness, lineage, memory, meter, policy, pricing, profiles, propose, providers, routes, verify, daemon
 
 SKIP_DIRS = {
@@ -164,14 +165,32 @@ def build_prompt(
     )
 
 
-def recent_handoff(task_id: str) -> str:
-    h = db.latest_handoff(task_id)
-    if not h:
-        return ""
+def read_handoff(task_id: str, run_id: str | None = None) -> dict:
+    """Resolve old absolute paths by identity inside this home only."""
+    result = {"path": None, "text": "", "integrity": "missing", "from_run_id": None}
+    if not task_id or not db.get_task(task_id):
+        return result
+    record = db.latest_handoff(task_id, run_id)
+    rid = record.get("from_run_id")
+    if not rid or db.get_run(rid).get("task_id") != task_id:
+        return result
+    result["from_run_id"] = rid
+    root = config.HOME / "runs"
     try:
-        return Path(h["path"]).read_text(encoding="utf-8")
-    except OSError:
-        return ""
+        path = (root / rid / "handoff.md").resolve()
+        if path.parent.parent != root.resolve() or path.parent.name != rid or path.name != "handoff.md":
+            return result
+        data = path.read_bytes()
+        digest = record.get("hash") or ""
+        if len(digest) not in (16, 64) or hashlib.sha256(data).hexdigest()[:len(digest)] != digest:
+            return dict(result, integrity="mismatch")
+        return dict(result, integrity="ok", text=data.decode("utf-8"), path=str(path))
+    except (OSError, UnicodeError, RuntimeError):
+        return result
+
+
+def recent_handoff(task_id: str) -> str:
+    return read_handoff(task_id)["text"]
 
 
 def touched_files(cwd: Path, since: float, limit: int = 50) -> list[Path]:
@@ -212,16 +231,90 @@ def should_fall_through(attempt: dict, nxt: str | None) -> bool:
     reasons: once a worker has acted, a second endpoint would replay those
     actions on top of the first one's side effects.
     """
-    if not nxt:
+    if not nxt or attempt.get("cancelled"):
         return False
     if attempt.get("ok"):
         return False
     return looks_upstream(attempt)
 
 
+def _session_state(requested, mode, returned) -> str:
+    if not requested:
+        return "fresh" if returned else "unknown"
+    if mode == "fork" and returned and returned != requested:
+        return "forked"
+    if mode == "resume" and returned == requested:
+        return "resumed"
+    return "unconfirmed"
+
+
+def continuation(body: dict) -> dict:
+    """Resolve a prior work run, never a cross-workspace or implicitly new session."""
+    from . import capabilities
+    parent = body["continue_run"]
+    if not isinstance(parent, str) or not parent.strip():
+        raise ValueError("continue_run must be a run ID")
+    old = db.get_run(parent)
+    if not old or not body.get("task_id") or old["task_id"] != body["task_id"]:
+        raise ValueError("continue_run not found in this task")
+    if (old.get("kind") or "work") != "work" or db.events_filtered(parent, ("review.done",)):
+        raise ValueError("continue_run requires a work run")
+    if old["status"] not in ("failed", "completed"):
+        raise ValueError("continue_run still active")
+    ref = json.loads(old.get("session_ref_json") or "{}")
+    if (not isinstance(ref, dict) or not isinstance(ref.get("session_id"), str)
+            or not ref["session_id"].strip() or ref.get("continuation") == "unconfirmed"):
+        raise ValueError("continue_run has no confirmed session")
+    mode = body.get("session_mode", "resume")
+    name = old.get("route") or old["agent"]
+    route = routes.resolve_for_run(name)
+    spec = agents.get(route.agent)
+    if not spec or spec.name != old["agent"] or ref.get("provider") not in (None, "", spec.vendor):
+        raise ValueError("continue_run harness changed")
+    if not spec.resume_mode or mode not in ("resume", "fork") or (mode == "fork" and not spec.fork_mode):
+        raise ValueError("unsupported native continuation mode")
+    provider = old.get("provider")
+    if not provider or provider not in route.providers:
+        raise ValueError("continue_run provider changed")
+    profile = old.get("profile") or config.active_profile()
+    home = capabilities.effective_home(spec, provider, profile)
+    if ref.get("home_id") and ref["home_id"] != capabilities.home_id(home):
+        raise ValueError("continue_run configuration home changed")
+    if not old.get("cwd") or not Path(old["cwd"]).is_dir() or body.get("propose"):
+        raise ValueError("continue_run needs the original working directory")
+    if ref.get("cwd") and Path(ref["cwd"]).resolve() != Path(old["cwd"]).resolve():
+        raise ValueError("continue_run session cwd changed")
+    if body.get("cwd") and Path(body["cwd"]).resolve() != Path(old["cwd"]).resolve():
+        raise ValueError("continue_run cwd changed")
+    pinned = dict(route=name, agent=name, parent_run_id=parent, profile=profile,
+                  session_id=ref["session_id"], provider=provider)
+    for field, value in pinned.items():
+        if body.get(field) and body[field] != value:
+            raise ValueError(f"continue_run cannot change {field}")
+    return {**body, **pinned, "cwd": old["cwd"], "session_mode": mode,
+            "effort": body.get("effort") or (old.get("effort") if spec.supports_effort else "") or "",
+            "model": body.get("model") or agents.model_argument(spec, old.get("model")) or "",
+            "note": body.get("note") or f"Continue {parent}"}
+
+
+def _task_snapshot(task_id):
+    task = db.get_task(task_id)
+    if not task:
+        raise ValueError(f"unknown task: {task_id}")
+    revisions = db.task_revisions(task)
+    if revisions:
+        changes = "\n".join(f"v{r['revision']}: {r['correction']}" for r in revisions)
+        task = {**task, "goal": f"{task['goal']}\n\n## 补充与更正（冲突时以后文为准）\n{changes}"}
+    return task
+
+
 class Runner:
     def __init__(self) -> None:
         self.procs: dict[str, subprocess.Popen] = {}
+        self._cancelled: set[str] = set()
+        self._queue_guard = threading.Lock()
+        self._draining = False
+        self._survivors = False
         self.lock = threading.Lock()
         # coordinator plans keyed by run_id; populated before thread starts,
         # consumed and cleared in _finalize()
@@ -253,6 +346,9 @@ class Runner:
         force_review: bool = False,
         skip_review: bool = False,
         clarify_first: bool = False,  # opt-in: run L1 intake before dispatch
+        reserved_id: str = "",
+        dispatch_selection: dict | None = None,
+        queue: bool = False,
     ) -> dict:
         # A per-task budget already exists; nothing stopped ten tasks from each
         # staying inside theirs and adding up to a number nobody agreed to.
@@ -261,6 +357,11 @@ class Runner:
         # Checked against the *requested* route before anything is written: an
         # expensive one must be refused before a task lookup, a profile write or
         # a worktree is created, otherwise the refusal itself leaves debris.
+        if type(queue) is not bool:
+            raise ValueError("queue must be a boolean")
+        if queue and (kind != "work" or wait or propose_run or force_review or clarify_first
+                      or route_name.strip().lower() == "auto"):
+            raise ValueError("queue requires a concrete work route without proposal, review, clarify or lock wait")
         if kind == "dream":
             from . import dream
             with db.connect() as c:
@@ -275,36 +376,25 @@ class Runner:
         if verify_run is None:
             verify_run = AUTO_VERIFY and config.auto_verify()
         profile_name0 = profile or config.active_profile()
-        run_id = db.new_id("run")
+        run_id = reserved_id or db.new_id("run")
         target = Path(cwd or Path.cwd()).resolve()
         proposal_ctx = None
-        if propose_run:
-            # The worktree is named after the run, so a branch, a worktree
-            # and a run are the same fact under three names.
-            proposal_ctx = propose.prepare(target, run_id)
-        task = db.get_task(task_id)
-        if not task:
-            raise ValueError(f"unknown task: {task_id}")
-        # `--route auto` becomes a concrete route here, before any run row
-        # exists. Every failure path below returns *some* route: the strategy
-        # layer is allowed to be wrong, never to be a single point of failure.
+        if skip_review and force_review:
+            raise ValueError("review and no-review conflict")
+        task = _task_snapshot(task_id)
+        # Resolve auto before reserving a workspace. Explicit review requirements
+        # must survive route selection, including planning errors.
         route_decision = self._decide_route(
             task, route_name, force_review, skip_review,
             clarify_first=clarify_first,
         )
-        # Store coordinator plan (present only for --route auto or --review) so
-        # _finalize can dispatch auto-review without changing all function signatures.
-        _coord_plan_json = route_decision.get("coordinator_plan")
-        if _coord_plan_json:
-            try:
-                from dataclasses import fields as _dc_fields
-                _known = {f.name for f in _dc_fields(coordinator.CoordinatorPlan)}
-                _filt = {k: v for k, v in _coord_plan_json.items() if k in _known}
-                _cp = coordinator.CoordinatorPlan(**_filt)
-                self._plans[run_id] = _cp
-            except Exception:  # noqa: BLE001
-                pass  # degraded: no auto-review for this run
+        plan_data = route_decision.get("coordinator_plan")
+        planned = coordinator.CoordinatorPlan(**plan_data) if plan_data else None
+        if force_review and (not planned or planned.review_kind == "none" or not planned.reviewer_route):
+            raise RuntimeError("requested review is unavailable")
         route = routes.resolve_for_run(route_decision["route"])
+        if route.agent.startswith("native-") and route_name != route.name:
+            raise ValueError("native profiles require an explicit route")
         if provider:
             # Continuing a session means going back to the endpoint that holds
             # its history: `--resume` looks the id up inside that endpoint's own
@@ -320,7 +410,7 @@ class Runner:
         # expensive run from eating a day that was already half spent. It is
         # checked after the route is known (auto resolves above) and before any
         # run row exists, so a refusal leaves nothing behind.
-        prof = profiles.read(profile_name0)
+        prof = profiles.Profile(name=profile_name0) if route.agent.startswith("native-") else profiles.read(profile_name0)
         gated = budget.check(
             route=route.name, model=model or route.model or prof.model or "", agent=route.agent, allow_expensive=allow_expensive
         )
@@ -331,13 +421,21 @@ class Runner:
             raise RuntimeError(f"route {route.name} is not usable: {', '.join(gap)}")
         spec = agents.get(route.agent)
         assert spec is not None  # routes.problems already checked
+        if model and not agents.model_argument(spec, model):
+            raise ValueError(f"{spec.vendor} cannot pin this model on the command line")
+        if spec.model_required and model and model != route.model:
+            raise ValueError("model must match the selected harness model")
+        if effort and not spec.supports_effort:
+            raise ValueError(f"{spec.vendor} cannot pin effort on the command line")
 
         secrets = config.load_secrets()
         table = providers.load()
+        if not any(routes.permitted(name) for name in route.providers):
+            raise RuntimeError(f"{route.name} denied by routing billing policy")
         ready = [
             name
             for name in route.providers
-            if not agents.missing(spec, table[name], secrets)
+            if routes.permitted(name) and not agents.missing(spec, table[name], secrets)
         ]
         if not ready:
             first = table[route.primary]
@@ -350,49 +448,155 @@ class Runner:
         # so the write lock stops protecting the main tree and starts
         # protecting this branch — which is exactly what makes parallel
         # work possible without weakening the rule.
+        if propose_run:
+            proposal_ctx = propose.prepare(target, run_id)
         workdir = Path(proposal_ctx["worktree"]) if proposal_ctx else target
-        prof = profiles.read(profile_name)
-        # Extract coordinator's effort recommendation if available (from --route auto or --review)
+        # Recommendations belong only to the selected automatic route.
         coord_effort = route_decision.get("recommendation", {}).get("effort", "")
+        if (route_decision.get("chosen_by") != "policy" or route_decision.get("fallback")
+                or coord_effort == "default"):
+            coord_effort = ""
+        ticket = None
+        if queue:
+            from . import dispatch
+            if not workdir.is_dir():
+                raise ValueError("queue requires an existing working directory")
+            ticket = dict(version=config.VERSION, route_id=dispatch.route_id(route.name), included=routes.included(ready[0]),
+                          handoff=include_handoff, memory=include_memory, session=session_id,
+                          mode=session_mode, verify=verify_run, readonly=readonly,
+                          allow_expensive=allow_expensive)
         run = self._claim(
             task, spec, workdir, parent_run_id, note,
-            effort or coord_effort or route.effort or prof.effort or "",
-            model or route.model or prof.model or "",
+            (effort or coord_effort or route.effort or prof.effort or "") if spec.supports_effort else "",
+            model or route.model or (prof.model if spec.vendor != "dsh" else "") or "",
             route, profile_name, wait, run_id,
+            admission=dict(harness=spec.vendor, provider=ready[0], ticket=ticket),
         )
-        # The why is written before the worker spawns, so the event stream
-        # answers "why this route" even while the run is still going. Doing it
-        # after `thread.start()` would race the worker for the same `seq`.
-        db.update_run(run["id"], kind=kind)
-        self._record_policy(run["id"], route_decision)
-        # L1: if a clarification spec was generated, persist it to run_dir
-        # and emit a coordinator event so the user knows before the run ends.
-        _clarification = route_decision.get("clarification")
-        if _clarification:
-            _run_dir = config.HOME / "runs" / run["id"]
-            _run_dir.mkdir(parents=True, exist_ok=True)
-            _cr = clarify.ClarifyResult.from_dict(_clarification)
-            _spec_path = clarify.save(_cr, task_brief(task), _run_dir)
-            self._emit(run["id"], "coordinator.clarification_needed", {
-                "scope_risk": _clarification.get("scope_risk"),
-                "estimated_effort": _clarification.get("estimated_effort"),
-                "question_count": len(_clarification.get("questions") or []),
-                "spec_path": str(_spec_path),
-                "latency_ms": _clarification.get("latency_ms"),
-                "ok": _clarification.get("ok"),
-            })
-        # The sitting row exists already (it was created with the task). Record
-        # how this run got here before the worker spawns, so `sodus lineage`
-        # answers while the run is still going instead of only after it ends.
-        lineage.attach(run, task, session_id=session_id, session_mode=session_mode)
+        try:
+            # The why is written before the worker spawns, so the event stream
+            # answers "why this route" even while the run is still going. Doing it
+            # after `thread.start()` would race the worker for the same `seq`.
+            if planned:
+                self._plans[run_id] = planned
+            db.update_run(run["id"], kind=kind)
+            if dispatch_selection is not None:
+                try:
+                    db.append_event(run_id, db.next_seq(run_id), "dispatch.selected", dispatch_selection)
+                except Exception:
+                    raise RuntimeError("dispatch receipt could not be saved")
+            self._record_policy(run["id"], route_decision)
+            # L1: if a clarification spec was generated, persist it to run_dir
+            # and emit a coordinator event so the user knows before the run ends.
+            _clarification = route_decision.get("clarification")
+            if _clarification:
+                _run_dir = config.HOME / "runs" / run["id"]
+                _run_dir.mkdir(parents=True, exist_ok=True)
+                _cr = clarify.ClarifyResult.from_dict(_clarification)
+                _spec_path = clarify.save(_cr, task_brief(task), _run_dir)
+                self._emit(run["id"], "coordinator.clarification_needed", {
+                    "scope_risk": _clarification.get("scope_risk"),
+                    "estimated_effort": _clarification.get("estimated_effort"),
+                    "question_count": len(_clarification.get("questions") or []),
+                    "spec_path": str(_spec_path),
+                    "latency_ms": _clarification.get("latency_ms"),
+                    "ok": _clarification.get("ok"),
+                })
+            # The sitting row exists already (it was created with the task). Record
+            # how this run got here before the worker spawns, so `sodus lineage`
+            # answers while the run is still going instead of only after it ends.
+            lineage.attach(run, task, session_id=session_id, session_mode=session_mode)
+        except Exception as exc:
+            self._fail(run_id, f"could not prepare worker: {exc}")
+            raise
+        if queue:
+            self._emit(run_id,"queue.waiting",dict(harness=spec.vendor,provider=ready[0]))
+            scheduler.publish(run_id)
+            self.kick_queue()
+            return db.get_run(run_id)
         thread = threading.Thread(
             target=self._execute,
             args=(run["id"], route, spec, task, workdir, secrets, profile_name,
                   include_handoff, include_memory, session_id, session_mode, verify_run, proposal_ctx, readonly),
             daemon=True,
         )
-        thread.start()
+        try:
+            thread.start()
+        except Exception as exc:
+            self._fail(run_id,str(exc))
+            raise
         return db.get_run(run["id"])
+
+    def kick_queue(self) -> None:
+        """One lightweight admission loop per runner, only while work is waiting."""
+        with self._queue_guard:
+            if self._draining:
+                return
+            self._draining = True
+            try:
+                threading.Thread(target=self._drain, name="sodus-admit", daemon=True).start()
+            except Exception:
+                self._draining = False
+                raise
+
+    def _drain(self) -> None:
+        home, ws = config.HOME, config.workspace_id()
+        next_check = 0.0
+        while True:
+            try:
+                with self._queue_guard:
+                    if (config.HOME != home or config.workspace_id() != ws
+                            or not (self._survivors or scheduler.waiting())):
+                        self._draining = False
+                        return
+                if self._survivors and time.monotonic() >= next_check:
+                    self.reap_orphans()
+                    next_check = time.monotonic() + 1
+                admitted = scheduler.claim()
+            except Exception:
+                logging.getLogger(__name__).exception("Queue admission failed")
+                time.sleep(1)
+                continue
+            if not admitted:
+                time.sleep(.25)
+                continue
+            rid, ticket = admitted
+            try:
+                self._launch_waiter(rid, ticket)
+            except Exception as exc:
+                self._fail(rid, f"dispatch blocked: {exc}")
+
+    def _launch_waiter(self, rid, ticket):
+        from . import dispatch
+        run = db.get_run(rid)
+        if ticket.get("version") != config.VERSION:
+            raise ValueError("scheduler version changed")
+        task = _task_snapshot(run["task_id"])
+        if task["revision"] != run["task_revision"]:
+            raise ValueError("task_revision_changed")
+        cwd = Path(run["cwd"])
+        if not cwd.is_dir() or cwd.resolve() != cwd:
+            raise ValueError("working directory changed")
+        route = routes.resolve_for_run(run["route"])
+        provider = run["provider"]
+        if (route.agent != run["agent"] or provider not in route.providers
+                or dispatch.route_id(route.name) != ticket["route_id"] or not routes.permitted(provider)
+                or routes.included(provider) != ticket["included"]):
+            raise ValueError("dispatch_changed")
+        spec = agents.get(route.agent)
+        endpoint = providers.get(provider)
+        secrets = config.load_secrets()
+        if not spec or not endpoint or routes.problems(route) or agents.missing(spec, endpoint, secrets):
+            raise ValueError("endpoint no longer ready")
+        gate = budget.check(route=route.name, model=run["model"] or endpoint.model or "",
+                            agent=spec.name, allow_expensive=ticket["allow_expensive"])
+        if gate["over"] or gate["gated"]:
+            raise ValueError(budget.blocked_message(gate))
+        pinned = routes.Route(route.name, spec.name, (provider,), route.model, route.effort)
+        self._emit(rid, "queue.admitted", scheduler.get(rid))
+        threading.Thread(target=self._execute, daemon=True, args=(
+            rid, pinned, spec, task, cwd, secrets, run["profile"], ticket["handoff"],
+            ticket["memory"], ticket["session"], ticket["mode"], ticket["verify"], None,
+            ticket["readonly"])).start()
 
     def _decide_route(self, task: dict, requested: str, force_review: bool = False, skip_review: bool = False, *, clarify_first: bool = False) -> dict:
         """Pick the route to run, and remember who picked it.
@@ -409,7 +613,7 @@ class Runner:
         with ``review=False`` to skip the expensive review planning.
 
         Returns a dict with the chosen route and enough evidence for
-        `_record_policy`. It never raises for policy reasons.
+        `_record_policy`. It raises when an explicit review cannot be planned.
         """
         requested = (requested or DEFAULT_ROUTE).strip() or DEFAULT_ROUTE
         auto = requested.lower() == "auto"
@@ -431,7 +635,8 @@ class Runner:
             # Call coordinator.plan() when auto=True OR force_review=True
             should_plan = auto or force_review
             if should_plan:
-                coord_plan = coordinator.plan(task_brief(task), force_review=force_review, skip_review=skip_review)
+                coord_plan = coordinator.plan(task_brief(task), force_review=force_review,
+                                              skip_review=skip_review, executor="" if auto else requested)
                 decision["assessment"] = coord_plan.assessment
                 decision["recommendation"] = {
                     "route": coord_plan.executor_route,
@@ -447,7 +652,7 @@ class Runner:
                 # human review — it does NOT change how the executor sees the task.
                 # TODO(D-001): implement answer-injection state machine to make
                 # the spec actually affect execution.
-                if clarify_first and coord_plan.needs_clarification:
+                if clarify_first and coord_plan.needs_clarification and not routes.restricted():
                     _cr = clarify.run(task_brief(task), coord_plan.assessment)
                     decision["clarification"] = _cr.to_dict()
 
@@ -459,7 +664,8 @@ class Runner:
                     if usable and usable != coord_plan.executor_route:
                         # F1 fix: re-pick reviewer for the actual (fallback'd) executor
                         # to prevent executor == reviewer (same-agent self-review).
-                        actual_reviewer = coordinator._pick_reviewer(usable, coord_plan.difficulty)
+                        actual_reviewer = (coordinator._pick_reviewer(usable, coord_plan.difficulty)
+                                           if coord_plan.review_kind != "none" else None)
                         coord_plan_dict = decision["coordinator_plan"]
                         # Update both reviewer and executor in the plan to reflect actual routes used
                         coord_plan_dict["executor_route"] = usable
@@ -472,21 +678,19 @@ class Runner:
                             "reviewer_updated": actual_reviewer,
                         }
                 else:
-                    # Explicit route + --review: use requested route as executor,
-                    # but keep coordinator's reviewer recommendation in the plan
+                    # Reviewer selection already used the explicit executor.
                     decision["route"] = requested
                 return decision
             # Non-auto, no force_review: assess for context, skip review planning
             assessment = policy.assess(task_brief(task), review=False)
-            recommendation = policy.recommend(assessment)
-            recommended = str(recommendation.get("route") or "").strip()
-            if not recommended:
-                raise ValueError("recommend() returned no route")
+            recommendation = {"skipped": "explicit_route"}
         except Exception as exc:  # noqa: BLE001 - dispatch must survive policy
             decision["error"] = f"{type(exc).__name__}: {exc}"
+            if force_review or (decision.get("coordinator_plan") or {}).get("review_kind") == "blocking":
+                raise RuntimeError(f"review planning failed: {exc}") from exc
             if not auto:
                 return decision
-            fallback = self._ready_route({"route": DEFAULT_ROUTE}) or DEFAULT_ROUTE
+            fallback = self._ready_route({"route": config.default_route()}) or config.default_route()
             decision["route"] = fallback
             decision["fallback"] = {
                 "reason": "policy_error",
@@ -516,11 +720,11 @@ class Runner:
             str(alt.get("route") or "")
             for alt in (recommendation.get("alternatives") or [])
         ]
-        candidates.append(DEFAULT_ROUTE)
+        candidates.append(config.default_route())
         candidates += list(table)
         seen: set[str] = set()
         for name in candidates:
-            if not name or name in seen:
+            if not name or name in seen or name.startswith("native-"):
                 continue
             seen.add(name)
             if name not in table and routes.resolve(name) is None:
@@ -585,6 +789,7 @@ class Runner:
         profile_name: str,
         wait: float,
         run_id: str = "",
+        admission: dict | None = None,
     ) -> dict:
         """Create the run and take the write lock on its directory.
 
@@ -605,15 +810,19 @@ class Runner:
                     effort,
                     model,
                     route=route.name,
-                    provider=route.primary,
+                    provider=admission["provider"] if admission else route.primary,
                     profile=profile_name,
-                    lock=True,
+                    admission=admission,
+                    lock=not (admission and admission.get("ticket")),
                     rid=run_id,
+                    expected_revision=task.get('revision', 0),
                 )
-            except db.Busy as busy:
+            except (db.Busy, scheduler.Full) as busy:
                 # create_run already cleared a lock whose run had finished, so
                 # anything left here has a live owner.
                 if time.time() >= deadline:
+                    if isinstance(busy, scheduler.Full):
+                        raise
                     raise RuntimeError(str(busy)) from None
                 time.sleep(1.0)
 
@@ -677,7 +886,7 @@ class Runner:
             if include_memory and not spec.reads_memory_files
             else ""
         )
-        if session_id:
+        if session_id and not task.get("revision"):
             # Resuming: the session already carries its own history, so send the
             # instruction verbatim instead of wrapping it in a fresh task brief.
             # Injected facts still go in — they are project state, not
@@ -693,7 +902,7 @@ class Runner:
                 spec.name,
                 str(workdir),
                 note,
-                include_handoff=include_handoff,
+                include_handoff=include_handoff and not session_id,
                 memory=known,
             )
         (run_dir / "prompt.md").write_text(prompt, encoding="utf-8")
@@ -710,6 +919,7 @@ class Runner:
                 "profile": profile_name,
                 "cwd": str(workdir),
                 "task": task["id"],
+                "session_mode": session_mode if session_id else "fresh",
                 **({"session_id": session_id} if session_id else {}),
             },
         )
@@ -727,20 +937,45 @@ class Runner:
         db.update_run(rid, status="running", started_at=time.time())
 
         table = providers.load()
+        selections = db.events_filtered(rid, ("dispatch.selected",))
+        if selections:
+            from . import dispatch
+            choice = selections[-1]["payload"]["selected"]
+            if (route.providers != (choice["provider"],) or route.agent != choice["agent"]
+                    or dispatch.route_id(route.name) != choice["route_id"]
+                    or routes.included(route.primary) != choice["included"]):
+                self._fail(rid, "dispatch_changed: launch configuration changed")
+                return
         attempts: list[dict] = []
         chosen: dict = {}
         first_started = None
         for index, provider_name in enumerate(route.providers):
             provider = table.get(provider_name)
-            if provider is None:
+            if provider is None or not routes.permitted(provider_name):
                 continue
             if agents.missing(spec, provider, secrets):
                 continue  # a broken fallback must not stop the chain
+            try:
+                scheduler.use_provider(rid, provider_name)
+            except scheduler.Full as exc:
+                if not attempts:
+                    raise
+                # Preserve the preceding attempt, including its usage.
+                self._emit(rid, "run.fallback_blocked", {"reason":str(exc),"provider":provider_name})
+                chosen["error"] = f"{chosen['error']}; {exc}"
+                break
             model = (pinned if index == 0 else "") or provider.model
             attempt = self._attempt(
                 rid, index, spec, provider, workdir, secrets, profile_name,
                 prompt, effort, model, session_id, session_mode, readonly=readonly,
             )
+            attempt["requested_model"] = pinned or None
+            reported = attempt.get("reported_model")
+            intended = attempt.get("sent_model") or pinned
+            if not reported or not intended:
+                attempt["model_status"] = "unknown"
+            else:
+                attempt["model_status"] = "matched" if reported == intended else "mismatch"
             if first_started is None:
                 first_started = attempt["started_at"]
             attempts.append(attempt)
@@ -748,7 +983,7 @@ class Runner:
             db.update_run(rid, provider=provider.name, model=model or "")
             if not attempt["ok"]:
                 nxt = self._next(route, index + 1, table, spec, secrets)
-                if should_fall_through(attempt, nxt):
+                if not session_id and should_fall_through(attempt, nxt):
                     self._emit(
                         rid,
                         "run.fallback",
@@ -766,6 +1001,7 @@ class Runner:
             self._fail(rid, "no provider on this route could be reached")
             return
 
+        scheduler.release(rid)
         self._finalize(
             rid, route, spec, task, workdir, run_dir, attempts, chosen,
             first_started or time.time(), session_id, verify_run, proposal_ctx,
@@ -781,7 +1017,7 @@ class Runner:
     ) -> str | None:
         for name in route.providers[start:]:
             provider = table.get(name)
-            if provider is not None and not agents.missing(spec, provider, secrets):
+            if provider is not None and routes.permitted(name) and not agents.missing(spec, provider, secrets):
                 return name
         return None
 
@@ -807,6 +1043,8 @@ class Runner:
             "index": index,
             "provider": provider.name,
             "model": model or "",
+            "sent_model": agents.model_argument(spec, model or provider.model),
+            "billing": routes.billing_source(provider.name),
             "started_at": time.time(),
             "ended_at": 0.0,
             "exit_code": None,
@@ -828,7 +1066,15 @@ class Runner:
         try:
             if readonly and spec.vendor in ("dsh", "opencode"):
                 self._emit(rid, "run.warning", {"message": f"{spec.vendor} has no readonly flag; relying on isolated cwd (no OS sandbox)"})
-            home = profiles.materialize(spec, provider, secrets, profile_name)
+            from . import capabilities
+            launch_home = capabilities.effective_home(spec, provider.name, profile_name)
+            attempt["home_id"] = capabilities.home_id(launch_home)
+            attempt["launch_home"] = launch_home
+            attempt["cwd"] = str(workdir)
+            attempt["harness_version"] = capabilities.local_version(spec)
+            attempt["resume_from"] = session_id
+            attempt["session_mode"] = session_mode
+            home = None if spec.native else profiles.materialize(spec, provider, secrets, profile_name)
             env = agents.build_env(spec, provider, secrets, home=home)
             argv = agents.argv(
                 spec, provider, effort or None, session_id, model or None, session_mode, prompt, readonly=readonly
@@ -839,6 +1085,18 @@ class Runner:
             attempt["ended_at"] = time.time()
             return attempt
 
+        if spec.vendor == "agy":
+            # Unauthenticated stream mode can wait for a login. No interactive
+            # authentication or prompt delivery in a background worker.
+            try:
+                check = subprocess.run([*spec.command, "login", "--status"], cwd=workdir, env=env,
+                                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL, creationflags=config.NO_WINDOW, timeout=10)
+                if check.returncode:
+                    raise ValueError("Antigravity login required; run agy login in a terminal")
+            except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                attempt.update(error=str(exc), errors=[str(exc)], ended_at=time.time())
+                return attempt
         before = meter.read(provider, secrets)
         raw_path = config.HOME / "runs" / rid / f"raw-{index + 1}.jsonl"
         creation = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW
@@ -864,13 +1122,12 @@ class Runner:
 
         with self.lock:
             self.procs[rid] = proc
+        scheduler.child(rid,proc.pid)
         try:
             assert proc.stdin is not None
+            # OpenCode takes its brief as a positional argument.
             if spec.vendor != "opencode":
-                # The other three read the brief from stdin. opencode took it
-                # as a positional argument instead, and writing the same bytes
-                # into a pipe it never drains would block once the buffer fills.
-                proc.stdin.write(prompt)
+                proc.stdin.write(agents.stdin_message(spec, prompt))
             proc.stdin.close()
         except OSError:
             pass
@@ -883,8 +1140,24 @@ class Runner:
             code = proc.wait(timeout=5)
         with self.lock:
             self.procs.pop(rid, None)
+            if rid in self._cancelled:
+                self._cancelled.discard(rid)
+                attempt.update(cancelled=True,error="execution cancelled via stop")
+        scheduler.child(rid,None)
 
-        attempt["session_ref"].setdefault("cwd", str(workdir))
+        ref = attempt["session_ref"]
+        ref["cwd"] = str(workdir)
+        ref["home_id"] = attempt["home_id"]
+        returned = ref.get("session_id")
+        if spec.model_required and not attempt["error"]:
+            if not returned or not attempt.get("terminal") or not attempt.get("final_message"):
+                attempt["error"] = f"{spec.vendor} missing final response or session receipt"
+                attempt["errors"].append(attempt["error"])
+        continuation_state = _session_state(session_id, session_mode, returned)
+        if continuation_state == "unconfirmed":
+            attempt["error"] = attempt.get("error") or "native session identity unconfirmed"
+        ref["continuation"] = continuation_state
+        attempt["continuation"] = continuation_state
         attempt["exit_code"] = code
         attempt["ended_at"] = time.time()
         attempt["ok"] = code == 0 and not attempt["error"]
@@ -903,6 +1176,7 @@ class Runner:
         attempt: dict,
     ) -> None:
         usage = attempt["usage"]
+        seen_messages = set()
         with raw_path.open("w", encoding="utf-8") as raw:
             assert proc.stdout is not None
             incoming: "queue.Queue[str | None]" = queue.Queue()
@@ -952,12 +1226,38 @@ class Runner:
                 for ev in events:
                     kind = ev.pop("type")
                     if kind == "usage":
+                        message_id = ev.get("message_id")
+                        if isinstance(message_id, str) and message_id:
+                            if message_id in seen_messages:
+                                continue
+                            seen_messages.add(message_id)
+                        summary = spec.vendor == "claude" and ev.get("summary")
                         for k in ("input_tokens", "output_tokens", "cache_read", "cache_write"):
-                            usage[k] += int(ev.get(k) or 0)
+                            usage[k] = (0 if summary else usage[k]) + int(ev.get(k) or 0)
                         if ev.get("cost"):
-                            usage["cost"] = usage.get("cost", 0) + float(ev["cost"])
+                            if summary and attempt.get("resume_from"):
+                                # Restored session spend is not a price for this turn.
+                                usage["reported_session_cost_usd"] = float(ev["cost"])
+                            else:
+                                usage["cost"] = (0 if summary else usage.get("cost", 0)) + float(ev["cost"])
                         continue
+                    if kind == "terminal":
+                        attempt["terminal"] = True
+                        continue
+                    if kind == "model" and isinstance(ev.get("model"), str):
+                        attempt["reported_model"] = ev["model"]
                     if kind == "session":
+                        previous = attempt["session_ref"].get("session_id")
+                        if spec.model_required and previous and ev.get("session_id") != previous:
+                            attempt["error"] = "conflicting session receipts"
+                            attempt["errors"].append(attempt["error"])
+                            continue
+                        if ev.get("declared"):
+                            attempt["harness_receipt"] = {"source": "session_init", **ev["declared"]}
+                        elif isinstance(ev.get("tools"), list):
+                            attempt["harness_receipt"] = {"source": "session_init", "tools": len(ev["tools"])}
+                        if isinstance(ev.get("model"), str) and ev["model"]:
+                            attempt["reported_model"] = ev["model"]
                         attempt["session_ref"] = {
                             "provider": spec.vendor,
                             "session_id": ev.get("session_id"),
@@ -974,15 +1274,23 @@ class Runner:
                                 {
                                     "provider": spec.vendor,
                                     "session_id": session,
-                                    "cwd": "",
+                                    "cwd": attempt.get("cwd", ""),
+                                    "home_id": attempt.get("home_id"),
+                                    "continuation": _session_state(attempt.get("resume_from"),
+                                                                   attempt.get("session_mode"), session),
                                 },
                             )
                     if kind == "message" and ev.get("text"):
+                        if ev.get("final") and isinstance(ev["text"],str) and ev["text"].strip():
+                            attempt["final_message"] = True
                         if ev.get("final") and attempt["texts"] and ev["text"] == attempt["texts"][-1]:
                             continue  # the CLI repeats its final text
                         attempt["texts"].append(ev["text"])
                     if kind == "tool_call":
                         attempt["tool_calls"] += 1
+                        name = ev.get("name")
+                        if isinstance(name, str) and name and name not in attempt.setdefault("used_tools", []):
+                            attempt["used_tools"].append(name[:120])
                     if kind == "error":
                         message = ev.get("message", "")
                         attempt["error"] = message
@@ -1011,11 +1319,31 @@ class Runner:
         """
         usage = attempt["usage"]
         gateway = None
-        if spec.gateway_sessions:
+        ref = attempt.get("session_ref") or {}
+        receipt = None
+        if spec.vendor == "codex" and ref.get("session_id"):
+            from . import capabilities, codex_receipt
+            home = attempt.get("launch_home") or capabilities.effective_home(spec, provider.name)
+            if not ref.get("home_id") or ref["home_id"] == capabilities.home_id(home):
+                attempt["harness_receipt"] = codex_receipt.for_attempt(home, attempt)
+                counts = (attempt["harness_receipt"] or {}).get("turn_tokens")
+                if counts:
+                    usage.update(counts)
+        if spec.vendor == "dsh":
+            from . import capabilities, dsh_usage
+            home = attempt.get("launch_home") or capabilities.effective_home(spec, provider.name)
+            receipt = dsh_usage.for_attempt(home, attempt)
+            if receipt:
+                attempt["harness_receipt"] = receipt
+                if receipt["reported_model"]:
+                    attempt["reported_model"] = receipt["reported_model"]
+                if receipt["estimate_cny"] is not None:
+                    usage["estimate_cny"] = receipt["estimate_cny"]
+        if spec.gateway_sessions and ref.get("continuation") == "fresh":
             gateway = meter.request_cost(
                 attempt["session_ref"].get("session_id") or "", settle=6.0
             )
-        if gateway is not None:
+        if gateway is not None and gateway[0] > 0:
             usage["cost"], requests = gateway
             usage["currency"] = config.gateway_currency()
             usage["cost_basis"] = "metered_request"
@@ -1027,6 +1355,16 @@ class Runner:
             return
         after = meter.read(provider, secrets, settle_from=before)
         metered = meter.delta(before, after)
+        if metered is not None and before is not None and (metered == 0 or receipt):
+            usage["meter_observed"] = round(metered * config.cost_rate(before.unit), 8)
+        if spec.vendor == "dsh" and receipt and receipt["estimate_cny"] is not None:
+            usage.update(cost=receipt["estimate_cny"], currency="CNY", cost_basis="list_price")
+            return
+        if metered == 0 and any(usage.get(k) for k in ("input_tokens", "output_tokens", "cache_read", "cache_write")):
+            metered = None
+            if not usage.get("cost"):
+                usage.pop("cost", None)
+                usage["cost_basis"] = "unknown"
         calibration = (
             providers.calibration_for(attempt.get("model") or "")
             if provider.meter == "relay"
@@ -1098,8 +1436,24 @@ class Runner:
             {
                 "provider": a["provider"],
                 "model": a["model"],
+                "requested_model": a.get("requested_model"),
+                "model_status": a.get("model_status", "unknown"),
+                "sent_model": a.get("sent_model"),
+                "reported_model": a.get("reported_model"),
+                "receipt": a.get("harness_receipt"),
+                "estimate_cny": a["usage"].get("estimate_cny"),
+                "meter_observed": a["usage"].get("meter_observed"),
+                "reported_session_cost_usd": a["usage"].get("reported_session_cost_usd"),
+                "billing": a.get("billing", "unknown"),
+                "config_mode": "native" if spec.native else "managed",
+                "continuation": a.get("continuation", "unknown"),
+                "home_id": a.get("home_id"),
+                "harness_version": a.get("harness_version"),
+                "started_at": a.get("started_at"),
+                "ended_at": a.get("ended_at"),
                 "status": "ok" if a["ok"] else "failed",
                 "tool_calls": a["tool_calls"],
+                "used_tools": a.get("used_tools", []),
                 "cost": a["usage"].get("cost"),
                 "currency": a["usage"].get("currency"),
                 "cost_basis": a["usage"].get("cost_basis"),
@@ -1111,14 +1465,17 @@ class Runner:
         ]
 
         proposal = self._finish_proposal(rid, task, proposal_ctx) if proposal_ctx else None
-        files = touched_files(workdir, first_started)
+        files = touched_files(workdir, first_started, 51)
+        if len(files) > 50:
+            self._emit(rid, "artifacts.truncated", {"limit": 50})
+            files = files[:50]
         artifacts = [str(p) for p in files]
         for p in files:
             try:
                 rel = str(p.relative_to(workdir))
             except ValueError:
                 rel = ""
-            db.add_artifact(rid, task["id"], "file", str(p), _digest(p), rel_path=rel)
+            db.add_artifact(rid, task["id"], "file", str(p), verify._digest(p), rel_path=rel)
 
         handoff_path = run_dir / "handoff.md"
         verify_mark = db.verify_states([rid]).get(rid, "none")
@@ -1144,7 +1501,7 @@ class Runner:
             proposal=proposal,
         )
         handoff_path.write_text(handoff, encoding="utf-8")
-        db.add_handoff(task["id"], rid, str(handoff_path), _digest(handoff_path))
+        db.add_handoff(task["id"], rid, str(handoff_path), hashlib.sha256(handoff_path.read_bytes()).hexdigest())
         db.add_artifact(rid, task["id"], "handoff", str(handoff_path), _digest(handoff_path), "handoff")
 
         if not blocking_review:
@@ -1353,16 +1710,11 @@ class Runner:
         found = verify.detect(workdir)
         if not found:
             return "none"
-        self._emit(
-            rid,
-            "verify.started",
-            {"cmd": found["cmd"], "reason": found["reason"], "timeout_s": VERIFY_TIMEOUT},
-        )
-        result = verify.run(found["cmd"], workdir, timeout=VERIFY_TIMEOUT)
+        result = verify.measured(rid, found["cmd"], workdir, timeout=VERIFY_TIMEOUT, emit=self._emit)
         if verify.infra_failure(result):
             verify.persist(rid, task_id, "infra", result, note="infrastructure failure; retry once")
             self._emit(rid, "verify.retry", {"reason": "infra", "exit": result.get("exit")})
-            result = verify.run(found["cmd"], workdir, timeout=VERIFY_TIMEOUT)
+            result = verify.measured(rid, found["cmd"], workdir, timeout=VERIFY_TIMEOUT, emit=self._emit)
         phase = "green" if result.get("ok") else "red"
         verify.persist(rid, task_id, phase, result, note=f"auto after run ({found['reason']})")
         return "ok" if phase == "green" else "red"
@@ -1408,6 +1760,21 @@ class Runner:
             pass
 
     def _fail(self, rid: str, message: str) -> None:
+        with self.lock:
+            proc = self.procs.get(rid)
+            self._cancelled.discard(rid)
+        if proc is not None:
+            if proc.poll() is None:
+                self._kill_tree(proc)
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    db.update_run(rid, status="stalled", error="worker exit unconfirmed: " + message)
+                    return
+            with self.lock:
+                self.procs.pop(rid, None)
+        self._plans.pop(rid, None)
+        scheduler.release(rid)
         self._emit(rid, "run.failed", {"error": message, "status": "failed"})
         db.release_write(rid)
         db.update_run(rid, status="failed", ended_at=time.time(), error=message)
@@ -1431,11 +1798,22 @@ class Runner:
         except OSError:
             pass
 
+    def cancel_waiting(self, rid: str) -> bool:
+        if scheduler.cancel(rid):
+            self._emit(rid, "queue.cancelled", {"status":"failed","reason":"cancelled before dispatch"})
+            self._emit(rid, "run.failed", {"status":"failed","error":"cancelled before dispatch"})
+            return True
+        return False
+
     def stop(self, rid: str) -> bool:
+        if self.cancel_waiting(rid):
+            return True
         with self.lock:
             proc = self.procs.get(rid)
-        if not proc:
-            return False
+            if not proc or proc.poll() is not None:
+                return False
+            self._cancelled.add(rid)
+        self._emit(rid, "run.cancel_requested", {})
         self._kill_tree(proc)
         return True
 
@@ -1485,8 +1863,12 @@ class Runner:
         a daemon booting afterwards would mark them failed and reap their files.
         Only a dead owner (or a row that predates owner recording) is orphaned.
         """
-        orphans = [run for run in db.live_runs() if self._owner_is_gone(run)]
-        return self._reap(orphans, "the process that owned this run is gone")
+        orphans = [run for run in scheduler.orphan_candidates() if self._owner_is_gone(run)]
+        # If an orphaned child is still alive, its slot and lock stay held.
+        # The admission loop revisits this set even with no queued requests.
+        ready = [r for r in orphans if not r["worker_pid"] or not daemon.alive(r["worker_pid"])]
+        self._survivors = len(ready) < len(orphans)
+        return self._reap(ready, "the process that owned this run is gone")
 
     @staticmethod
     def _owner_is_gone(run: dict) -> bool:
@@ -1507,17 +1889,26 @@ class Runner:
 
     def reconcile(self, stale_seconds: int = 900) -> list[dict]:
         """Fail runs whose owner process died while they were still running."""
-        return self._reap(db.stale_runs(stale_seconds), f"no activity for {stale_seconds}s")
+        stale = {r["id"] for r in db.stale_runs(stale_seconds)}
+        return self._reap([r for r in scheduler.orphan_candidates()
+                           if r["id"] in stale and self._owner_is_gone(r)],
+                          f"dead owner and no activity for {stale_seconds}s")
 
     def _reap(self, runs: list[dict], reason: str) -> list[dict]:
         out: list[dict] = []
         for run in runs:
             rid = run["id"]
-            with self.lock:
-                proc = self.procs.pop(rid, None)
-            if proc is not None:
-                self._kill_tree(proc)
-            salvaged = self.salvage(run)
+            if run.get("worker_pid") and daemon.alive(run["worker_pid"]):
+                # A process can outlive the daemon that opened its pipes.
+                continue
+            current = db.get_run(rid)
+            if (not current or current["status"] not in ("queued","running","stalled")
+                    or not self._owner_is_gone(current)):
+                continue
+            salvaged = self.salvage(run) if run["status"] != "queued" else []
+            if run.get("admission_phase"):
+                self._emit(rid, "queue.interrupted", {"phase":run["admission_phase"]})
+                scheduler.release(rid)
             message = f"orphaned: {reason}"
             if salvaged:
                 message += f"; {len(salvaged)} file(s) written by the worker were kept"

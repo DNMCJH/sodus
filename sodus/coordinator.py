@@ -6,7 +6,7 @@ The coordinator answers one question before anything runs:
 
 It wraps policy.assess + policy.recommend and adds:
 - Review gating  : difficulty drives none / advisory / blocking
-- Reviewer route : always a different agent family than the executor
+- Reviewer route : prefer a distinct model family
 - Effort         : bumped for hard tasks, reduced for trivial ones
 - A-plane bundle : ephemeral context for executor→reviewer handoff
 
@@ -40,12 +40,10 @@ ADVISORY_THRESHOLD = 3
 _HIGH_REVIEW_AGENT_PREFERENCE = ("claude", "codex", "dsh", "opencode-gemini", "opencode-glm")
 _LOW_REVIEW_AGENT_PREFERENCE = ("dsh", "codex", "opencode-glm", "claude", "opencode-gemini")
 
-# Agent families: agents in the same family share the same provider ecosystem.
-# A reviewer must come from a *different* family than the executor so it brings
-# an independent read. Family assignments are coarse-grained on purpose.
+# Legacy defaults only when no model was specified.
 _AGENT_FAMILIES: dict[str, str] = {
     "claude": "anthropic",
-    "minimax": "anthropic",   # same protocol/CLI as claude
+    "minimax": "minimax",
     "codex": "openai",
     "dsh": "deepseek",
     "opencode-glm": "glm",
@@ -54,20 +52,13 @@ _AGENT_FAMILIES: dict[str, str] = {
 
 
 def _family(route: str) -> str:
-    """Return the model family for a route.
-
-    Resolves the route to get its agent, then maps agent to family.
-    This ensures cross-family guarantee works for all routes, not just
-    the hardcoded legacy ones.
-
-    If the route doesn't resolve or agent is unknown, returns the route
-    name as a fallback (treating each unknown route as its own family).
-    """
+    """Declared model first. A CLI can host several different families."""
     resolved = routes.resolve(route)
     if resolved is None:
-        return route  # Unknown route, treat as its own family
-    agent = resolved.agent
-    return _AGENT_FAMILIES.get(agent, agent)
+        return "unknown"
+    if resolved.model:
+        return routes.model_family(resolved.model)
+    return _AGENT_FAMILIES.get(route, _AGENT_FAMILIES.get(resolved.agent, "unknown"))
 
 
 def _routes_by_agent_preference(agent_preference: tuple[str, ...]) -> list[str]:
@@ -119,7 +110,8 @@ def _pick_reviewer(executor: str, difficulty: int) -> str | None:
     for candidate in candidates:
         if candidate == executor:
             continue
-        if _family(candidate) != executor_family:
+        family = _family(candidate)
+        if family != "unknown" and family != executor_family:
             return candidate
 
     # Second pass: same family fallback — pick any that isn't the executor
@@ -179,6 +171,7 @@ def plan(
     context: str = "",
     cwd: str | None = None,          # noqa: ARG001  reserved for future locality scoring
     *,
+    executor: str = "",
     force_review: bool = False,       # e.g. --verify flag
     skip_review: bool = False,        # e.g. --no-review flag
 ) -> CoordinatorPlan:
@@ -206,8 +199,8 @@ def plan(
             rationale="empty task text — using defaults",
         )
 
-    assessment = policy.assess(text, context=context, review=True)
-    recommendation = policy.recommend(assessment)
+    assessment = policy.assess(text, context=context, review=not executor and not routes.restricted())
+    recommendation = {"route": executor} if executor else policy.recommend(assessment)
 
     difficulty = assessment["difficulty"]
     kind = assessment.get("kind") or "code"

@@ -47,15 +47,42 @@ def _schema(properties: dict, required: tuple[str, ...] = ()) -> dict:
     }
 
 
+_DISPATCH = {
+    "candidates": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+    "model": {"type": "string", "description": "仅接受可以显式指定此型号的入口"},
+    "harness": {"type": "string"},
+    "billing": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+    "input_kinds": {"type": "array", "items": {"type": "string"}, "minItems": 1,
+                    "description": "筛选已验证的原生输入类型，现仅支持 text，不上传文件"},
+}
+
+
 TOOLS: list[dict] = [
+    {
+        "name": "sodus_plan",
+        "description": "查询已有计划、预览节点分配，或明确执行和恢复已获批准的计划。不提供批准操作。",
+        "inputSchema": _schema({
+            "plan_id": {"type": "string"},
+            "action": {"type": "string", "enum": ["status", "schedule", "execute", "resume"], "default": "status"},
+            "route": {"type": "string"},
+            "node_routes": {"type": "object", "additionalProperties": {"type": "string"}},
+        }, ("plan_id",)),
+    },
+    {
+        "name": "sodus_dispatch_preview",
+        "description": "仅预览所列路由。先选已确认包含用量的入口，同类按给定顺序。无模型调用。",
+        "annotations": {"readOnlyHint": True},
+        "inputSchema": _schema(_DISPATCH, ("candidates",)),
+    },
     {
         "name": "sodus_task_create",
         "description": (
             "在 Sodus 建一个任务：目标（description）+ 可选验收标准（acceptance）。"
-            "返回 task_id，随后用 sodus_run 派给某个 agent。"
+            "返回 task_id。仅保存时无需派工，可用 sodus_task_context 读回。"
         ),
         "inputSchema": _schema(
             {
+                "request_id": {"type": "string", "description": "重发相同创建请求时复用同一编号"},
                 "title": {"type": "string", "description": "短标题，列表里显示这一行"},
                 "description": {"type": "string", "description": "任务目标，交给 agent 的原文"},
                 "acceptance": {
@@ -67,6 +94,17 @@ TOOLS: list[dict] = [
         ),
     },
     {
+        "name": "sodus_task_revise",
+        "description": "给空闲任务追加更正。先从 task_context 读取 task.revision。重试复用请求号，不启动执行。",
+        "inputSchema": _schema({
+            "task_id": {"type": "string"},
+            "expected_revision": {"type": "integer", "minimum": 0},
+            "request_id": {"type": "string", "minLength": 1, "maxLength": 160},
+            "correction": {"type": "string", "minLength": 1},
+            "acceptance": {"type": "string", "minLength": 1, "description": "传入时替换当前验收要求"},
+        }, ("task_id", "expected_revision", "request_id", "correction")),
+    },
+    {
         "name": "sodus_run",
         "description": (
             "为一个任务起一次执行，返回 run_id 与当前状态。默认立即返回；"
@@ -75,10 +113,17 @@ TOOLS: list[dict] = [
         ),
         "inputSchema": _schema(
             {
+                "request_id": {"type": "string", "description": "同一派工的去重编号"},
+                "dispatch": _schema({**_DISPATCH, "expected": {"type": "string",
+                    "description": "预览 selected.fingerprint，选择改变时停止"}}, ("candidates",)),
+                "queue": {"type":"boolean", "description":"明确允许持久排队，服务重启时只恢复未派工的请求"},
+                "continue_run": {"type": "string", "description": "同任务的原工作运行 ID，使用其原生会话与原目录"},
+                "note": {"type": "string", "description": "本轮新增要求"},
+                "session_mode": {"type": "string", "enum": ["resume", "fork"], "description": "仅在 continue_run 指定时可用"},
                 "task_id": {"type": "string", "description": "sodus_task_create 返回的 id"},
                 "route": {
                     "type": "string",
-                    "description": "路由名（claude / codex / dsh / minimax ...），默认 claude",
+                    "description": "路由名（claude / codex / dsh / minimax ...），省略时采用后台 routing.default，可能与旧版 claude 不同",
                 },
                 "cwd": {
                     "type": "string",
@@ -92,6 +137,31 @@ TOOLS: list[dict] = [
             },
             ("task_id",),
         ),
+    },
+    {
+        "name": "sodus_capabilities",
+        "description": "只读查询路由、CLI 能力与配置目录差异，实际工具以任务回执为准。不会启动执行者。",
+        "inputSchema": _schema({
+            "route": {"type": "string", "description": "可选路由名"},
+            "run_id": {"type": "string", "description": "查询一次执行实际回执，与 route 二选一"},
+        }),
+    },
+    {
+        "name": "sodus_task_context",
+        "description": "只读查询任务、当前证据和缺项。省略 run_id 时选最近工作执行，不派工或写报告。",
+        "inputSchema": _schema({
+            "task_id": {"type": "string", "description": "任务 ID"},
+            "run_id": {"type": "string", "description": "指定任务内的一次工作执行"},
+            "full_handoff": {"type": "boolean", "description": "按需读取完整交接而非预览"},
+        }, ("task_id",)),
+    },
+    {
+        "name": "sodus_queue",
+        "description": "查看当前工作区的等待和活动任务、阻塞原因与资源限制。cancel 仅取消尚未启动的排队任务。",
+        "inputSchema": _schema({
+            "action": {"type":"string", "enum":["list","cancel"], "default":"list"},
+            "run_id": {"type":"string"},
+        }),
     },
     {
         "name": "sodus_run_status",
@@ -256,27 +326,105 @@ def _no_extra(args: dict) -> None:
 # ---- tools -------------------------------------------------------------
 
 
+def _request_fields(args: dict) -> dict:
+    return {"request_id": _string(args, "request_id")} if "request_id" in args else {}
+
+
+def _capabilities(args: dict) -> dict:
+    route = _string(args, "route", required=False)
+    run_id = _string(args, "run_id", required=False)
+    _no_extra(args)
+    query = {k: v for k, v in (("route", route), ("run_id", run_id)) if v}
+    result = _http("GET", "/capabilities" + ("?" + urlencode(query) if query else ""))
+    if result.get("capability_version") != 1:
+        raise ToolError("daemon lacks capability_version=1")
+    return result
+
+
+def _plan(args: dict) -> dict:
+    pid = _string(args, "plan_id")
+    action = _string(args, "action", required=False, default="status")
+    path = "/plans/" + quote(pid, safe="")
+    if action == "status":
+        _no_extra(args)
+        return _http("GET", path)
+    if action not in ("schedule", "execute", "resume"):
+        raise ToolError("invalid plan action")
+    _deny_worker()
+    options = {}
+    if action != "resume":
+        if "route" in args:
+            options["route"] = _string(args, "route")
+        if "node_routes" in args:
+            options["node_routes"] = args.pop("node_routes")
+    _no_extra(args)
+    return _http("POST", path + "/" + action, options)
+
+
+def _task_revise(args: dict) -> dict:
+    tid = _string(args, "task_id")
+    expected = args.pop("expected_revision", None)
+    if type(expected) is not int or expected < 0:
+        raise ToolError("expected_revision 必须为非负整数")
+    data = dict(expected_revision=expected, request_id=_string(args, "request_id"),
+                correction=_string(args, "correction"))
+    if "acceptance" in args:
+        data["acceptance"] = _string(args, "acceptance")
+    _no_extra(args)
+    return _http("POST", "/tasks/" + quote(tid, safe="") + "/revisions", data)
+
+
+def _task_context(args: dict) -> dict:
+    tid = _string(args, "task_id")
+    rid = _string(args, "run_id", required=False)
+    full = _boolean(args, "full_handoff")
+    _no_extra(args)
+    query = {"run_id": rid} if rid else {}
+    if full:
+        query["full_handoff"] = "1"
+    path = "/tasks/" + quote(tid, safe="") + "/context"
+    data = _http("GET", path + ("?" + urlencode(query) if query else ""))
+    if full and (data.get("handoff") or {}).get("truncated"):
+        raise ToolError("daemon cannot provide full_handoff")
+    if data.get("context_version") != 1 or data.get("task_id") != tid:
+        raise ToolError("daemon does not support context_version=1 for this task")
+    return data
+
+
 def _task_create(args: dict) -> dict:
     title = _string(args, "title")
     description = _string(args, "description")
     acceptance = _string(args, "acceptance", required=False, default="")
+    fields = _request_fields(args)
     _no_extra(args)
-    task = _http("POST", "/tasks", {"goal": description, "acceptance": acceptance, "title": title})
+    task = _http("POST", "/tasks", {**fields, "goal": description, "acceptance": acceptance, "title": title})
     return {"task_id": task["id"], "description": task.get("goal", description), **task}
 
 
 def _run(args: dict) -> dict:
     task_id = _string(args, "task_id")
-    route = _string(args, "route", required=False, default="claude") or "claude"
+    route = _string(args, "route", required=False, default="").strip()
     raw_cwd = _string(args, "cwd", required=False, default="")
+    fields = _request_fields(args)
     wait = _boolean(args, "wait")
+    if "queue" in args:
+        fields["queue"] = _boolean(args, "queue")
+    if "dispatch" in args:
+        fields["dispatch"] = args.pop("dispatch")
+    if "continue_run" in args:
+        fields["continue_run"] = _string(args, "continue_run")
+        fields["session_mode"] = _string(args, "session_mode", required=False, default="resume")
+    if "note" in args:
+        fields["note"] = _string(args, "note")
     _no_extra(args)
 
     cwd = Path(raw_cwd).expanduser() if raw_cwd else Path.cwd()
     if not cwd.is_dir():
         raise ToolError(f"cwd 不是已存在的目录：{cwd}")
 
-    run = _http("POST", "/runs", {"task_id": task_id, "route": route, "cwd": str(cwd.resolve())})
+    if raw_cwd or "continue_run" not in fields:
+        fields["cwd"] = str(cwd.resolve())
+    run = _http("POST", "/runs", {**fields, "task_id": task_id, "route": route})
     deadline = time.monotonic() + max(0, WAIT_TIMEOUT)
     payload = _status_payload(run["id"])
     while wait and payload["status"] in ("queued", "running") and time.monotonic() < deadline:
@@ -288,6 +436,19 @@ def _run(args: dict) -> dict:
     return payload
 
 
+def _queue(args: dict) -> dict:
+    action = _string(args, "action", required=False, default="list")
+    if action == "list":
+        _no_extra(args)
+        return _http("GET", "/queue")
+    if action != "cancel":
+        raise ToolError("invalid queue action")
+    _deny_worker()
+    rid = _string(args,"run_id")
+    _no_extra(args)
+    return _http("POST", "/queue/" + quote(rid,safe="") + "/cancel", {})
+
+
 def _run_status(args: dict) -> dict:
     run_id = _string(args, "run_id")
     _no_extra(args)
@@ -295,7 +456,10 @@ def _run_status(args: dict) -> dict:
 
 
 def _http(method, path, body=None, **kwargs):
+    from . import daemon
     try:
+        if client.BASE == f"http://127.0.0.1:{daemon.DEFAULT_PORT}":
+            daemon.recover_for_mcp()
         if body is None:
             return client.call(method, path, **kwargs)
         return client.call(method, path, body, **kwargs)
@@ -380,8 +544,14 @@ _HANDLERS: dict[str, Callable[[dict], dict]] = {
     "sodus_ask": _ask,
     "sodus_ask_status": _ask_status,
     "sodus_task_create": _task_create,
+    "sodus_task_context": _task_context,
+    "sodus_task_revise": _task_revise,
+    "sodus_capabilities": _capabilities,
+    "sodus_plan": _plan,
+    "sodus_dispatch_preview": lambda args: _http("POST", "/dispatch/preview", args),
     "sodus_run": _run,
     "sodus_run_status": _run_status,
+    "sodus_queue": _queue,
     "sodus_proposals": _proposals,
     "sodus_cost_today": _cost_today,
     "sodus_memory_remember": _memory_remember,
@@ -445,7 +615,7 @@ def call_tool(name: Any, arguments: Any = None) -> dict:
         known = ", ".join(sorted(_HANDLERS))
         return _error_result(f"未知工具：{name}。可用：{known}")
     try:
-        if name in {"sodus_ask", "sodus_run", "sodus_task_create"}:
+        if name in {"sodus_ask", "sodus_run", "sodus_task_create", "sodus_task_revise"}:
             _deny_worker()
         return _text_result(handler(_arguments(arguments)))
     except (ToolError, RuntimeError) as exc:
@@ -478,7 +648,8 @@ def _initialize(params: dict) -> dict:
         "instructions": (
             "Sodus 把任务交给多个 agent，并用可执行证据验收。"
             "用 sodus_ask 异步提问、sodus_ask_status 轮询；"
-            "先 sodus_task_create，再 sodus_run，用 sodus_run_status 看成本与 verify；"
+            "用 sodus_task_create 保存，sodus_task_context 读回，sodus_task_revise 追加更正。"
+            "用 sodus_dispatch_preview 预览候选，sodus_run 明确派工，sodus_plan 查询或推进已批准计划。"
             "sodus_proposals 列待人工处理的提案，sodus_cost_today 看今日花费。"
         ),
     }

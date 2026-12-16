@@ -50,12 +50,19 @@ def parse_claude(line: str) -> list[dict]:
         return []
     t = obj.get("type")
     if t == "system" and obj.get("subtype") == "init":
+        declared = {k: len(obj[k]) for k in ("tools", "skills", "plugins", "mcp_servers")
+                    if isinstance(obj.get(k), list)}
+        if "mcp_servers" in declared:
+            declared["mcp_connected"] = sum(
+                1 for server in obj["mcp_servers"]
+                if isinstance(server, dict) and server.get("status") == "connected")
         return [
             {
                 "type": "session",
                 "session_id": obj.get("session_id"),
                 "model": obj.get("model"),
-                "tools": obj.get("tools", []),
+                "tools": obj.get("tools"),
+                "declared": declared,
             }
         ]
     if t == "assistant":
@@ -78,7 +85,7 @@ def parse_claude(line: str) -> list[dict]:
                 )
         usage = _usage(msg.get("usage"))
         if usage:
-            out.append({"type": "usage", **usage})
+            out.append({"type": "usage", "message_id": msg.get("id"), **usage})
         return out
     if t == "user":
         msg = obj.get("message") or {}
@@ -111,7 +118,7 @@ def parse_claude(line: str) -> list[dict]:
             # total_cost_usd sits on the result object, not inside usage
             if isinstance(obj.get("total_cost_usd"), (int, float)):
                 usage["cost"] = float(obj["total_cost_usd"])
-            out.append({"type": "usage", **usage})
+            out.append({"type": "usage", "summary": True, **usage})
         if obj.get("is_error"):
             # `result` is empty when the failure happened before any turn; the
             # real reason sits in `errors` and is the difference between
@@ -134,8 +141,19 @@ def parse_codex(line: str) -> list[dict]:
     t = obj.get("type")
     if t == "thread.started":
         return [{"type": "session", "session_id": obj.get("thread_id")}]
+    if t == "turn.failed":
+        error = obj.get("error") or {}
+        return [{"type": "error", "message": (error.get("message") if isinstance(error, dict)
+                                             else str(error)) or "codex turn failed"}]
     if t == "turn.completed":
-        u = _usage(obj.get("usage"))
+        reported = obj.get("usage")
+        u = _usage(reported)
+        if u and "cached_input_tokens" in reported:
+            # Codex input includes cached tokens. The ledger adds disjoint buckets.
+            total = max(0, int(u["input_tokens"]))
+            hit = min(total, max(0, int(reported.get("cached_input_tokens") or 0)))
+            write = min(total - hit, max(0, int(reported.get("cache_write_input_tokens") or 0)))
+            u.update(input_tokens=total-hit-write, cache_read=hit, cache_write=write)
         return [{"type": "usage", **u}] if u else []
     if t in ("item.started", "item.completed"):
         item = obj.get("item") or {}
@@ -147,6 +165,12 @@ def parse_codex(line: str) -> list[dict]:
             return [{"type": "thinking", "text": item.get("text", "")}]
         if it == "error":
             return [{"type": "error", "message": item.get("message", "codex error")}]
+        if it == "mcp_tool_call":
+            if done:
+                return [{"type": "tool_result", "id": item.get("id"),
+                         "ok": item.get("status") == "completed" and not item.get("error"), "text": ""}]
+            return [{"type": "tool_call", "id": item.get("id"), "input": {},
+                     "name": f"mcp__{item.get('server', '')}__{item.get('tool', '')}"}]
         if it == "command_execution":
             if not done:
                 return [
@@ -328,7 +352,88 @@ def parse_opencode(line: str) -> list[dict]:
     return [{"type": "raw", "data": obj}]
 
 
+def parse_pi(line: str) -> list[dict]:
+    """Pi JSON mode repeats a message in deltas, turn_end and agent_end."""
+    obj = _load(line)
+    if not obj:
+        return []
+    t = obj.get("type")
+    if t == "session":
+        return [dict(type="session", session_id=obj.get("id"))]
+    if t == "tool_execution_start":
+        return [dict(type="tool_call", id=obj.get("toolCallId"), name=obj.get("toolName"), input={})]
+    if t == "tool_execution_end":
+        return [dict(type="tool_result", id=obj.get("toolCallId"), ok=not obj.get("isError"), text="")]
+    if t == "agent_settled":
+        if obj.get("aborted"):
+            return [dict(type="error", message="Pi aborted")]
+        return [dict(type="terminal")]
+    if t != "message_end":
+        return []
+    msg = obj.get("message") or {}
+    if msg.get("role") != "assistant":
+        return []
+    out = []
+    provider, model = msg.get("provider"), msg.get("model")
+    if model:
+        out.append(dict(type="model", model=f"{provider}/{model}" if provider else model))
+    usage = msg.get("usage") or {}
+    if usage:
+        out.append(dict(type="usage", input_tokens=usage.get("input",0), output_tokens=usage.get("output",0),
+                        cache_read=usage.get("cacheRead",0), cache_write=usage.get("cacheWrite",0),
+                        cost=(usage.get("cost") or {}).get("total")))
+    stop = msg.get("stopReason")
+    if stop in ("error", "aborted", "length"):
+        out.append(dict(type="error", message=msg.get("errorMessage") or f"Pi stopped: {stop}"))
+    text = "".join(b.get("text","") for b in msg.get("content",[]) if b.get("type")=="text")
+    if text:
+        out.append(dict(type="message", text=text, final=stop=="stop"))
+    return out
+
+
+def parse_agy(line: str) -> list[dict]:
+    """One stream-json prompt per process. Only the final result is billable here."""
+    obj = _load(line)
+    if not obj:
+        return []
+    t = obj.get("event")
+    if t == "init":
+        data = obj.get("init") or {}
+        return [dict(type="session",session_id=obj.get("conversation_id"),
+                     tools=data.get("tools"),model=data.get("model"))]
+    if t == "step_update":
+        step = obj.get("step_update") or {}
+        if step.get("step_type") != "tool" or step.get("state") not in ("DONE","ERROR","FAILED"):
+            return []
+        tool = step.get("tool_info") or {}
+        key = str(step.get("step_index"))
+        ok = step["state"] == "DONE" and not tool.get("error")
+        return [dict(type="tool_call",id=key,name=step.get("tool_name") or tool.get("name"),input={}),
+                dict(type="tool_result",id=key,ok=ok,text="")]
+    if t != "result":
+        return []
+    result = obj.get("result") or {}
+    out = []
+    if result.get("conversation_id"):
+        out.append(dict(type="session", session_id=result["conversation_id"], model=result.get("model")))
+    usage = result.get("usage") or {}
+    if usage:
+        total = int(usage.get("input_tokens") or 0)
+        cached = int(usage.get("cache_read_tokens") or 0)
+        if not 0 <= cached <= total:
+            return [dict(type="error",message="invalid Antigravity token usage")]
+        out.append(dict(type="usage",input_tokens=total-cached,cache_read=cached,
+                        output_tokens=usage.get("output_tokens",0)))
+    if result.get("status") != "SUCCESS" or not result.get("conversation_id"):
+        out.append(dict(type="error",message=str(result.get("error") or "Antigravity result not confirmed")))
+    else:
+        out.extend([dict(type="message",text=result.get("response") or "",final=True),dict(type="terminal")])
+    return out
+
+
 PARSERS = {
+    "pi": parse_pi,
+    "agy": parse_agy,
     "claude": parse_claude,
     "codex": parse_codex,
     "dsh": parse_dsh,

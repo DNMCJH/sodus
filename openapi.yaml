@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Sodus HTTP API
-  version: 0.12.0
+  version: 0.17.0.dev0
   summary: Sodus daemon 的 HTTP + SSE 接口
   description: '产品名 Sodus。
 
@@ -218,6 +218,47 @@ paths:
           description: Plan not found
         '401':
           description: Unauthorized
+  /dispatch/preview:
+    post:
+      summary: Inspect explicit candidates without launching models
+      operationId: dispatchPreview
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DispatchCandidates'
+      responses:
+        '200': {description: Ordered options and the selected route or null}
+        '400': {description: Invalid candidates or constraints}
+        '401': {description: Unauthorized}
+  /plans/{id}/schedule:
+    parameters:
+    - {name: id, in: path, required: true, schema: {type: string}}
+    post:
+      summary: Preview the plan routing schedule without dispatch
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PlanRoutes'
+      responses:
+        '200': {description: Ordered nodes with route origin and provider billing declarations}
+        '400': {description: Invalid route mapping}
+        '401': {description: Unauthorized}
+        '403': {description: Recursive worker request denied}
+        '404': {description: Plan not found}
+  /plans/{id}/resume:
+    parameters:
+    - {name: id, in: path, required: true, schema: {type: string}}
+    post:
+      summary: Resume approved work using the existing route schedule and completed run receipts
+      responses:
+        '202': {description: Resume accepted}
+        '400': {description: Changed plan or unresolved node}
+        '401': {description: Unauthorized}
+        '403': {description: Recursive worker request denied}
+        '404': {description: Plan not found}
   /plans/{id}/execute:
     parameters:
     - name: id
@@ -226,18 +267,13 @@ paths:
       schema:
         type: string
     post:
-      summary: Execute a human-approved plan DAG
+      summary: Execute a human-approved plan DAG with explicit route overrides
       requestBody:
         required: false
         content:
           application/json:
             schema:
-              type: object
-              additionalProperties: false
-              properties:
-                route:
-                  type: string
-                  minLength: 1
+              $ref: '#/components/schemas/PlanRoutes'
       responses:
         '202':
           description: Accepted; poll GET /plans/{id}
@@ -512,6 +548,36 @@ paths:
           $ref: '#/components/responses/NotFound'
         '500':
           $ref: '#/components/responses/InternalError'
+  /capabilities:
+    get:
+      tags: [agents]
+      operationId: getHarnessCapabilities
+      summary: 只读查询路由配置或指定执行的证据
+      parameters:
+      - name: route
+        in: query
+        schema: {type: string}
+      - name: run_id
+        in: query
+        schema: {type: string}
+      responses:
+        '200':
+          description: 安装和配置快照，不能证明已登录或实际可调用
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [capability_version, routes]
+                properties:
+                  capability_version: {const: 1}
+                  observed: {type: object}
+                  routes: {type: array, items: {type: object}}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: 未找到该路由
   /agents:
     get:
       tags:
@@ -636,6 +702,14 @@ paths:
             schema:
               $ref: '#/components/schemas/TaskCreate'
       responses:
+        '200':
+          description: 同请求重放，返回原始 ID
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+        '409':
+          description: 同编号请求内容有冲突或首次执行状态待核对
         '201':
           description: 建好的任务
           content:
@@ -650,6 +724,59 @@ paths:
           $ref: '#/components/responses/PayloadTooLarge'
         '500':
           $ref: '#/components/responses/InternalError'
+  /tasks/{id}/revisions:
+    post:
+      tags: [tasks]
+      operationId: reviseTask
+      summary: 追加任务更正，保留原始目标和旧执行
+      parameters:
+      - $ref: '#/components/parameters/TaskId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [expected_revision, correction, request_id]
+              properties:
+                expected_revision: {type: integer, minimum: 0}
+                correction: {type: string, minLength: 1}
+                request_id: {type: string, minLength: 1, maxLength: 160}
+                acceptance: {type: string, minLength: 1, description: 传入时替换当前验收要求}
+      responses:
+        '200': {description: 同一请求首次写入的修订}
+        '201': {description: 已写入修订}
+        '400': {description: 无效请求}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403': {description: 工作进程不能改写任务}
+        '404': {description: 当前工作空间找不到此任务}
+        '409': {description: 版本过期、请求编号冲突或任务正在执行}
+  /tasks/{id}/context:
+    get:
+      tags: [tasks]
+      operationId: getTaskContext
+      summary: 只读交接，默认选择最新工作执行，不触发派工
+      parameters:
+      - $ref: '#/components/parameters/TaskId'
+      - name: run_id
+        in: query
+        schema: {type: string}
+      - name: full_handoff
+        in: query
+        schema: {type: boolean, default: false}
+      responses:
+        '200':
+          description: 任务、工作执行、检查、审查和下一步
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskContext'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: 找不到任务或指定的工作执行
   /tasks/{id}:
     get:
       tags:
@@ -672,6 +799,24 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '500':
           $ref: '#/components/responses/InternalError'
+  /queue:
+    get:
+      operationId: getQueue
+      summary: Waiting and active model work in this workspace
+      responses:
+        '200': {description: Resource limits, waits and selected providers}
+        '400': {description: Invalid concurrency settings}
+        '401': {description: Unauthorized}
+  /queue/{id}/cancel:
+    post:
+      operationId: cancelQueuedRun
+      summary: Cancel only if still waiting for admission
+      parameters:
+      - $ref: '#/components/parameters/RunId'
+      responses:
+        '200': {description: A cancelled boolean. Active workers are never stopped here.}
+        '401': {description: Unauthorized}
+        '403': {description: Recursive worker request denied}
   /runs:
     get:
       tags:
@@ -717,6 +862,14 @@ paths:
             schema:
               $ref: '#/components/schemas/RunCreate'
       responses:
+        '200':
+          description: 同请求重放，返回原始 ID
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Run'
+        '409':
+          description: 同编号请求内容有冲突或首次执行状态待核对
         '201':
           description: 已排队的 run
           content:
@@ -836,15 +989,16 @@ paths:
       tags:
       - runs
       operationId: getRunHandoff
-      summary: run 所属任务的最新交接单
-      description: '取该 run 的 task 最近一份 handoff 并读出正文。run 或 handoff 不存在时
-
-        返回 `{"path": null, "text": ""}`；文件读不了时 text 为空串。
-
-        '
+      summary: 读取所属任务的最新交接或指定执行的精确交接
+      description: 按当前数据目录中的执行 ID 定位并核对摘要，证据缺失或不符时不返回正文。
       parameters:
       - $ref: '#/components/parameters/RunId'
+      - name: scope
+        in: query
+        schema: {type: string, enum: [task, run], default: task}
       responses:
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '200':
           description: 交接单路径与正文
           content:
@@ -855,6 +1009,37 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '500':
           $ref: '#/components/responses/InternalError'
+  /runs/{id}/assessments:
+    post:
+      tags: [runs]
+      operationId: recordAssessment
+      summary: 保存独立的人工或外部判断和证据摘要
+      parameters:
+      - $ref: '#/components/parameters/RunId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [request_id, subject, evidence_sha256, source, verdict, reason]
+              properties:
+                request_id: {type: string, minLength: 1, maxLength: 160}
+                subject: {type: string, pattern: '^[a-f0-9]{64}$'}
+                evidence_sha256: {type: string, pattern: '^[a-f0-9]{64}$'}
+                source: {type: string, enum: [manual, external]}
+                verdict: {type: string, enum: [accepted, rejected, inconclusive]}
+                reason: {type: string, minLength: 1}
+      responses:
+        '200': {description: 原判断}
+        '201': {description: 新判断}
+        '400': {description: 无效请求}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403': {description: 工作进程不能提交验收判断}
+        '404': {description: 工作执行不存在}
+        '409': {description: 交付已变更或请求冲突}
   /runs/{id}/stop:
     post:
       tags:
@@ -1517,6 +1702,24 @@ components:
           schema:
             $ref: '#/components/schemas/Error'
   schemas:
+    PlanRoutes:
+      type: object
+      additionalProperties: false
+      properties:
+        route: {type: [string, 'null'], minLength: 1}
+        node_routes:
+          type: object
+          additionalProperties: {type: string, minLength: 1}
+    DispatchCandidates:
+      type: object
+      additionalProperties: false
+      required: [candidates]
+      properties:
+        candidates: {type: array, minItems: 1, items: {type: string, minLength: 1}}
+        harness: {type: string}
+        model: {type: string}
+        billing: {type: array, minItems: 1, items: {type: string}}
+        input_kinds: {type: array, minItems: 1, items: {type: string}, description: Capability filter only. No media upload.}
     PlanExecution:
       type: object
       required:
@@ -1634,7 +1837,7 @@ components:
       properties:
         version:
           type: string
-          const: 0.12.0
+          const: 0.17.0.dev0
         workspace_id:
           type: string
         now:
@@ -1855,6 +2058,9 @@ components:
       - version
       - profile
       properties:
+        capabilities: {type: array, items: {type: string}}
+        pid: {type: integer}
+        home: {type: string}
         ok:
           type: boolean
           const: true
@@ -2053,6 +2259,10 @@ components:
           - done
           - needs_review
           - failed
+          - running
+          - unverified
+          - stalled
+        revision: {type: integer, minimum: 0}
         budget_json:
           type:
           - string
@@ -2060,9 +2270,34 @@ components:
           description: JSON 编码的预算；目前没有写入方
         created_at:
           type: number
+    TaskContext:
+      type: object
+      required: [context_version, task_id, task, run, delivery, checks, artifacts, reviews, next_actions]
+      properties:
+        context_version: {const: 1}
+        scheduling: {type: object}
+        dispatch: {type: object}
+        revisions: {type: array, items: {type: object}}
+        assessment_subject: {type: [string, 'null']}
+        assessments: {type: array, items: {type: object}}
+        task_id: {type: string}
+        task:
+          $ref: '#/components/schemas/Task'
+        run: {type: [object, 'null']}
+        delivery: {type: string}
+        active_writer: {type: [string, 'null']}
+        checks: {type: array, items: {type: object}}
+        artifacts: {type: array, items: {type: object}}
+        reviews: {type: array, items: {type: object}}
+        attempts: {type: array, items: {type: object}}
+        artifacts_truncated: {type: boolean}
+        unmet: {type: array, items: {type: string}}
+        handoff: {type: [object, 'null']}
+        next_actions: {type: array, items: {type: string}}
     TaskCreate:
       type: object
       properties:
+        request_id: {type: string, minLength: 1, maxLength: 160}
         goal:
           type: string
           default: ''
@@ -2094,6 +2329,7 @@ components:
       - status
       - cwd
       properties:
+        task_revision: {type: integer, minimum: 0}
         mcp:
           type: object
           description: Compatibility status payload for MCP clients (GET run detail).
@@ -2189,12 +2425,27 @@ components:
       required:
       - task_id
       properties:
+        request_id: {type: string, minLength: 1, maxLength: 160}
         task_id:
           type: string
+        dispatch:
+          type: object
+          additionalProperties: false
+          required: [candidates]
+          properties:
+            candidates: {type: array, minItems: 1, items: {type: string, minLength: 1}}
+            harness: {type: string}
+            model: {type: string}
+            billing: {type: array, minItems: 1, items: {type: string}}
+            input_kinds: {type: array, minItems: 1, items: {type: string}, description: Capability filter only. No media upload.}
+            expected: {type: string, description: Fingerprint of the selected preview}
+        queue: {type: boolean, default: false, description: Persist a waiting run and admit it when resources allow.}
+        continue_run:
+          type: string
+          description: 同任务已完成或失败的工作执行，继承原生会话、配置、提供方和目录
         route:
           type: string
-          default: claude
-          description: 路由组名
+          description: 路由组名，省略时由后台配置决定
         agent:
           type: string
           description: '`route` 的旧名字，仅在 route 缺失时使用'
@@ -2323,6 +2574,8 @@ components:
       - path
       - text
       properties:
+        integrity: {type: string, enum: [ok, missing, mismatch]}
+        from_run_id: {type: [string, 'null']}
         path:
           type:
           - string

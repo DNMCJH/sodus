@@ -11,6 +11,7 @@ import queue
 import re
 import subprocess
 import sys
+import sysconfig
 import threading
 import time
 import traceback
@@ -37,6 +38,7 @@ from . import (
     recover,
     routes,
     runner,
+    scheduler,
     verify,
     watchdog,
 )
@@ -44,7 +46,9 @@ from . import (
 MAX_BODY = 1_000_000
 #: The HTTP contract lives in the repo root so editors and code generators can
 #: find it without importing the package; the daemon also serves it verbatim.
-SPEC_PATH = Path(__file__).resolve().parent.parent / "openapi.yaml"
+SPEC_PATH = Path(__file__).resolve().parents[1] / "openapi.yaml"
+if not SPEC_PATH.is_file():
+    SPEC_PATH = Path(sysconfig.get_path("data")) / "share" / "sodus" / "openapi.yaml"
 
 
 def _log(message: str) -> None:
@@ -145,12 +149,22 @@ def mcp_status_payload(run_id: str) -> dict:
         raise ValueError(f"没有这个 run：{run_id}")
 
     usage = ledger.parse(run.get("usage_json"))
-    verify = db.verify_states([run_id]).get(run_id, "none")
-    handoff = config.HOME / "runs" / run_id / "handoff.md"
+    checks = db.verification_checks([run_id]).get(run_id, [])
+    verify = db.check_mark(checks)
+    context = {}
+    if (run.get("kind") or "work") == "work" and run.get("status") == "completed":
+        from . import task_context
+        try:
+            context = task_context.read(run["task_id"], run_id)
+        except KeyError:
+            # Old review jobs may have been tagged "work".
+            pass
+    handoff = context.get("handoff") or runner.read_handoff(run.get("task_id"), run_id)
     started = run.get("started_at")
     ended = run.get("ended_at")
     return {
         "run_id": run["id"],
+        "scheduling": scheduler.get(run_id),
         "task_id": run.get("task_id") or "",
         "status": run.get("status") or "",
         "agent": run.get("agent") or "",
@@ -175,9 +189,14 @@ def mcp_status_payload(run_id: str) -> dict:
         },
         "verify": {
             "state": verify,
+            "checks": checks,
             "meaning": runner.VERIFY_TEXT.get(verify, verify),
         },
-        "handoff": str(handoff) if handoff.exists() else "",
+        "handoff": handoff["path"] or "",
+        "handoff_integrity": handoff["integrity"],
+        "delivery": context.get("delivery") or (
+            "unverified" if run.get("status") == "completed" else run.get("status")
+        ),
     }
 
 
@@ -330,12 +349,23 @@ class Handler(BaseHTTPRequestHandler):
                 200,
                 {
                     "ok": True,
+                    "capabilities": ["request_id", "task_context_v1", "continue_run", "full_handoff", "harness_capabilities", "task_revisions", "assessments", "dispatch", "plan_schedule", "queue"],
                     "version": config.VERSION,
                     "pid": os.getpid(),
                     "profile": config.active_profile(),
                     "home": config.home_id(),
                 },
             )
+
+        if path == "/capabilities":
+            from . import capabilities
+            try:
+                result = capabilities.describe((qs.get("route") or [""])[0], (qs.get("run_id") or [""])[0])
+            except KeyError:
+                return _json(self, 404, {"error": "unknown route or run"})
+            except ValueError as exc:
+                return _json(self, 400, {"error": str(exc)})
+            return _json(self, 200, result)
 
         if path == "/agents":
             secrets = config.load_secrets()
@@ -455,8 +485,23 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/tasks":
             return _json(self, 200, db.list_tasks())
 
+        if path.startswith("/tasks/") and path.endswith("/context") and len(path.split("/")) == 4:
+            from . import task_context
+            try:
+                data = task_context.read(path.split("/")[2], (qs.get("run_id") or [None])[0],
+                                         full_handoff=(qs.get("full_handoff") or [""])[0] in ("1", "true"))
+            except KeyError as exc:
+                return _json(self, 404, {"error": exc.args[0]})
+            return _json(self, 200, data)
+
         if path.startswith("/tasks/"):
             return _json(self, 200, db.get_task(path.split("/")[2]))
+
+        if path == "/queue":
+            try:
+                return _json(self, 200, scheduler.snapshot())
+            except ValueError as exc:
+                return _json(self, 400, {"error": str(exc)})
 
         if path == "/runs":
             task_id = (qs.get("task_id") or [None])[0]
@@ -489,14 +534,11 @@ class Handler(BaseHTTPRequestHandler):
             if parts[3] == "artifacts":
                 return _json(self, 200, db.artifacts_for(rid))
             if parts[3] == "handoff":
-                h = db.latest_handoff(db.get_run(rid).get("task_id", ""))
-                text = ""
-                if h:
-                    try:
-                        text = Path(h["path"]).read_text(encoding="utf-8")
-                    except OSError:
-                        text = ""
-                return _json(self, 200, {"path": h.get("path"), "text": text})
+                scope = (qs.get("scope") or ["task"])[0]
+                if scope not in ("run", "task"):
+                    return _json(self, 400, {"error": "scope must be task or run"})
+                task_id = db.get_run(rid).get("task_id", "")
+                return _json(self, 200, runner.read_handoff(task_id, rid if scope == "run" else None))
 
         if path == "/events":
             return _sse(self, None, 0)
@@ -546,6 +588,13 @@ class Handler(BaseHTTPRequestHandler):
         except json.JSONDecodeError:
             return _json(self, 400, {"error": "invalid json"})
 
+        if path == "/dispatch/preview":
+            from . import dispatch
+            try:
+                return _json(self, 200, dispatch.preview(body))
+            except (ValueError, TypeError) as exc:
+                return _json(self, 400, {"error": str(exc)})
+
         if path == '/plan' or (path.startswith('/plans/') and len(path.split('/')) == 4):
             from . import plan
             try:
@@ -564,8 +613,17 @@ class Handler(BaseHTTPRequestHandler):
                                       body.get('acceptance', ''), body.get('route'), wait=False)
                     return _json(self, 202, {**row, 'plan_id': row['id']})
                 pid, action = path.split('/')[2:]
-                if action == 'execute':
-                    return _json(self, 202, plan.execute(pid, route=body.get('route'), wait=False))
+                if action in ('schedule', 'execute'):
+                    if body.keys() - {'route','node_routes'}:
+                        raise ValueError('invalid plan route fields')
+                    options = dict(route=body.get('route'), node_routes=body.get('node_routes'))
+                    if action == 'schedule':
+                        return _json(self, 200, plan.schedule(pid, **options))
+                    return _json(self, 202, plan.execute(pid, wait=False, **options))
+                if action == 'resume':
+                    if body:
+                        raise ValueError('resume uses the saved schedule')
+                    return _json(self, 202, plan.resume(pid, wait=False))
                 if action == 'replan':
                     return _json(self, 202, plan.replan(pid, body.get('feedback')))
                 if action == 'review':
@@ -581,6 +639,10 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/reconcile":
             return _json(self, 200, runner.RUNNER.reconcile(float(body.get("stale", 300))))
 
+        if path in ("/ask", "/tasks", "/runs") and isinstance(body, dict):
+            if {"attachments", "media", "files", "input_kinds"} & body.keys():
+                return _json(self, 400, {"error": "unsupported media fields; only text input is enabled"})
+
         if path == "/ask":
             from . import ask
             code, payload = ask.submit(body, self.headers.get("X-Sodus-Depth", "0"))
@@ -590,7 +652,37 @@ class Handler(BaseHTTPRequestHandler):
             code, payload = ask.promote(path.split("/")[2], body)
             return _json(self, code, payload)
 
+        revise = path.startswith("/tasks/") and path.endswith("/revisions")
+        assess = path.startswith("/runs/") and path.endswith("/assessments")
+        if (revise or assess) and len(path.split("/")) == 4:
+            try:
+                depth = int(self.headers.get("X-Sodus-Depth", "0"))
+                if depth < 0:
+                    raise ValueError("invalid_depth")
+                if depth or os.environ.get("SODUS_ROLE") == "worker":
+                    return _json(self, 403, {"error": "recursion_denied"})
+                from . import task_context
+                record = db.revise_task if revise else task_context.assess
+                result, first = record(path.split("/")[2], body)
+            except KeyError:
+                return _json(self, 404, {"error": "task or work run not found"})
+            except db.RequestConflict as exc:
+                return _json(self, 409, {"error": str(exc)})
+            except ValueError as exc:
+                return _json(self, 400, {"error": str(exc)})
+            return _json(self, 201 if first else 200, result)
+
+        if path in ("/tasks", "/runs") and not isinstance(body, dict):
+            return _json(self, 400, {"error": "object required"})
         if path == "/tasks":
+            if "request_id" in body:
+                try:
+                    task, created = db.create_task_once(body)
+                except db.RequestConflict as exc:
+                    return _json(self, 409, {"error": str(exc)})
+                except ValueError as exc:
+                    return _json(self, 400, {"error": str(exc)})
+                return _json(self, 201 if created else 200, task)
             task = db.create_task(
                 goal=body.get("goal", ""),
                 acceptance=body.get("acceptance", ""),
@@ -601,7 +693,23 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/runs":
             try:
+                reserved = {}
+                if "request_id" in body:
+                    rid, replay = db.reserve_run(body)
+                    if replay:
+                        return _json(self, 200, replay)
+                    reserved["reserved_id"] = rid
+                if "queue" in body:
+                    reserved["queue"] = body["queue"]
+                selection = None
+                if "dispatch" in body:
+                    from . import dispatch
+                    body, selection = dispatch.bind(body)
+                    reserved["dispatch_selection"] = selection
+                if "continue_run" in body:
+                    body = runner.continuation(body)
                 run = runner.RUNNER.start(
+                    **reserved,
                     task_id=body.get("task_id", ""),
                     route_name=body.get("route") or body.get("agent") or config.default_route(),
                     cwd=body.get("cwd"),
@@ -622,7 +730,13 @@ class Handler(BaseHTTPRequestHandler):
                     skip_review=bool(body.get("skip_review", False)),
                     clarify_first=bool(body.get("clarify_first", False)),
                 )
+            except db.RequestConflict as exc:
+                if reserved.get("reserved_id"):
+                    db.reject_request(reserved["reserved_id"])
+                return _json(self, 409, {"error": str(exc)})
             except (ValueError, RuntimeError) as exc:
+                if reserved.get("reserved_id"):
+                    db.reject_request(reserved["reserved_id"])
                 return _json(self, 400, {"error": str(exc)})
             return _json(self, 201, run)
 
@@ -690,6 +804,12 @@ class Handler(BaseHTTPRequestHandler):
             try: updated = db.memory_update_candidate(cid, version, status=status)
             except ValueError as exc: return _json(self, 409, {"error":str(exc)})
             return _json(self, 200, updated)
+
+        if path.startswith("/queue/") and path.endswith("/cancel") and len(path.split("/")) == 4:
+            if self.headers.get("X-Sodus-Depth", "0") != "0" or os.environ.get("SODUS_ROLE") == "worker":
+                return _json(self, 403, {"error":"recursion_denied"})
+            rid = path.split("/")[2]
+            return _json(self, 200, {"run_id":rid, "cancelled":runner.RUNNER.cancel_waiting(rid)})
 
         if path.startswith("/runs/") and path.endswith("/stop"):
             rid = path.split("/")[2]
@@ -777,6 +897,7 @@ def _serve_bound(server, port, host):
     reaped = runner.RUNNER.reap_orphans()
     from . import plan
     plan.reconcile()
+    runner.RUNNER.kick_queue()
     stalled = jobs.reap(db.list_pipelines("running"))
     server.daemon_threads = True
     _log(f"sodusd {config.VERSION} listening on {host}:{port} (pid {os.getpid()})")

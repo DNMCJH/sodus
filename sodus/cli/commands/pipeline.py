@@ -201,11 +201,9 @@ def tdd_cmd(args) -> int:
                 print(f"    [{finding['severity'].upper()}] {loc}  {finding['issue']}")
             if rev.get("review_run"):
                 print(f"    detail: {config.HOME / 'runs' / rev['review_run'] / 'review.md'}")
-    if not res.get("ok"):
-        return 1
     if rev and (not rev.get("ok") or rev.get("verdict") != "accept"):
         return 2
-    return 0
+    return 0 if res.get("ok") else 1
 
 
 def _review_result(submission: dict, target: str, *, dry_run: bool = False) -> dict:

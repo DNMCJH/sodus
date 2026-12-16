@@ -12,6 +12,7 @@ different shell) can find the process it started.
 
 from __future__ import annotations
 
+import csv
 import json
 import os
 import subprocess
@@ -103,14 +104,17 @@ def alive(pid: int) -> bool:
         return False
     if os.name == "nt":  # pragma: no cover - platform branch
         try:
-            out = subprocess.run(
-                ["tasklist", "/FI", f"PID eq {int(pid)}", "/NH"],
-                capture_output=True, text=True, timeout=5, check=False,
-                creationflags=config.NO_WINDOW,
-            ).stdout
-            return str(int(pid)) in out
-        except (OSError, subprocess.SubprocessError):
-            return False
+            # Localized tasklist output may use the OEM code page even under -X utf8.
+            proc = subprocess.run(
+                ["tasklist", "/FI", f"PID eq {int(pid)}", "/NH", "/FO", "CSV"],
+                capture_output=True, timeout=5, check=False, creationflags=config.NO_WINDOW,
+            )
+            if proc.returncode or not proc.stdout:
+                return True  # Failed probe: keep the owner's lock.
+            rows = csv.reader(proc.stdout.decode("ascii", errors="replace").splitlines())
+            return any(len(row) > 1 and row[1] == str(int(pid)) for row in rows)
+        except (OSError, subprocess.SubprocessError, csv.Error):
+            return True
     try:  # pragma: no cover - posix branch
         os.kill(int(pid), 0)
         return True
@@ -192,9 +196,16 @@ def stop(port: int = DEFAULT_PORT) -> dict:
         # version): say so instead of pretending we stopped it.
         return {"ok": not health(port), "stopped": False,
                 "note": "no pid recorded" + ("; something still listens" if health(port) else "")}
+    info = health_info(port)
+    if not info and not alive(pid) and not health(port):
+        clear_state()
+        return {"ok": True, "stopped": False, "pid": pid, "note": "already offline"}
+    if info.get("pid") != pid or info.get("home") != config.home_id():
+        return {"ok": False, "stopped": False, "pid": pid,
+                "note": "daemon identity not confirmed; no process was stopped"}
     if os.name == "nt":  # pragma: no cover - platform branch
         subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
-                       capture_output=True, text=True, check=False,
+                       capture_output=True, check=False,
                        creationflags=config.NO_WINDOW)
     else:  # pragma: no cover - posix branch
         try:
@@ -204,18 +215,21 @@ def stop(port: int = DEFAULT_PORT) -> dict:
     deadline = time.time() + 10
     while time.time() < deadline and health(port):
         time.sleep(0.2)
-    clear_state()
-    return {"ok": not health(port), "stopped": True, "pid": pid}
+    if health(port):
+        return {"ok": False, "stopped": False, "pid": pid, "note": "daemon still answering"}
+    if read_state().get("pid") == pid:
+        clear_state()
+    return {"ok": True, "stopped": True, "pid": pid}
 
 
 from contextlib import contextmanager
 
 
 @contextmanager
-def instance_lock():
+def instance_lock(filename="daemon.lock"):
     """Kernel-owned lock: released on crash, shared by every daemon port."""
     config.HOME.mkdir(parents=True, exist_ok=True)
-    with (config.HOME / 'daemon.lock').open('a+b') as lock:
+    with (config.HOME / filename).open('a+b') as lock:
         lock.seek(0)
         if not lock.read(1):
             lock.write(b'0')
@@ -235,3 +249,49 @@ def instance_lock():
                 msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
             else:
                 fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+def recover_for_mcp() -> None:
+    """Opt in to restoring a daemon recorded before an unexpected shutdown.
+
+    Check before the HTTP request. Replaying a failed write can duplicate work.
+    An explicit stop clears the record, so it cannot trigger a restart here.
+    """
+    settings = config.load_config().get("daemon")
+    if not isinstance(settings, dict) or settings.get("restart_on_mcp") is not True:
+        return
+    if (os.environ.get("SODUS_ROLE") == "worker" or os.environ.get("SODUS_RUN") == "1"
+            or os.environ.get("SODUS_DEPTH","0") != "0"):
+        return
+
+    def serving():
+        info = health_info(DEFAULT_PORT)
+        if not info:
+            return False
+        if info.get("home") != config.home_id():
+            raise RuntimeError("daemon uses a different state directory")
+        return True
+
+    if serving():
+        return
+    state = read_state()
+    if (not isinstance(state, dict) or state.get("port") != DEFAULT_PORT
+            or type(state.get("pid")) is not int or state["pid"] <= 0):
+        return
+    deadline = time.monotonic() + 20
+    while True:
+        try:
+            with instance_lock("mcp-start.lock"):
+                if serving() or read_state() != state or alive(state["pid"]):
+                    return
+                result = start(port=DEFAULT_PORT)
+                if not result.get("ok") or not serving():
+                    raise RuntimeError("daemon recovery failed; inspect sodus up")
+                return
+        except (PermissionError, BlockingIOError):
+            # Another MCP bridge may already be starting the same service.
+            if serving():
+                return
+            if time.monotonic() >= deadline:
+                raise RuntimeError("timed out waiting for daemon recovery") from None
+            time.sleep(0.1)

@@ -404,3 +404,28 @@ def test_dsh_refuses_a_native_fork():
     deepseek = providers.Provider(name="deepseek", protocol=providers.DEEPSEEK)
     with pytest.raises(ValueError, match="no native fork"):
         agents.argv(agents.SPECS["dsh"], deepseek, session_id="s", session_mode="fork")
+
+
+def test_personal_codex_native_branch_requires_opt_in_and_matching_origin(tmp_path,monkeypatch):
+    from sodus.sessions import codex
+    state = tmp_path/"state"
+    state.mkdir()
+    monkeypatch.setattr(config,"HOME",state)
+    monkeypatch.setattr(config,"session_roots",lambda:[])
+    home = tmp_path/"my codex"
+    folder = home/"sessions"
+    monkeypatch.setattr(codex,"roots",lambda:[(folder,"","")])
+    make_codex(folder,"aaaa2222-0000-7000-8000-000000000002",str(tmp_path))
+    ref = "codex:aaaa2222"
+    with pytest.raises(ValueError):
+        sessions.plan(ref,route="native-codex")
+    (state/"config.json").write_text(json.dumps({"harnesses":{"codex":{"native":True,"home":str(home)}}}))
+    with pytest.raises(ValueError):
+        sessions.plan(ref)
+    branch = sessions.plan(ref,route="native-codex")
+    assert branch["agent"]=="native-codex" and branch["mode"]=="fork"
+    continued = sessions.plan(ref,route="native-codex",in_place=True)
+    assert continued["mode"]=="resume" and continued["session_id"].startswith("aaaa2222")
+    (state/"config.json").write_text(json.dumps({"harnesses":{"codex":{"native":True,"home":str(state)}}}))
+    with pytest.raises(ValueError):
+        sessions.plan(ref,route="native-codex")

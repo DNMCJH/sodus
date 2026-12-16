@@ -38,6 +38,7 @@ REAL_DB = Path.home() / ".sodus" / "sodus.sqlite3"
 #: must be given an attention bucket instead of silently becoming "done".
 RECOVER_GATES = {
     "not-failed",
+    "managed-step",
     "deterministic",
     "missing-context",
     "task-gone",
@@ -712,7 +713,7 @@ def test_tdd_cache_uses_task_mapping(home, monkeypatch, review, expected):
     task = db.create_task('implement', 'pytest')
     monkeypatch.setattr(tdd, 'plan', lambda *a: {'cmd':['pytest']})
     monkeypatch.setattr(tdd.verify, 'test_file_hashes', lambda *a: {})
-    checks = iter([{'ok':False,'tail':'red'}, {'ok':True,'tail':'green'}])
+    checks = iter([{'ok':False,'exit':1,'tail':'red'}, {'ok':True,'exit':0,'tail':'green'}])
     monkeypatch.setattr(tdd.verify, 'run', lambda *a: next(checks))
     monkeypatch.setattr(tdd.verify, 'persist', lambda *a, **k: {})
     def start(tid, agent, cwd, **kwargs):

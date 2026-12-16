@@ -21,7 +21,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import config, db
+from . import config, db, verify
 from .runner import RUNNER
 
 SEVERITIES = ("critical", "high", "medium", "low")
@@ -140,7 +140,7 @@ def _file_context(cwd: Path, rows: list[dict]) -> dict:
         rel = rel.replace("\\", "/")
         marker = ""
         recorded = row.get("hash")
-        if recorded and _digest(path) != recorded:
+        if recorded and (len(recorded) not in (16, 64) or _digest(path)[:len(recorded)] != recorded):
             marker = "（当前内容与 run 记录不一致）"
         room = MAX_CONTEXT_CHARS - total
         if room <= 0:
@@ -412,6 +412,7 @@ def run_review(
     if not task:
         raise ValueError(f"run has no task: {target_run_id}")
     reviewer = pick_reviewer(implementer_of(target), by)
+    subject = verify.subject(target_run_id)
     ctx = build_context(task, target, scope)
     note = NOTE.format(
         title=task.get("title") or task.get("goal", "")[:60],
@@ -422,6 +423,7 @@ def run_review(
     base = {
         "ok": False,
         "target_run": target_run_id,
+        "subject": subject,
         "target_agent": target.get("agent"),
         "reviewer": reviewer,
         "context_mode": ctx["mode"],
@@ -471,6 +473,8 @@ def run_review(
         "raw_reply": final,
     }
     data["error"] = result_error(data)
+    if not data["error"] and (not subject or verify.subject(target_run_id) != subject):
+        data["error"] = "review target changed or is unavailable"
     data["ok"] = not data["error"]
     # An interrupted worker can leave plausible JSON. Only raw_reply is evidence
     # of what it said; verdict is consumed by older callers on its own.
@@ -509,6 +513,7 @@ def run_review(
             "counts": parsed["counts"],
             "summary": parsed["summary"],
             "target_run": target_run_id,
+            "subject": subject,
             "reviewer": reviewer,
             "path": str(run_dir / "review.json"),
         },
@@ -524,4 +529,4 @@ def _digest(path: Path) -> str:
                 h.update(chunk)
     except OSError:
         return ""
-    return h.hexdigest()[:16]
+    return h.hexdigest()

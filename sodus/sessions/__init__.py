@@ -428,6 +428,20 @@ def plan(
             "source": ref,
         }
 
+    if route.startswith("native-"):
+        vendor = session.vendor
+        store = "projects" if vendor == "claude" else "sessions"
+        if (vendor not in config.native_vendors() or route != f"native-{vendor}" or session.provider
+                or not session.path.is_file() or not session.path.resolve().is_relative_to(
+                    (config.harness_home(vendor) / store).resolve())):
+            raise ValueError("native session does not match the selected harness home")
+        if fork or (session.source == "user" and not in_place):
+            plan = _fork_plan(session, profile, ref)
+            return {**plan, "agent": route, "provider": route,
+                    "note": plan["note"] or "默认从个人会话分叉，原地接续需 --in-place"}
+        return dict(session=session, mode="resume", note="", agent=route, provider=route,
+                    profile=profile or config.active_profile(), session_id=session.id, source=ref)
+
     if session.vendor in NEEDS_KNOWN_HOME and not session.provider:
         raise ValueError(
             f"{session.vendor}:{session.id} 在 {session.path.parent.parent} 下，"

@@ -56,7 +56,10 @@ def run_tdd(
     review: bool = False,
     reviewer: str = "",
     on_run=None,
+    cancelled=None,
 ) -> dict:
+    from .jobs import wait_for_worker
+
     cwd = Path(cwd).resolve()
     detected = plan(cwd, test_cmd)
     if not detected:
@@ -85,29 +88,31 @@ def run_tdd(
         result["planned"] = steps
         return result
 
-    hashes_initial = verify.test_file_hashes(cwd)
+    if retries < 0:
+        raise ValueError("retries must be nonnegative")
 
+    initial = verify.test_file_hashes(cwd)
     # 1. writer adds a failing test
-    run = RUNNER.start(task_id, writer, str(cwd), note=WRITER_NOTE)
+    run = RUNNER.start(task_id, writer, str(cwd), note=WRITER_NOTE, verify_run=False)
     if on_run:
         on_run(run["id"])
     result["runs"].append(run["id"])
+    db.append_event(run["id"], db.next_seq(run["id"]), "pipeline.managed", {"role": "writer"})
     result["stage"] = "writer"
-    writer_run = RUNNER.wait(run["id"])
-    if writer_run.get("status") == "failed" and verify.test_file_hashes(cwd) == hashes_initial:
+    if not wait_for_worker(run["id"], task_id, result, cancelled):
         result["stage"] = "writer_failed"
-        result["error"] = writer_run.get("error") or "writer run failed and no test file changed"
-        db.update_task(task_id, status=lifecycle.task_state({}, [writer_run], verify="red"))
         return result
 
     red = verify.run(cmd, cwd)
-    red_ev = verify.persist(run["id"], task_id, "red", red, note=f"after writer {writer}")
+    changed_by_writer = verify.changed_tests(initial, cwd)
+    red["expected_failure"] = verify.expected_red(red, detected.get("kind"), changed_by_writer)
+    red_ev = verify.persist(run["id"], task_id, "red" if red["expected_failure"] else "invalid_red", red, note=f"after writer {writer}")
     result["red"] = red
     result["red_artifact"] = red_ev.get("path")
-    if red["ok"]:
-        result["stage"] = "red_unexpected_pass"
-        result["error"] = "test passed before implementation: feature exists or the test is vacuous"
-        db.update_task(task_id, status=lifecycle.task_state({}, [writer_run], verify="red"))
+    if not red["expected_failure"]:
+        result["stage"] = "red_unexpected_pass" if red["ok"] else "red_invalid"
+        result["error"] = "expected a failing test; check the test command and dependencies"
+        db.update_task(task_id, status="failed")
         return result
 
     hashes_before = verify.test_file_hashes(cwd)
@@ -117,25 +122,32 @@ def run_tdd(
     parent = run["id"]
     impl_run_id = ""
     for attempt in range(retries + 1):
+        if cancelled and cancelled():
+            return dict(result, error="pipeline cancelled")
         note = IMPL_NOTE.format(failure=last["tail"][-1500:])
-        impl_run = RUNNER.start(task_id, impl, str(cwd), note=note, parent_run_id=parent)
+        impl_run = RUNNER.start(task_id, impl, str(cwd), note=note, parent_run_id=parent, verify_run=False)
         if on_run:
             on_run(impl_run["id"])
         impl_run_id = impl_run["id"]
         result["runs"].append(impl_run_id)
+        db.append_event(impl_run_id, db.next_seq(impl_run_id), "pipeline.managed", {"role": "impl"})
         parent = impl_run_id
         result["stage"] = f"impl_{attempt + 1}"
-        RUNNER.wait(impl_run_id)
-        last = verify.run(cmd, cwd)
+        if not wait_for_worker(impl_run_id, task_id, result, cancelled):
+            return result
+        if review:
+            db.append_event(impl_run_id, db.next_seq(impl_run_id), "review.required", {"source": "tdd"})
+        last = verify.measured(impl_run_id, cmd, cwd)
         phase = "green" if last["ok"] else f"impl{attempt + 1}"
         green_ev = verify.persist(impl_run_id, task_id, phase, last, note=f"attempt {attempt + 1}")
         if last["ok"]:
             result["green_artifact"] = green_ev.get("path")
-        if last["ok"]:
+        changed = verify.changed_tests(hashes_before, cwd)
+        if changed or last["ok"]:
             break
 
-    hashes_after = verify.test_file_hashes(cwd)
-    changed = [name for name, digest in hashes_before.items() if hashes_after.get(name) != digest]
+    if cancelled and cancelled():
+        return dict(result, error="pipeline cancelled")
     result["tests_changed"] = changed
     if changed and impl_run_id:
         db.append_event(
@@ -145,23 +157,27 @@ def run_tdd(
             {"files": changed},
         )
 
+    if changed:
+        db.update_task(task_id, status="needs_review")
+        return dict(result, stage="tests_changed", error="test baseline changed")
     result["green"] = last
     result["ok"] = last["ok"]
     result["stage"] = "green" if last["ok"] else "retry_exhausted"
     work = db.get_run(impl_run_id)
     status = lifecycle.task_state({}, [work], verify="pass" if last["ok"] else "red")
-    db.update_task(task_id, status=status)
+    db.update_task(task_id, status="needs_review" if review and result["ok"] else status)
 
     # 3. optional review by a different agent
     if review and result["ok"]:
         try:
-            rev = review_mod.run_review(impl_run_id, by=reviewer, scope="task")
+            rev = review_mod.run_review(impl_run_id, by=reviewer, scope="task", on_run=on_run)
         except (ValueError, RuntimeError) as exc:
             rev = {"ok": False, "error": str(exc)}
         result["review"] = rev
-        if not rev.get("ok"):
-            db.update_task(task_id, status=lifecycle.task_state({}, [work], [{"verdict": "unknown"}], "pass"))
-        elif rev.get("verdict") != "accept":
-            db.update_task(task_id, status=lifecycle.task_state({}, [work], [{"verdict": "unknown"}], "pass"))
+        if cancelled and cancelled():
+            return dict(result, ok=False, error="pipeline cancelled")
+        if not rev.get("ok") or rev.get("verdict") != "accept":
+            return dict(result, ok=False, stage="needs_review", error=rev.get("error") or "review not accepted")
+        db.update_task(task_id, status=status)
 
     return result

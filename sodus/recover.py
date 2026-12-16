@@ -424,6 +424,11 @@ def retry_plan(
 
     if str(run.get("status") or "") != "failed":
         return stop("not-failed")
+    if (run.get("kind") or "work") != "work" or _events(
+        run, ("pipeline.managed", "fix.requested", "review.required", "coordinator.review_blocking_failed",
+              "queue.waiting", "queue.cancelled", "queue.interrupted", "run.cancel_requested")
+    ):
+        return stop("managed-step", "此步骤由原流程管理，不可作为普通执行自动重试。")
     if classify(run) in ("deterministic", "human"):
         why = why_not_retried(run) or "请求本身要先改掉，重发只会得到同一个错误。"
         return stop("deterministic", why)

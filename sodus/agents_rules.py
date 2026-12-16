@@ -4,16 +4,20 @@ from __future__ import annotations
 from pathlib import Path
 import re
 
+from . import config
+
 RULE_TEXT = """- **新会话首轮**：先查未决决策：`sodus handoff decisions --all --json`；`count > 0` 时主动列出编号、项目、标题和推荐，请用户优先处理或明确跳过，再继续当前任务。"""
 
 START_MARKER = "<!-- sodus-decisions:start -->"
 END_MARKER = "<!-- sodus-decisions:end -->"
 
-HOSTS = {
-    "claude": Path.home() / ".claude" / "CLAUDE.md",
-    "codex": Path.home() / ".codex" / "AGENTS.md",
-    "dsh": Path("A:/dsh/home/AGENTS.md"),
-}
+
+def host_paths() -> dict[str, Path]:
+    return {
+        "claude": config.harness_home("claude") / "CLAUDE.md",
+        "codex": config.harness_home("codex") / "AGENTS.md",
+        "dsh": config.harness_home("dsh") / "AGENTS.md",
+    }
 
 
 def _find_sodus_section(content: str) -> tuple[int, int] | None:
@@ -93,12 +97,13 @@ def install(host: str | None = None, uninstall: bool = False) -> dict:
     Returns:
         {"installed": [...], "failed": [...]}
     """
-    targets = [host] if host else list(HOSTS.keys())
+    paths = host_paths()
+    targets = [host] if host else list(paths)
     installed = []
     failed = []
 
     for name in targets:
-        path = HOSTS.get(name)
+        path = paths.get(name)
         if not path:
             failed.append({"host": name, "reason": "unknown host"})
             continue
@@ -129,7 +134,7 @@ def check() -> dict:
         {"hosts": [{"host": str, "path": str, "installed": bool, "exists": bool}]}
     """
     result = []
-    for name, path in HOSTS.items():
+    for name, path in host_paths().items():
         exists = path.exists()
         installed = False
         if exists:

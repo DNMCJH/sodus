@@ -108,3 +108,23 @@ def test_observed_runs_reach_the_usage_report(dsh_root):
     assert dsh, report["groups"]
     assert dsh[0]["tokens"]["cache_read"] == 20_000_000
     assert dsh[0]["cost"]["CNY"]["total"] == 6.8
+
+
+def test_dispatched_turn_does_not_count_twice_on_shared_dsh_home(dsh_root):
+    _write_session(dsh_root)
+    observe.scan(dry_run=False)
+    # Simulate personal turns on either side of the delegated turn.
+    row, = db.observations()
+    for offset in (-60, 60):
+        copy = dict(row, id=f"obs-{offset}", seq=offset+100, at=row["at"]+offset)
+        db.insert_observations([copy])
+    tid = db.create_task("resume")["id"]
+    rid = db.create_run(tid, "native-dsh", str(dsh_root))["id"]
+    db.update_run(rid, status="completed", started_at=row["at"]-1, ended_at=row["at"]+1,
+                  session_ref_json=json.dumps({"session_id": "session-abc"}),
+                  usage_json=json.dumps({"input_tokens": 1000000, "cost": 6.8, "currency": "CNY"}))
+    assert len(db.observations()) == 3
+    direct, = observe.observed_runs()
+    measured = json.loads(direct["usage_json"]) if isinstance(direct["usage_json"], str) else direct["usage_json"]
+    assert measured["input_tokens"] == 2000000
+    assert measured["cost"] == pytest.approx(13.6)
