@@ -183,6 +183,8 @@ def parse(value: Mapping[str, Any] | str | None) -> Usage:
         data = value
     if not isinstance(data, Mapping):
         return Usage()
+    if data.get("attempts") is not None and not isinstance(data.get("attempts"),(list,tuple)):
+        return Usage()
     tokens = Tokens(
         input=_int_or_none(data.get("input_tokens")),
         output=_int_or_none(data.get("output_tokens")),

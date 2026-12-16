@@ -86,11 +86,13 @@ def read(tid: str, run_id: str | None = None, *, full_handoff: bool = False) -> 
     task = db.get_task(tid)
     if not task:
         raise KeyError("task not found")
+    from . import project_context
     run = _work(tid, run_id)
     acceptance = task.get("acceptance") or ""
     out = dict(context_version=1, task_id=tid, task=task, revisions=db.task_revisions(task), run=None, checks=[], reviews=[],
                assessment_subject=None, assessments=[], handoff=None, artifacts=[], artifacts_truncated=False, active_writer=None, delivery="open",
                unmet=unmet(acceptance, []), next_actions=["inspect_requirements"])
+    out["project_link"] = project_context.describe_link(tid, run)
     if not run:
         return out
     rid = run["id"]

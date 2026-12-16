@@ -33,6 +33,18 @@ def dispatch_preview(args) -> int:
 
 
 def add(sub) -> None:
+    p = sub.add_parser("context",help="project activity and handoff guidance without dispatch")
+    group = p.add_mutually_exclusive_group()
+    group.add_argument("--project", help="project ID or unique registered name")
+    group.add_argument("--cwd", help="defaults to the calling directory")
+    group.add_argument("--all", action="store_true",help="show coverage and project IDs only")
+    p.add_argument("--days",type=int,default=14,help="rolling days, 0 for all recorded runs")
+    p.set_defaults(func=context)
+
+    p = sub.add_parser("project-link",help="correct the attribution of one task or run")
+    p.add_argument("subject",help="task ID or run ID")
+    p.add_argument("target",help="project ID, unique name, shared, unassigned or auto")
+    p.set_defaults(func=link_project,needs_daemon=False)
     p = sub.add_parser("dispatch", help="preview an ordered set of routes without starting work")
     p.add_argument("candidate", nargs="+", metavar="ROUTE")
     p.add_argument("--model", help="require a matching explicit CLI model")
@@ -42,6 +54,7 @@ def add(sub) -> None:
 
     p = sub.add_parser("task", help="create a task")
     p.add_argument("goal")
+    p.add_argument("--project", help="registered project ID or name")
     p.add_argument("--request-id")
     p.add_argument("--accept", default="")
     p.add_argument("--title", default="")
@@ -168,11 +181,34 @@ def add(sub) -> None:
     p.set_defaults(func=stop)
 
 
+def context(args) -> int:
+    query = {"days":args.days}
+    if args.all:
+        query["all"]="1"
+    elif args.project:
+        query["project"]=args.project
+    else:
+        query["cwd"]=str(Path(args.cwd or Path.cwd()).expanduser().resolve())
+    data=call("GET","/context?"+urlencode(query))
+    if data.get("context_version")!=1 or not data.get("runtime"):
+        raise RuntimeError("daemon does not support project context")
+    print(json.dumps(data,indent=2,ensure_ascii=False))
+    return 0
+
+
+def link_project(args) -> int:
+    from ... import project_context
+    _deny_worker()
+    print(json.dumps(project_context.link(args.subject,args.target),indent=2,ensure_ascii=False))
+    return 0
+
+
 def task(args) -> int:
     t = call(
         "POST",
         "/tasks",
         {"goal": args.goal, "acceptance": args.accept, "title": args.title,
+         **({"project":args.project} if getattr(args,"project",None) else {}),
          **({"request_id": args.request_id} if args.request_id else {})},
     )
     print(t["id"])

@@ -59,6 +59,17 @@ _DISPATCH = {
 
 TOOLS: list[dict] = [
     {
+        "name": "sodus_context",
+        "description": "先查看当前项目、版本与能力、近期投入、遗漏的验证线索、交接建议。只读，不派工，不读取原生聊天记录。",
+        "annotations":{"readOnlyHint":True},
+        "inputSchema":_schema({
+            "cwd":{"type":"string","description":"默认调用方目录"},
+            "project":{"type":"string","description":"已登记项目 ID 或唯一名称"},
+            "all":{"type":"boolean","description":"只列登记项目和归属覆盖率"},
+            "days":{"type":"integer","minimum":0,"maximum":36500,"default":14},
+        })
+    },
+    {
         "name": "sodus_plan",
         "description": "查询已有计划、预览节点分配，或明确执行和恢复已获批准的计划。不提供批准操作。",
         "inputSchema": _schema({
@@ -85,6 +96,7 @@ TOOLS: list[dict] = [
                 "request_id": {"type": "string", "description": "重发相同创建请求时复用同一编号"},
                 "title": {"type": "string", "description": "短标题，列表里显示这一行"},
                 "description": {"type": "string", "description": "任务目标，交给 agent 的原文"},
+                "project": {"type":"string","description":"指定登记项目 ID 或唯一名称，仅作归属，不扩大权限"},
                 "acceptance": {
                     "type": "string",
                     "description": "验收标准；不传则由执行者自行判断",
@@ -374,6 +386,34 @@ def _task_revise(args: dict) -> dict:
     return _http("POST", "/tasks/" + quote(tid, safe="") + "/revisions", data)
 
 
+def _context(args: dict) -> dict:
+    project=_string(args,"project",required=False)
+    cwd=_string(args,"cwd",required=False)
+    all_projects=_boolean(args,"all")
+    days=args.pop("days",14)
+    if type(days) is not int or days<0 or days>36500:
+        raise ToolError("invalid context days")
+    _no_extra(args)
+    if sum(bool(v) for v in (project,cwd,all_projects))>1:
+        raise ToolError("choose project, cwd or all")
+    query={"days":days}
+    if all_projects:
+        query["all"]="1"
+    elif project:
+        query["project"]=project
+    else:
+        query["cwd"]=str(Path(cwd or Path.cwd()).expanduser().resolve())
+    data=_http("GET","/context?"+urlencode(query))
+    if data.get("context_version")!=1 or not data.get("runtime"):
+        raise ToolError("daemon lacks project context")
+    from . import project_context
+    digest=project_context.catalog_digest(TOOLS)
+    data["client"]=dict(version=config.VERSION,tool_catalog=digest,
+                        refresh_recommended=(digest!=data["runtime"].get("tool_catalog")
+                                             or config.VERSION!=data["runtime"].get("version")))
+    return data
+
+
 def _task_context(args: dict) -> dict:
     tid = _string(args, "task_id")
     rid = _string(args, "run_id", required=False)
@@ -396,6 +436,8 @@ def _task_create(args: dict) -> dict:
     description = _string(args, "description")
     acceptance = _string(args, "acceptance", required=False, default="")
     fields = _request_fields(args)
+    if "project" in args:
+        fields["project"] = _string(args,"project")
     _no_extra(args)
     task = _http("POST", "/tasks", {**fields, "goal": description, "acceptance": acceptance, "title": title})
     return {"task_id": task["id"], "description": task.get("goal", description), **task}
@@ -545,6 +587,7 @@ _HANDLERS: dict[str, Callable[[dict], dict]] = {
     "sodus_ask_status": _ask_status,
     "sodus_task_create": _task_create,
     "sodus_task_context": _task_context,
+    "sodus_context": _context,
     "sodus_task_revise": _task_revise,
     "sodus_capabilities": _capabilities,
     "sodus_plan": _plan,
@@ -646,7 +689,8 @@ def _initialize(params: dict) -> dict:
         "capabilities": {"tools": {"listChanged": False}},
         "serverInfo": {"name": SERVER_NAME, "version": config.VERSION},
         "instructions": (
-            "Sodus 把任务交给多个 agent，并用可执行证据验收。"
+            "Sodus 处理跨会话接力与调度。接手项目先用 sodus_context 查询实际能力和证据。"
+            "可用 sodus_queue 查等待项。仅在授权范围内派工，不自动把陌生任务发到其他通道。"
             "用 sodus_ask 异步提问、sodus_ask_status 轮询；"
             "用 sodus_task_create 保存，sodus_task_context 读回，sodus_task_revise 追加更正。"
             "用 sodus_dispatch_preview 预览候选，sodus_run 明确派工，sodus_plan 查询或推进已批准计划。"

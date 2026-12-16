@@ -1,7 +1,6 @@
 """CLI assembly: one parser, one handler per command, no shared globals.
 
-The surface is deliberately small: twenty-one top-level names, each one worth
-remembering. Everything else still exists, one level down -- the long tail lives
+The surface is deliberately small. Less common commands live one level down
 under `sodus debug <name>`, and the four report commands under
 `sodus stats <name>`. Old names keep working as hidden aliases, so an existing
 script does not break; `sodus --help` just stops printing them.
@@ -24,6 +23,7 @@ TOP_LEVEL = (
     "doctor",
     # work: create, dispatch, follow, inspect
     "task",
+    "context",
     "plan",
     "handoff",
     "run",
@@ -104,6 +104,7 @@ DEBUG_COMMANDS = (
     "capabilities",
     "dispatch",
     "queue",
+    "project-link",
     "replay-episodes",
 )
 

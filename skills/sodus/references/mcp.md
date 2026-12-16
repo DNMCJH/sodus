@@ -1,110 +1,17 @@
-# MCP 工具（stdio）
+# Sodus MCP
 
-```powershell
-sodus mcp            # 装过
-python -m sodus mcp  # 没装
-```
+`sodus mcp` 在标准输入输出上传输逐行 JSON-RPC，工具请求转给本机 HTTP 服务。需要可用的后台。长连接可能仍持有旧的工具说明，先查询当前连接的 `tools/list`。
 
-协议 MCP **2024-11-05**，stdio transport：**一行一个 JSON-RPC 2.0 消息**，不用
-`Content-Length` 分帧。进程只从 stdin 读、往 stdout 写协议消息，日志全走 stderr。
-它自己开 SQLite、自己起 worker，**不需要 `sodus up`**，也不经过 HTTP。
+| 需求 | 入口 |
+|---|---|
+| 接手项目 | `sodus_context` 传可选 `project`、`cwd` 或 `all=true`。默认 14 天，`days=0` 查看历史覆盖 |
+| 核对事实 | `sodus_task_context` 传 `task_id`。结果以最新工作执行为主，审查独立列出 |
+| 确认能力与费用 | `sodus_capabilities`、`sodus_dispatch_preview`、`sodus_cost_today` |
+| 保存与修订 | `sodus_task_create`、`sodus_task_revise`。修订需要当前版本和唯一请求号 |
+| 提交和查询 | `sodus_run`、`sodus_run_status`、`sodus_queue`。等待超时并不代表任务已停止 |
+| 已批准计划 | `sodus_plan` 默认仅查状态。预览、执行和恢复使用对应 action |
+| 非阻塞问题 | `sodus_ask` 和 `sodus_ask_status`。发起问答会使用执行通道 |
+| 项目交接 | `sodus_handoff_show`、`sodus_handoff_list`、`sodus_handoff_check`、`sodus_handoff_decisions` |
+| 记忆及提案 | `sodus_memory_candidates`、`sodus_memory_remember`、`sodus_proposals`。写入记忆前核实用户授权 |
 
-## 七个工具
-
-| 工具 | 参数 | 返回 |
-|---|---|---|
-| `sodus_task_create` | `title`*、`description`*、`acceptance` | task 记录（含 `id`） |
-| `sodus_run` | `task_id`*、`route`（默认 claude）、`cwd`（默认进程 cwd）、`wait`（默认 false） | `run_id` + 当前状态 |
-| `sodus_run_status` | `run_id`* | 状态、usage、`verify.state`、handoff 路径 |
-| `sodus_proposals` | 无 | 未处理提案（id、分支、stat、文件） |
-| `sodus_cost_today` | 无 | 今日按 agent 分组的成本，含 `budget` |
-| `sodus_memory_remember` | `text`*、`scope`（private/project/public，默认 project）、`key`、`tags`、`agent`、`run_id` | 记忆记录 |
-| `sodus_memory_recall` | `query`、`scope`、`agent`、`limit`（1–50，默认 5） | `{count, memories}` |
-
-`*` = 必填。`sodus_run` 的 `cwd` 必须是已存在目录，不会替你建。
-
-## 真实的 tools/list 摘要
-
-```json
-{"name":"sodus_task_create","required":["title","description"]}
-{"name":"sodus_run","required":["task_id"],"defaults":{"route":"claude","wait":false}}
-{"name":"sodus_run_status","required":["run_id"]}
-{"name":"sodus_proposals","required":[]}
-{"name":"sodus_cost_today","required":[]}
-{"name":"sodus_memory_remember","required":["text"]}
-{"name":"sodus_memory_recall","required":[]}
-```
-
-server `instructions` 原文：
-
-> Sodus 把任务交给多个 agent，并用可执行证据验收。先 sodus_task_create，再
-> sodus_run，用 sodus_run_status 看成本与 verify；sodus_proposals 列待人工处理的
-> 提案，sodus_cost_today 看今日花费。
-
-## `sodus_run_status` 实跑返回
-
-```json
-{
-  "run_id": "run-138753b90fa6",
-  "task_id": "task-7c7dca2a6b92",
-  "status": "completed",
-  "agent": "dsh",
-  "route": "dsh",
-  "provider": "deepseek",
-  "duration_s": 44.09,
-  "error": "",
-  "usage": {"input_tokens": 20934, "output_tokens": 891, "cache_read": 132992,
-            "cost": 0.0, "currency": "CNY", "cost_basis": "metered"},
-  "verify": {"state": "ok", "meaning": "测试通过（verify.green）"},
-  "handoff": "C:\\Users\\35336\\.sodus\\runs\\run-138753b90fa6\\handoff.md"
-}
-```
-
-`verify.state` 只有三种：`ok`（测试绿）、`red`（测试红）、`none`（**没跑过测试，
-completed 只代表进程退出码 0**）。判读见主文件。
-
-## `sodus_proposals` 实跑返回
-
-```json
-{"count": 1, "proposals": [{"proposal_id": "prop-086b8942c205",
-  "run_id": "run-d95b57c4252a", "branch": "sodus/run-d95b57c4252a",
-  "stat": "1 file(s), +1 −0", "files": [{"path": "ui-demo.txt", "added": 1, "removed": 0}]}]}
-```
-
-## `sodus_cost_today` 实跑返回
-
-```json
-{"day": "2026-10-23", "runs": 16, "priced": 11, "unpriced": 5,
- "totals": {"CNY": 0.227974},
- "by_agent": [{"agent": "dsh", "costs": {"CNY": 0.18}, "runs": 3, "priced": 3}],
- "basis": {"metered": 11}}
-```
-
-窗口从本地 0 点起；不同币种分开汇总，**不折算汇率**。
-
-## 手动验证
-
-```powershell
-@'
-{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"probe","version":"0"}}}
-{"jsonrpc":"2.0","method":"notifications/initialized"}
-{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}
-{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"sodus_cost_today","arguments":{}}}
-'@ | python -m sodus mcp
-```
-
-stdout 出三行 JSON（通知没有回复），stderr 有一句 `sodus mcp: ready (0.4.0, protocol 2024-11-05)`。
-
-## 边界，必须知道
-
-- **MCP 进程和 daemon 二选一。** MCP 起的 run 归 MCP 进程所有；daemon 启动时的对账
-  会把"不是自己起的"在线 run 当孤儿判失败。别在 MCP 有 run 在跑的时候 `sodus up`。
-- **MCP 进程退出 = 它起的 run 失去所有者。** 长任务要么 `wait=true`，要么保持客户端
-  会话开着、之后用 `sodus_run_status` 轮询。真断了用 `sodus reconcile` 收尾。
-- **`wait=true` 等不到头不算跑完。** 最多等 `SODUS_MCP_WAIT` 秒（默认 600），超时返回
-  当前状态并带 `wait_timed_out: true`。
-- **提案的合入/丢弃没有 MCP 工具。** 只在 CLI（`sodus merge` / `sodus reject`），这是
-  故意的：不让模型批准自己的改动。
-- **stdio 没有鉴权。** 它是本地子进程协议，不要包成网络端口暴露。
-- 工具失败返回 `isError: true` + 人话消息，进程不会退出。协议层错误（坏 JSON、未知
-  method）才走 JSON-RPC error。
+对旧连接缺失的新入口先用对应 CLI 读回。当前桥接进程和服务端目录不一致时，先刷新 MCP，再执行依赖新参数的操作。所有真实派工以当前工具声明和授权范围为准。

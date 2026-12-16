@@ -178,24 +178,42 @@ def registered_projects() -> list[dict]:
     return out
 
 
-def register_project(cwd=None, *, name: str | None = None, active: bool = True) -> dict:
+def project_id(root: Path) -> str:
+    value = os.path.normcase(str(root.resolve())).encode("utf8")
+    return "prj-" + hashlib.sha256(value).hexdigest()[:16]
+
+
+def register_project(cwd=None, *, name: str | None = None, active: bool = True,
+                     extra_roots=None) -> dict:
     """Register or update a project in `~/.sodus/projects.json`."""
     root = project_root(cwd)
     reg = projects_registry_path()
     existing_items: list[dict] = []
+    raw = None
     if reg.is_file():
         try:
             raw = json.loads(reg.read_text(encoding='utf-8'))
             raw_list = raw.get('projects') if isinstance(raw, dict) else raw
-            if isinstance(raw_list, list):
-                existing_items = [item for item in raw_list if isinstance(item, dict)]
-        except (OSError, json.JSONDecodeError):
-            existing_items = []
+            if not isinstance(raw_list, list) or any(not isinstance(x,dict) for x in raw_list):
+                raise ValueError("invalid project registry; no changes written")
+            existing_items = raw_list
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError("cannot read project registry; no changes written") from exc
     entry = {
         'name': (name or '').strip() or root.name,
         'root': str(root),
         'active': bool(active),
     }
+    entry["project_id"] = project_id(root)
+    if extra_roots is not None:
+        roots = []
+        for raw in extra_roots:
+            path = Path(raw).expanduser().resolve()
+            if not path.is_dir() or path.parent == path or _is_daemon_home(path):
+                raise ValueError("extra roots must be existing project directories")
+            if path != root and path not in roots:
+                roots.append(path)
+        entry["extra_roots"] = [str(x) for x in roots]
     updated = False
     new_items: list[dict] = []
     cache: dict[str, Path | None] = {}
@@ -203,6 +221,10 @@ def register_project(cwd=None, *, name: str | None = None, active: bool = True) 
         raw_root = item.get('root') or item.get('path')
         resolved = _stored_root(raw_root, cache=cache) if raw_root else None
         if resolved == root:
+            if item.get("project_id"):
+                entry["project_id"] = item["project_id"]
+            if not name and item.get("name"):
+                entry["name"] = item["name"]
             merged = dict(item)
             merged.update(entry)
             new_items.append(merged)
@@ -211,7 +233,8 @@ def register_project(cwd=None, *, name: str | None = None, active: bool = True) 
             new_items.append(item)
     if not updated:
         new_items.append(entry)
-    payload = {'version': 1, 'projects': new_items}
+    payload = dict(raw) if reg.is_file() and isinstance(raw,dict) else {'version':1}
+    payload['projects'] = new_items
     atomic_write(reg, json.dumps(payload, ensure_ascii=False, indent=2) + '\n')
     return {'registered': entry, 'path': str(reg), 'total': len(new_items)}
 
@@ -239,7 +262,9 @@ def unregister_project(cwd=None) -> dict:
         else:
             kept.append(item)
     if removed:
-        atomic_write(reg, json.dumps({'version': 1, 'projects': kept}, ensure_ascii=False, indent=2) + '\n')
+        payload = dict(raw) if isinstance(raw,dict) else {"version":1}
+        payload["projects"]=kept
+        atomic_write(reg, json.dumps(payload, ensure_ascii=False, indent=2) + '\n')
     return {'removed': removed, 'project_root': str(root), 'path': str(reg), 'total': len(kept)}
 
 

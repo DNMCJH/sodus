@@ -227,6 +227,19 @@ def planner_route() -> str:
     return value.strip() if isinstance(value, str) and value.strip() else "opus"
 
 
+def plan_review_route(override: str | None = None) -> str:
+    """Never introduce an unconfigured review endpoint on behalf of a caller."""
+    routing = load_config().get("routing") or {}
+    if not isinstance(routing, dict):
+        raise ValueError("invalid routing settings")
+    value = override
+    if value is None:
+        value = next((routing[k] for k in ("plan_review", "planner", "default") if k in routing), None)
+    if not isinstance(value, str) or not value.strip() or value.strip().lower() == "auto":
+        raise ValueError("set routing.plan_review or choose a concrete review route")
+    return value.strip()
+
+
 def dream_route() -> str:
     value = (load_config().get("routing") or {}).get("dream")
     return value.strip() if isinstance(value, str) and value.strip() else default_route()

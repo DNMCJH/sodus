@@ -1,0 +1,606 @@
+"""Read-only project context. Facts are counts of Sodus work, not inferred user traits."""
+
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+from datetime import datetime, timezone
+import hashlib
+import json
+import subprocess
+import os
+from pathlib import Path
+
+from . import config, coordinator, db, handoff, ledger, routes
+
+
+def _catalog():
+    items = {}
+    for entry in handoff.registered_projects():
+        primary = entry["resolved_root"].resolve()
+        if handoff._is_daemon_home(primary):
+            continue
+        key = entry.get("project_id") or handoff.project_id(primary)
+        roots = {primary}
+        extra = entry.get("extra_roots") or []
+        for raw in extra if isinstance(extra, list) else []:
+            if not isinstance(raw, str) or not os.path.isabs(raw):
+                continue
+            path = Path(os.path.normpath(raw))
+            if path.parent != path and not handoff._is_daemon_home(path):
+                roots.add(path)
+        if key in items:
+            raise ValueError("duplicate project identity")
+        items[key] = dict(
+            id=key,
+            name=entry.get("name") or primary.name,
+            primary=primary,
+            roots=roots,
+            root_count=len(roots),
+        )
+    return items
+
+
+def _public(p):
+    return {k: p[k] for k in ("id", "name", "root_count")}
+
+
+def _by_name(catalog, name):
+    if name in catalog:
+        return name
+    choices = [k for k, v in catalog.items() if str(v["name"]).casefold() == name.casefold()]
+    if len(choices) != 1:
+        raise ValueError("project missing or ambiguous; use a registered project ID")
+    return choices[0]
+
+
+def _match(catalog, cwd):
+    # Only compare normalized paths. Never stat arbitrary caller-supplied directories.
+    if not cwd or not os.path.isabs(cwd):
+        return "unassigned"
+    target = Path(os.path.normpath(cwd))
+    matches = [
+        (len(root.parts), key)
+        for key, p in catalog.items()
+        for root in p["roots"]
+        if target.is_relative_to(root)
+    ]
+    if not matches:
+        return "unassigned"
+    longest = max(depth for depth, _ in matches)
+    winners = {key for depth, key in matches if depth == longest}
+    return next(iter(winners)) if len(winners) == 1 else "shared"
+
+
+def resolve(name):
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("project requires a registered ID or unique name")
+    return _by_name(_catalog(), name.strip())
+
+
+def link(subject, target):
+    """A CLI-only override. Appending 'auto' reverts to the next source of evidence."""
+    if os.environ.get("SODUS_ROLE") == "worker" or os.environ.get("SODUS_DEPTH", "0") != "0":
+        raise ValueError("recursion_denied")
+    if target not in ("shared", "unassigned", "auto"):
+        target = _by_name(_catalog(), target)
+    key = "run" if subject.startswith("run-") else "task"
+    if not subject.startswith(key + "-"):
+        raise ValueError("expected a run or task ID")
+    ws = config.workspace_id()
+    with db.connect() as c:
+        c.execute("BEGIN IMMEDIATE")
+        if not c.execute(f"SELECT 1 FROM {key} WHERE workspace_id=? AND id=?", (ws, subject)).fetchone():
+            raise ValueError("unknown subject in this workspace")
+        old = c.execute(
+            "SELECT target FROM project_link WHERE workspace_id=? AND subject=?"
+            " ORDER BY seq DESC LIMIT 1",
+            (ws, subject),
+        ).fetchone()
+        previous = old[0] if old else "auto"
+        if previous != target:
+            c.execute(
+                "INSERT INTO project_link(workspace_id,subject,target,created_at) VALUES(?,?,?,?)",
+                (ws, subject, target, db.now()),
+            )
+    return dict(subject=subject, previous=previous, target=target, changed=previous != target)
+
+
+def _facts(start, end):
+    ws = config.workspace_id()
+    with db.connect() as c:
+        c.execute("BEGIN")
+        links = {
+            r["subject"]: r["target"]
+            for r in c.execute(
+                "SELECT subject,target FROM project_link WHERE workspace_id=? ORDER BY seq", (ws,)
+            )
+        }
+        rows = c.execute(
+            "SELECT r.id,r.task_id,r.agent,r.route,r.provider,r.cwd,r.status,r.started_at,r.ended_at,"
+            "r.session_ref_json,r.usage_json,r.task_revision,t.revision,t.status AS task_status,"
+            "EXISTS(SELECT 1 FROM event e WHERE e.run_id=r.id AND e.type='assessment.recorded') assessed,"
+            "EXISTS(SELECT 1 FROM artifact a WHERE a.workspace_id=r.workspace_id AND a.run_id=r.id"
+            " AND a.kind='file') produced"
+            " FROM run r LEFT JOIN task t ON t.id=r.task_id AND t.workspace_id=r.workspace_id"
+            " WHERE r.workspace_id=? AND r.started_at>=? AND r.started_at<=?"
+            " AND COALESCE(NULLIF(r.kind,''),'work')='work'"
+            " AND NOT EXISTS(SELECT 1 FROM event e WHERE e.run_id=r.id AND e.type='review.done')"
+            " ORDER BY r.started_at,r.rowid",
+            (ws, start, end),
+        ).fetchall()
+    return rows, links
+
+
+def _attribution(row, links, catalog, cache):
+    for source, subject in (("run", row["id"]), ("task", row["task_id"])):
+        key = links.get(subject, "auto")
+        if key != "auto":
+            if key in catalog or key in ("shared", "unassigned"):
+                return key, source
+            return "unassigned", "missing_project"
+    cwd = row["cwd"]
+    if cwd not in cache:
+        cache[cwd] = _match(catalog, cwd)
+    return cache[cwd], "directory"
+
+
+def describe_link(tid, run):
+    """Expose effective attribution on exact handoff lookups, without any local paths."""
+    try:
+        catalog = _catalog()
+        with db.connect() as c:
+            links = {
+                row["subject"]: row["target"]
+                for row in c.execute(
+                    "SELECT subject,target FROM project_link WHERE workspace_id=? AND subject IN (?,?) ORDER BY seq",
+                    (config.workspace_id(), tid, run.get("id")),
+                )
+            }
+        item = {"id": run.get("id"), "task_id": tid, "cwd": run.get("cwd")}
+        key, source = _attribution(item, links, catalog, {})
+    except (ValueError, TypeError, OSError, RuntimeError):
+        return dict(project=None, source="registry_unavailable", match="unassigned")
+    if not run and source == "directory":
+        source = "no_run"
+    return dict(
+        project=_public(catalog[key]) if key in catalog else None,
+        source=source,
+        match="assigned" if key in catalog else key,
+    )
+
+
+def _session(row):
+    try:
+        ref = json.loads(row["session_ref_json"] or "{}")
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(ref, dict) or not isinstance(ref.get("session_id"), str) or not ref["session_id"]:
+        return None
+    return (
+        str(ref.get("provider") or row["agent"]),
+        str(ref.get("home_id") or row["provider"]),
+        ref["session_id"],
+    )
+
+
+def _handoff(p, stats, now):
+    cfg = config.load_config().get("handoff") or {}
+    root = p["primary"]
+    path = handoff.console_path(root)
+    # Context is an index. Never send the handoff body or inspect unregistered files.
+    exists = path.is_relative_to(root) and path.is_file()
+    recent = stats["last_activity"]
+    repeated = stats["active_days"] >= 2 and (stats["sessions"] >= 2 or stats["tasks"] >= 2)
+    seen = bool(recent and now - recent <= 30 * 86400)
+    alternate = (root / "handoff").is_dir() or (root / "HANDOFF").is_file()
+    stamp = None
+    stale = False
+    if exists:
+        try:
+            with path.open("r", encoding="utf-8-sig") as f:
+                stamp = datetime.fromisoformat(handoff.field(f.read(8192), "snapshot_at"))
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=timezone.utc)
+            stamp = stamp.timestamp()
+            stale = now - stamp > float(cfg.get("max_age_days", 7)) * 86400 or stamp > now + 60
+        except (ValueError, TypeError, OverflowError, AttributeError, OSError):
+            stale = True
+            stamp = None
+    if exists:
+        action = "check_freshness" if stale else "keep"
+    elif alternate:
+        action = "inspect_existing"
+    elif repeated and seen:
+        action = "suggest_create"
+    else:
+        action = "skip"
+    return dict(
+        action=action,
+        exists=exists,
+        snapshot_at=stamp,
+        recent_activity=seen,
+        repeated_work=repeated,
+        alternate=alternate,
+        stale=stale,
+        reason=(
+            "snapshot"
+            if exists
+            else (
+                "existing_material"
+                if alternate
+                else "repeated_recent_work" if repeated and seen else "insufficient_recent_history"
+            )
+        ),
+    )
+
+
+def _local_git(root, days, now):
+    """Only explicit local handoff advice inspects Git. Never request history from a remote."""
+    if not (root / ".git").exists():
+        return None
+    try:
+        p = subprocess.run(
+            [
+                "git",
+                "--no-pager",
+                "--no-optional-locks",
+                "-C",
+                str(root),
+                "log",
+                "-n",
+                "100",
+                "--format=%ct",
+                "--no-show-signature",
+            ],
+            env={**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0"},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=4,
+            creationflags=config.NO_WINDOW,
+        )
+        if p.returncode:
+            return None
+        dates = [int(t) for t in p.stdout.splitlines() if t.isdigit()]
+        window = [s for s in dates if (not days or s >= now - days * 86400) and s <= now]
+        return dict(
+            active_days=len({datetime.fromtimestamp(s).date() for s in window}),
+            commits=len(window),
+            last_commit=max(dates, default=None),
+            sample_limit=100,
+        )
+    except (ValueError, OverflowError, OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def _file_signals(ids):
+    """A run may touch several categories. Do not export names or contents."""
+    categories = Counter()
+    with db.connect() as c:
+        for i in range(0, len(ids), 350):
+            chunk = ids[i : i + 350]
+            marks = ",".join("?" for _ in chunk)
+            rows = c.execute(
+                "SELECT run_id,rel_path FROM artifact WHERE workspace_id=?"
+                f" AND kind='file' AND run_id IN ({marks})",
+                (config.workspace_id(), *chunk),
+            )
+            unique = set()
+            for rid, rel in rows:
+                if not rel:
+                    continue
+                path = Path(rel.replace("\\", "/").lower())
+                if (
+                    {"test", "tests", "__tests__"}.intersection(path.parts)
+                    or path.name.startswith("test_")
+                    or path.stem.endswith(("_test", ".test", ".spec"))
+                ):
+                    category = "test"
+                elif path.suffix in {".md", ".rst", ".txt", ".tex"}:
+                    category = "docs"
+                elif path.suffix in {
+                    ".py",
+                    ".js",
+                    ".ts",
+                    ".jsx",
+                    ".tsx",
+                    ".rs",
+                    ".go",
+                    ".c",
+                    ".cc",
+                    ".cpp",
+                    ".cs",
+                    ".java",
+                    ".swift",
+                    ".kt",
+                    ".sh",
+                    ".ps1",
+                }:
+                    category = "code"
+                elif path.suffix in {".toml", ".yaml", ".yml", ".json", ".ini"}:
+                    category = "config"
+                else:
+                    category = "other"
+                unique.add((rid, category))
+            categories.update(category for _, category in unique)
+    return dict(categories)
+
+
+def catalog_digest(tools):
+    surface = {t["name"]: t.get("inputSchema") for t in tools}
+    return hashlib.sha256(json.dumps(surface, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def _activity(rows):
+    checks = {}
+    ids = [r["id"] for r, _ in rows]
+    for i in range(0, len(ids), 350):
+        checks.update(db.verification_checks(ids[i : i + 350]))
+    sessions = set()
+    tasks = defaultdict(list)
+    costs = defaultdict(Counter)
+    days = set()
+    breakdown = Counter()
+    sources = Counter()
+    by_task = Counter()
+    harnesses = Counter()
+    incomplete = []
+    missing = []
+    unknown_cost = []
+    completed = 0
+    failed = 0
+    in_progress = 0
+    last = 0
+    for r, source in rows:
+        sid = _session(r)
+        if sid:
+            sessions.add(sid)
+        stamp = r["started_at"]
+        last = max(last, r["ended_at"] or stamp)
+        days.add(datetime.fromtimestamp(stamp).date())
+        tasks[r["task_id"]].append(r)
+        sources[source] += 1
+        harnesses[sid[0] if sid else r["agent"]] += 1
+        usage = ledger.parse(r["usage_json"])
+        breakdown.update(usage.tokens.as_report())
+        by_task[r["task_id"]] += usage.tokens.total()
+        pending = r["status"] in ("queued", "running", "stalled")
+        if pending:
+            in_progress += 1
+        elif not usage.tokens.recorded() or len(usage.cost.attempts) > 1:
+            incomplete.append(r["id"])
+        if usage.cost.amount is None:
+            if not pending:
+                unknown_cost.append(r["id"])
+        else:
+            costs[usage.cost.currency or "unknown"][usage.cost.basis or "unknown"] += usage.cost.amount
+        completed += r["status"] == "completed"
+        failed += r["status"] == "failed"
+    repeated = []
+    mismatched = []
+    newer = []
+    check_failed = []
+    recent_tasks = []
+    source_by_run = {r["id"]: source for r, source in rows}
+    for tid, history in tasks.items():
+        latest = history[-1]
+        recent_tasks.append(
+            dict(
+                task_id=tid,
+                run_id=latest["id"],
+                started_at=latest["started_at"],
+                status=latest["status"],
+                attribution=source_by_run[latest["id"]],
+            )
+        )
+        if latest["revision"] is not None and latest["revision"] > latest["task_revision"]:
+            newer.append(tid)
+            continue
+        if latest["status"] == "failed" and sum(x["status"] == "failed" for x in history) >= 2:
+            repeated.append(tid)
+        if latest["status"] == "completed":
+            if db.check_mark(checks.get(latest["id"], [])) == "red":
+                check_failed.append(tid)
+            if not checks.get(latest["id"]) and not latest["assessed"]:
+                missing.append(tid)
+            if latest["task_status"] == "open":
+                mismatched.append(tid)
+    findings = []
+
+    def add(kind, items, caveat, action):
+        if items:
+            findings.append(
+                dict(kind=kind, count=len(items), examples=items[:4], caveat=caveat, next=action)
+            )
+
+    add(
+        "newer_requirements",
+        newer,
+        "当前项目内最新执行早于需求修订，其他工作区可能已处理。",
+        "读取修订和验收条件，再判断是否需要重新执行。",
+    )
+    add(
+        "repeated_failure",
+        repeated,
+        "仅在当前项目和时间窗内统计，其他会话可能已处理。",
+        "检查最近失败原因和依赖，避免原样重试。",
+    )
+    add(
+        "check_failed",
+        check_failed,
+        "执行进程已结束，但最近记录有失败、材料变化或检查异常，不能直接判定为代码缺陷。",
+        "对照检查输出、变更文件和最新要求，排除环境错误。",
+    )
+    add(
+        "no_recorded_check",
+        sorted(missing, key=by_task.get, reverse=True),
+        "缺少记录不能证明没有做过验收。",
+        "先检查高用量任务的交接和产物，必要时补充外部验收。",
+    )
+    add(
+        "open_after_completion",
+        mismatched,
+        "进程成功结束不代表用户目标已经达成。",
+        "按任务读取交付依据，核对是否还有未完成要求。",
+    )
+    add(
+        "usage_gap", incomplete, "未计量或存在多次尝试，汇总可能低估总投入。", "检查相应执行的逐次回执。"
+    )
+    add(
+        "price_gap",
+        unknown_cost,
+        "订阅用量或缺少金额都不能推断为零费用。",
+        "按提供方核对费用来源和账单。",
+    )
+    return (
+        dict(
+            runs=len(rows),
+            tasks=len(tasks),
+            sessions=len(sessions),
+            active_days=len(days),
+            last_activity=last or None,
+            completed=completed,
+            failed=failed,
+            in_progress=in_progress,
+            assessment_records=sum(r["assessed"] for r, _ in rows),
+            without_evidence=len(missing),
+            with_file_record=sum(r["produced"] for r, _ in rows),
+            attribution=dict(sources),
+            harnesses=dict(harnesses),
+            file_signals=_file_signals(ids),
+            recent_tasks=sorted(recent_tasks, key=lambda r: r["started_at"], reverse=True)[:5],
+            tokens=sum(breakdown.values()),
+            token_breakdown=dict(breakdown),
+            unpriced=len(unknown_cost),
+            costs={k: {b: round(v, 8) for b, v in a.items()} for k, a in costs.items()},
+            top_tasks=[dict(task_id=tid, tokens=n) for tid, n in by_task.most_common(5) if n > 0],
+        ),
+        findings,
+    )
+
+
+def runtime():
+    from . import mcp
+
+    try:
+        review = config.plan_review_route()
+    except ValueError:
+        review = None
+    names = dict(executor=config.default_route(), planner=config.planner_route(), plan_review=review)
+    roles = {}
+    for role, name in names.items():
+        route = routes.resolve(name) if name else None
+        roles[role] = dict(
+            route=name,
+            family=coordinator._family(name) if route else "unknown",
+            billing=routes.billing_source(route.primary) if route else "unknown",
+        )
+    tools = sorted(t["name"] for t in mcp.TOOLS)
+    return dict(
+        version=config.VERSION,
+        tools=tools,
+        tool_catalog=catalog_digest(mcp.TOOLS),
+        roles=roles,
+        native=config.native_vendors(),
+        input_kinds=["text"],
+        standby=[
+            v
+            for v in config.native_vendors()
+            if v in config.EXPLICIT_MODEL_VENDORS and not config.harness_model(v)
+        ],
+    )
+
+
+def read(*, project="", cwd="", days=14, all_projects=False, local_root=None):
+    if type(days) is not int or not 0 <= days <= 36500:
+        raise ValueError("days must be 0 (all) or a positive integer up to 36500")
+    if sum(bool(v) for v in (project, cwd, all_projects)) > 1:
+        raise ValueError("choose project, cwd or all")
+    if cwd and not os.path.isabs(cwd):
+        raise ValueError("cwd must be absolute")
+    now = db.now()
+    catalog = _catalog()
+    key = _by_name(catalog, project) if project else _match(catalog, cwd)
+    if local_root is not None:
+        # Available only to the local CLI. This neither registers a directory
+        # nor expands the remote handoff read whitelist.
+        root = handoff.project_root(local_root)
+        key = _match(catalog, str(root))
+        if key not in catalog:
+            key = handoff.project_id(root)
+            catalog[key] = dict(id=key, name=root.name, primary=root, roots={root}, root_count=1)
+            result_source = "local_preview"
+        else:
+            result_source = "registered"
+    result = dict(
+        context_version=1,
+        runtime=runtime(),
+        days=days,
+        as_of=now,
+        project=None,
+        match="all" if all_projects else "assigned" if key in catalog else key,
+        scope="Sodus work runs by start time; no external session transcripts",
+    )
+    if not all_projects and key not in catalog:
+        return result
+    rows, links = _facts(now - 86400 * days if days else 0, now)
+    groups = defaultdict(list)
+    cache = {}
+    for row in rows:
+        owner, source = _attribution(row, links, catalog, cache)
+        groups[owner].append((row, source))
+    if all_projects:
+        tokens = Counter()
+        for owner, items in groups.items():
+            tokens[owner] = sum(ledger.parse(r["usage_json"]).tokens.total() for r, _ in items)
+        result["projects"] = [
+            dict(_public(p), runs=len(groups[k]), tokens=tokens[k]) for k, p in catalog.items()
+        ]
+        result["coverage"] = dict(
+            runs=len(rows),
+            tokens=sum(tokens.values()),
+            buckets=dict(
+                assigned=sum(len(groups[k]) for k in catalog),
+                shared=len(groups["shared"]),
+                unassigned=len(groups["unassigned"]),
+            ),
+            unattributed_tokens=tokens["unassigned"] + tokens["shared"],
+        )
+        return result
+    activity, insights = _activity(groups[key])
+    result.update(
+        project=_public(catalog[key]),
+        activity=activity,
+        insights=insights,
+        handoff=_handoff(catalog[key], activity, now),
+    )
+    if local_root is not None:
+        result["scope_source"] = result_source
+        result["git"] = _local_git(root, days, now)
+    stamp = result["handoff"]["snapshot_at"]
+    git = result.get("git") or {}
+    advisory = result["handoff"]
+    if git.get("commits"):
+        if (
+            advisory["action"] == "skip"
+            and git["active_days"] >= 2
+            and git["last_commit"] >= now - 30 * 86400
+        ):
+            advisory.update(action="suggest_create", reason="multiple_git_days")
+        if stamp and git["last_commit"] > stamp:
+            advisory.update(action="check_freshness", reason="newer_commit")
+    evidence = []
+    if stamp and (not days or now - 86400 * days <= stamp <= now):
+        evidence.append("handoff.snapshot_at")
+    if git.get("commits"):
+        evidence.append("git.last_commit")
+    if not activity["runs"] and evidence:
+        insights.append(
+            dict(
+                kind="activity_gap",
+                count=len(evidence),
+                examples=evidence,
+                caveat="本窗口有交接或提交记录，但没有匹配的 Sodus 工作执行。这不能证明项目停工。",
+                next="检查隔离目录里的执行、宿主自有会话，以及没有经过 Sodus 的修改。",
+            )
+        )
+    return result

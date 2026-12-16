@@ -141,3 +141,26 @@ def test_worker_receives_revised_constraints_even_after_native_resume(home, monk
     done = runner.RUNNER.wait(row["run_id"],timeout=12,poll=.05)
     assert done["status"] == "completed", done.get("error")
     assert done["task_revision"] == 2
+
+
+def test_native_model_identity_does_not_conflate_unknown_with_another_family(tmp_path,monkeypatch):
+    from sodus import coordinator
+    monkeypatch.setattr(config,"HOME",tmp_path/"state")
+    config.HOME.mkdir()
+    home=tmp_path/"profile"
+    home.mkdir()
+    config.config_path().write_text(json.dumps({"harnesses":{"codex":{"native":True,"home":str(home)}}}))
+    (home/"config.toml").write_text('model="gpt-example"\n')
+    managed={"same":routes.Route("same","codex",("relay-openai",),model="gpt-other"),
+             "different":routes.Route("different","codex",("relay-openai",),model="deepseek-flash")}
+    real=routes.resolve
+    monkeypatch.setattr(routes,"resolve",lambda name: managed.get(name) or real(name))
+    monkeypatch.setattr(coordinator,"_routes_by_agent_preference",lambda *a:["same","different"])
+    assert coordinator._family("native-codex")=="openai"
+    assert coordinator._pick_reviewer("native-codex",4)=="different"
+    (home/"config.toml").write_text('model="unfamiliar"\n')
+    assert coordinator._family("native-codex")=="unknown"
+    assert coordinator._pick_reviewer("native-codex",4) is None
+    (home/"config.toml").write_text('model="gpt-example"\n')
+    monkeypatch.setattr(coordinator,"_routes_by_agent_preference",lambda *a:["same"])
+    assert coordinator._pick_reviewer("native-codex",4) is None

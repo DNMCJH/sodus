@@ -296,7 +296,14 @@ def _migrate_v11(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_run_schedule_state ON run_schedule(phase,workspace_id,queued_at)")
 
 
-_MIGRATIONS = ((2, _migrate_v2), (3, _migrate_v3), (4, _migrate_v4), (5, _migrate_v5), (6, _migrate_v6), (7, _migrate_v7), (8, _migrate_v8), (9, _migrate_v9), (10, _migrate_v10), (11, _migrate_v11))
+def _migrate_v12(conn: sqlite3.Connection) -> None:
+    conn.execute("""CREATE TABLE IF NOT EXISTS project_link (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT, workspace_id TEXT NOT NULL,
+        subject TEXT NOT NULL, target TEXT NOT NULL, created_at REAL NOT NULL)""")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_project_link ON project_link(workspace_id,subject,seq)")
+
+
+_MIGRATIONS = ((2, _migrate_v2), (3, _migrate_v3), (4, _migrate_v4), (5, _migrate_v5), (6, _migrate_v6), (7, _migrate_v7), (8, _migrate_v8), (9, _migrate_v9), (10, _migrate_v10), (11, _migrate_v11), (12, _migrate_v12))
 
 
 SCHEMA_VERSION = max(version for version, _ in _MIGRATIONS)
@@ -663,6 +670,10 @@ def create_task_once(body: dict) -> tuple[dict, bool]:
         tid, first = (claim_request(conn, "task", body)
                       if "request_id" in body else (new_id("task"), True))
         if first:
+            project=None
+            if "project" in body:
+                from . import project_context
+                project=project_context.resolve(body["project"])
             goal = body.get("goal", "")
             session = body.get("session_id")
             if not session:
@@ -678,6 +689,9 @@ def create_task_once(body: dict) -> tuple[dict, bool]:
                 (tid, config.workspace_id(), session, body.get("title") or goal[:60],
                  goal, body.get("acceptance", ""), now()),
             )
+            if project:
+                conn.execute("INSERT INTO project_link(workspace_id,subject,target,created_at) VALUES(?,?,?,?)",
+                             (config.workspace_id(),tid,project,now()))
     result = get_task(tid)
     if not result:
         raise RequestConflict("request_target_missing")

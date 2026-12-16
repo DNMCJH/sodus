@@ -19,10 +19,11 @@ from __future__ import annotations
 import json
 import re
 import time
+import tomllib
 from dataclasses import asdict, dataclass, field
 from typing import NamedTuple
 
-from . import policy, routes
+from . import config, policy, routes
 
 # ---------------------------------------------------------------------------
 # Review policy
@@ -58,6 +59,17 @@ def _family(route: str) -> str:
         return "unknown"
     if resolved.model:
         return routes.model_family(resolved.model)
+    if resolved.agent == "native-codex":
+        try:
+            path = config.harness_home("codex") / "config.toml"
+            data = tomllib.loads(path.read_text(encoding="utf-8-sig"))
+            profile = data.get("profile")
+            model = data.get("model")
+            if profile:
+                model = data.get("profiles", {}).get(profile, {}).get("model", model)
+            return routes.model_family(model) if isinstance(model,str) else "unknown"
+        except (ValueError, TypeError, OSError, AttributeError):
+            return "unknown"
     return _AGENT_FAMILIES.get(route, _AGENT_FAMILIES.get(resolved.agent, "unknown"))
 
 
@@ -103,6 +115,8 @@ def _pick_reviewer(executor: str, difficulty: int) -> str | None:
     route names, so new routes are automatically available as reviewers.
     """
     executor_family = _family(executor)
+    if executor_family == "unknown":
+        return None
     agent_pref = _HIGH_REVIEW_AGENT_PREFERENCE if difficulty >= BLOCKING_THRESHOLD else _LOW_REVIEW_AGENT_PREFERENCE
     candidates = _routes_by_agent_preference(agent_pref)
 
@@ -114,11 +128,7 @@ def _pick_reviewer(executor: str, difficulty: int) -> str | None:
         if family != "unknown" and family != executor_family:
             return candidate
 
-    # Second pass: same family fallback — pick any that isn't the executor
-    for candidate in candidates:
-        if candidate != executor:
-            return candidate
-
+    # A second session or an alias cannot establish cross-family independence.
     return None
 
 

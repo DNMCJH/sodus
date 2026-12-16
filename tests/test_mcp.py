@@ -15,6 +15,7 @@ EXPECTED_TOOLS = {
     "sodus_ask", "sodus_ask_status",
     "sodus_task_create",
     "sodus_task_context",
+    "sodus_context",
     "sodus_task_revise",
     "sodus_capabilities",
     "sodus_dispatch_preview",
@@ -105,7 +106,7 @@ def test_tools_list_returns_every_tool(home):
     reply = call("tools/list")
     tools = reply["result"]["tools"]
     assert {item["name"] for item in tools} == EXPECTED_TOOLS
-    assert len(tools) == 19
+    assert len(tools) == 20
 
 
 def test_every_tool_has_an_object_input_schema(home):

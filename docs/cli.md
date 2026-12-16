@@ -2,13 +2,14 @@
 
 # Sodus CLI
 
-> 23 个顶层命令，`sodus --help` 一屏读完。低频命令和诊断命令收在 `sodus debug` 下，
+> 24 个顶层命令，`sodus --help` 一屏读完。低频命令和诊断命令收在 `sodus debug` 下，
 > 统计报表收在 `sodus stats` 下。旧名字都还能用（隐藏别名），只是不列在帮助里。
 
 ## 顶层命令
 
 | 命令 | 干什么 | 例子 |
 |---|---|---|
+| `sodus context` | 所属项目、近期活动、交接建议和服务能力 | `sodus context --days 14` |
 | `handoff` | 项目接力控制台 | `sodus handoff show --json` |
 | `sodus up` | 后台起 daemon，关终端不断 | `sodus up` |
 | `sodus down` | 停掉本机 daemon | `sodus down` |
@@ -30,6 +31,33 @@
 | `sodus serve` | 前台跑 HTTP daemon | `sodus serve --port 4199` |
 | `sodus migrate-home` | 把 `~/.sodus` 复制到 `~/.sodus` 并校验；默认 dry-run，`--apply` 才落地 | `sodus migrate-home` |
 | `sodus debug <name>` | 31 个低频/诊断命令，见下 | `sodus debug lineage ses-abc123` |
+
+## 项目上下文与归属
+
+```powershell
+sodus context
+sodus context --all --days 0
+sodus context --project example --days 14
+sodus handoff advise --cwd . --json
+```
+
+`context` 默认用调用者目录匹配已登记的项目，不扫描整台机器。`--all` 只列当前登记项目的 ID、名称、目录数、执行和用量覆盖，另列共享与未归属部分。记录属于当前工作区。按执行的开始时间计入最近若干天，0 表示全部历史。这些统计只覆盖通过 Sodus 产生的工作执行，不代表个人全部工作量。问答、计划、审查子进程、仅被观察的宿主会话及模型私有历史不在该口径内。
+
+### 登记与纠正
+
+```powershell
+sodus handoff register ./app --name example --extra-root ./library --extra-root ./notes
+$id = sodus task "检查兼容性" --project example --request-id check-01
+sodus debug project-link $id example
+sodus debug project-link run-… shared
+sodus debug project-link run-… auto
+```
+
+- 现有 `projects.json` 仍可读。旧登记通过规范化主目录得到确定性 ID，下一次登记时保存。移动目录时保留原项目 ID。重名项目请用项目 ID。
+- 再次指定 `--extra-root` 会替换原附加目录清单，省略时保留，`--clear-extra-roots` 清空。附加目录只认归属，不扩展远程交接读取白名单，也不赋予写权限。
+- 当前归属依次采用执行纠正、任务纠正和路径匹配。最深匹配优先，同一深度多个项目归入 shared。未匹配时归入 unassigned。每条执行只入账一次。纠正仅追加映射，原执行和费用不变。`auto` 撤销本层覆盖。映射和目录规则会影响重新查询历史时的分类。
+- 本地 `handoff advise` 也能预览未登记项目。它检查目录中的交接线索和最多 100 条本地 Git 提交日期，不注册项目，不读取提交正文。出现 `inspect_existing` 时先查原有交接位置。无交接且近期在多个日期持续工作时才建议创建。有旧快照时先核对时间和后续提交。一次高用量不构成建档理由。
+- `insights` 每项有依据、反例与下一步。按给出的 ID 用 `sodus show` 核对。执行成功不表示已验收，缺少记录也不代表用户疏忽。文件信号按单次执行内出现过的类别去重，一次工作可以同时涉及代码和测试。用量是记录值，未定价单列，货币和依据分别汇总。
 
 ## 交接与重放
 
@@ -170,7 +198,7 @@ L3 change for the daemon; it never allows a model to approve its own facts.
 ### Plan generation and approval (0.7.0-c2a)
 
 - `sodus plan new <goal> --cwd PATH [--accept COMMAND] [--route ROUTE] [--wait|--no-wait]`
-- `sodus plan review <id>` runs independent sol review and shows its JSON verdict.
+- `sodus plan review <id> [--route ROUTE]` starts a separate review session. Selection follows an explicit override, then configured `routing.plan_review`, `routing.planner` and `routing.default`. An empty selection or `auto` is rejected. The review returns its actual selected route. A new session does not establish a different model family.
 - `sodus plan approve <id> --by human` requires an approving review. Approval requires interactive CLI with both stdin/stdout TTY. It shows id, status, review verdict and the first 12 hash characters, then requires the exact plan id; mismatch or EOF cancels. `SODUS_ROLE=worker` / `SODUS_RUN=1` processes are rejected.
 - `sodus plan show <id> [--json]` / `sodus plan list` show status, run and review.
 

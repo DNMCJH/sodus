@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Sodus HTTP API
-  version: 0.17.0.dev0
+  version: 0.18.0.dev0
   summary: Sodus daemon 的 HTTP + SSE 接口
   description: '产品名 Sodus。
 
@@ -204,7 +204,15 @@ paths:
       schema:
         type: string
     post:
-      summary: Start independent sol review; poll GET /plans/{id} for completion
+      summary: Start a separate review session using a concrete route
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                route: {type: string, minLength: 1, description: Override the configured plan review route}
       responses:
         '202':
           description: Review accepted; status is reviewing until reviewed or review_failed
@@ -548,6 +556,35 @@ paths:
           $ref: '#/components/responses/NotFound'
         '500':
           $ref: '#/components/responses/InternalError'
+  /context:
+    get:
+      operationId: getProjectContext
+      summary: Read active roles, registered project attribution, handoff advice and evidence gaps
+      parameters:
+      - {name: project, in: query, schema: {type: string}, description: ID or unique registered name}
+      - {name: cwd, in: query, schema: {type: string}, description: Absolute working directory to match}
+      - {name: all, in: query, schema: {type: boolean}, description: Return aggregate coverage across registered projects}
+      - {name: days, in: query, schema: {type: integer, minimum: 0, maximum: 36500, default: 14}, description: Zero includes all work runs}
+      responses:
+        '200':
+          description: Context v1. Select at most one of project, cwd and all.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [context_version, runtime, days, match, project]
+                properties:
+                  context_version: {const: 1}
+                  runtime: {type: object}
+                  days: {type: integer}
+                  match: {type: string, enum: [all, assigned, shared, unassigned]}
+                  project: {type: [object, 'null']}
+                  coverage: {type: object}
+                  activity: {type: object}
+                  insights: {type: array, items: {type: object}}
+                  handoff: {type: object}
+        '400': {description: Invalid selector or time window}
+        '401': {description: Unauthorized}
   /capabilities:
     get:
       tags: [agents]
@@ -1837,7 +1874,7 @@ components:
       properties:
         version:
           type: string
-          const: 0.17.0.dev0
+          const: 0.18.0.dev0
         workspace_id:
           type: string
         now:
@@ -2275,6 +2312,7 @@ components:
       required: [context_version, task_id, task, run, delivery, checks, artifacts, reviews, next_actions]
       properties:
         context_version: {const: 1}
+        project_link: {type: object, description: Effective project attribution and its source}
         scheduling: {type: object}
         dispatch: {type: object}
         revisions: {type: array, items: {type: object}}
@@ -2297,6 +2335,7 @@ components:
     TaskCreate:
       type: object
       properties:
+        project: {type: string, description: Registered project ID or unique project name for attribution}
         request_id: {type: string, minLength: 1, maxLength: 160}
         goal:
           type: string

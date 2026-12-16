@@ -21,6 +21,8 @@ def add(sub):
             child.add_argument("--cwd", default=".")
         if action in ("show", "review", "approve", "execute", "replan", "schedule", "resume"):
             child.add_argument("id")
+        if action == "review":
+            child.add_argument("--route",help="concrete route for this review")
         if action == "approve":
             child.add_argument("--by", required=True, choices=["human"])
         if action == "replan":
@@ -113,7 +115,8 @@ def run(args):
                             break
             elif args.plan_action == "review":
                 deadline = time.monotonic() + config.review_timeout() + 30
-                value = client.call("POST", "/plans/" + args.id + "/review", {})
+                value = client.call("POST", "/plans/" + args.id + "/review",
+                                    {"route":args.route} if args.route else {})
                 while value.get("status") == "reviewing":
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:

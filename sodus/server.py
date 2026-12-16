@@ -349,13 +349,25 @@ class Handler(BaseHTTPRequestHandler):
                 200,
                 {
                     "ok": True,
-                    "capabilities": ["request_id", "task_context_v1", "continue_run", "full_handoff", "harness_capabilities", "task_revisions", "assessments", "dispatch", "plan_schedule", "queue"],
+                    "capabilities": ["request_id", "task_context_v1", "continue_run", "full_handoff", "harness_capabilities", "task_revisions", "assessments", "dispatch", "plan_schedule", "queue", "plan_review_route", "project_context_v1"],
                     "version": config.VERSION,
                     "pid": os.getpid(),
                     "profile": config.active_profile(),
                     "home": config.home_id(),
                 },
             )
+
+        if path == "/context":
+            from . import project_context
+            try:
+                if qs.keys() - {"project","days","all","cwd"} or any(len(v)!=1 for v in qs.values()):
+                    raise ValueError("invalid context query")
+                data=project_context.read(
+                    project=qs.get("project",[""])[0],cwd=qs.get("cwd",[""])[0],
+                    days=int(qs.get("days",["14"])[0]), all_projects=qs.get("all",["0"])[0] in ("1","true"))
+            except (ValueError,OSError) as exc:
+                return _json(self,400,{"error":str(exc)})
+            return _json(self,200,data)
 
         if path == "/capabilities":
             from . import capabilities
@@ -627,7 +639,9 @@ class Handler(BaseHTTPRequestHandler):
                 if action == 'replan':
                     return _json(self, 202, plan.replan(pid, body.get('feedback')))
                 if action == 'review':
-                    row = plan.review(pid)
+                    if body.keys() - {"route"}:
+                        raise ValueError("invalid review options")
+                    row = plan.review(pid, route=body.get("route"))
                     return _json(self, 202, row)
                 else:
                     return _json(self, 404, {'error': 'not_found'})
@@ -675,7 +689,7 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/tasks", "/runs") and not isinstance(body, dict):
             return _json(self, 400, {"error": "object required"})
         if path == "/tasks":
-            if "request_id" in body:
+            if "request_id" in body or "project" in body:
                 try:
                     task, created = db.create_task_once(body)
                 except db.RequestConflict as exc:

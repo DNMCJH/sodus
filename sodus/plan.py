@@ -510,35 +510,45 @@ def create(goal, cwd='.', acceptance='', route=None, wait=True):
     return get_plan(pid)
 
 
-def review(plan_id):
+def review(plan_id, route=None):
     """Launch review asynchronously and return the reviewing plan immediately."""
     row = get_plan(plan_id)
     if row is None:
         raise KeyError(plan_id)
-    if row['status'] not in ('validated', 'reviewed'):
+    if row['status'] not in ('validated', 'reviewed', 'review_failed'):
         raise ValueError('review requires a validated plan')
+    selected = config.plan_review_route(route)
     if not row.get('cwd'):
         raise ValueError('plan has no repository context; create a planner attempt first')
     prompt = ('Read-only independent review. Do not write files or run acceptance commands. '
               'Inspect repository context, AGENTS.md, git rev-parse HEAD and git ls-files. '
               'Last assistant message must be JSON only: {"verdict":"approve|revise|reject","findings":[]}.\n'
               + json.dumps(row['plan_json'], ensure_ascii=False))
-    _update(plan_id, status='reviewing', errors_json='[]')
     with _connect_meta() as c:
-        c.execute('UPDATE plan_execution SET review_json=NULL WHERE plan_id=?', (plan_id,))
-    run = _start_planner_run(prompt, row['cwd'], 'sol', kind='plan_review')
-    with _connect_meta() as c:
-        c.execute('UPDATE plan_execution SET review_run_id=?,review_json=NULL WHERE plan_id=?', (run['id'], plan_id))
-    threading.Thread(target=_finish_review, args=(plan_id, run['id']), daemon=True).start()
+        changed = c.execute("UPDATE plan SET status='reviewing',errors_json='[]' WHERE id=?"
+                            " AND workspace_id=? AND status=? AND hash=?",
+                            (plan_id, config.workspace_id(), row["status"], row["hash"])).rowcount
+        if not changed:
+            raise ValueError("plan changed or already under review")
+        c.execute("UPDATE plan_execution SET review_run_id=NULL,review_json=NULL WHERE plan_id=?", (plan_id,))
+    try:
+        run = _start_planner_run(prompt, row['cwd'], selected, kind='plan_review')
+        with _connect_meta() as c:
+            c.execute('UPDATE plan_execution SET review_run_id=? WHERE plan_id=?', (run['id'], plan_id))
+        threading.Thread(target=_finish_review,args=(plan_id,run['id'],selected),daemon=True).start()
+    except Exception as exc:
+        _update(plan_id,status='review_failed',errors_json=json.dumps([dict(kind='review',message=str(exc))]))
+        raise ValueError(f"review start failed: {exc}") from exc
     return get_plan(plan_id)
 
 
-def _finish_review(plan_id, run_id):
+def _finish_review(plan_id, run_id, selected=None):
     try:
         _wait_run(run_id, timeout=config.review_timeout())
         result = _extract_json(run_id)
         if result.get('verdict') not in ('approve', 'revise', 'reject') or not isinstance(result.get('findings'), list):
             raise ValueError('invalid review verdict/findings')
+        result["review_route"] = selected or db.get_run(run_id).get("route")
         with _connect_meta() as c:
             c.execute('UPDATE plan_execution SET review_json=? WHERE plan_id=?', (json.dumps(result), plan_id))
             c.execute("UPDATE plan SET status='reviewed',errors_json='[]' WHERE id=?", (plan_id,))

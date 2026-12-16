@@ -20,6 +20,12 @@ def add(sub):
         if name in ('show', 'check', 'list'):
             p.add_argument('--json', action='store_true')
 
+    advise = commands.add_parser('advise',help='check if a project needs a handoff without writing it')
+    advise.add_argument('--cwd', default=None)
+    advise.add_argument('--days',type=int,default=30)
+    advise.add_argument('--json',action='store_true')
+    advise.set_defaults(func=execute,needs_daemon=False)
+
     draft = commands.add_parser('decide-draft', help='draft a project-level decision (D-xxx)')
     draft.add_argument('title', help='one-sentence decision question')
     draft.add_argument('--why', default='', help='why this requires human judgment')
@@ -52,6 +58,9 @@ def add(sub):
     reg = commands.add_parser('register', help='register a project in ~/.sodus/projects.json')
     reg.add_argument('path', nargs='?', default=None, help='project directory (default: cwd)')
     reg.add_argument('--name', default=None, help='optional display name')
+    roots = reg.add_mutually_exclusive_group()
+    roots.add_argument('--extra-root', action='append', help='replace attribution roots, repeatable')
+    roots.add_argument('--clear-extra-roots', action='store_true')
     reg.add_argument('--json', action='store_true')
     reg.set_defaults(func=execute, needs_daemon=False)
 
@@ -77,8 +86,12 @@ def execute(args):
             result = handoff.append(args.text, args.section)
         elif name == 'list':
             result = handoff.list_projects()
+        elif name == 'advise':
+            from ... import project_context
+            result=project_context.read(local_root=args.cwd or '.',days=args.days)
         elif name == 'register':
-            result = handoff.register_project(args.path, name=args.name)
+            result = handoff.register_project(args.path, name=args.name,
+                extra_roots=[] if args.clear_extra_roots else args.extra_root)
         elif name == 'unregister':
             result = handoff.unregister_project(args.path)
         elif name == 'decide-draft':

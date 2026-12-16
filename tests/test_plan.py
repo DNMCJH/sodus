@@ -124,7 +124,7 @@ def test_v5_migration(valid):
                 c.execute(
                     "SELECT value FROM meta WHERE key='schema_version'"
                 ).fetchone()[0]
-                == "11"
+                == "12"
             )
             assert (
                 c.execute("SELECT title FROM task WHERE id='old'").fetchone()[0]
@@ -189,6 +189,8 @@ def test_planner_route(monkeypatch):
 @pytest.fixture
 def fake_planner(valid, monkeypatch):
     value, repo = valid
+    config.HOME.mkdir(exist_ok=True)
+    config.config_path().write_text(json.dumps({'routing':{'plan_review':'sol'}}))
     calls = []
     outputs = [json.dumps(value)]
     def start(prompt, cwd, route, kind='plan'):
@@ -856,7 +858,7 @@ def test_v7_to_v8_preserves_nodes(valid):
         assert row['nodes'][0]['run_id'] is None
         assert row['plan_json'] == value
         with db.connect() as c:
-            assert c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] == '11'
+            assert c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] == '12'
 
 
 @pytest.mark.parametrize('action,extra,payload', [
@@ -1148,3 +1150,43 @@ def test_mcp_plan_transfers_full_output_between_two_harness_processes(executable
     assert views[0]["handoff"]["truncated"] and "received complete payload" in views[1]["handoff"]["text"]
     assert all(v["delivery"]=="unverified" for v in views)
     assert not db.write_holder(str(repo)) and db.count_runs()==2
+
+
+def test_plan_review_follows_operator_routing_not_a_literal(fake_planner,monkeypatch):
+    _, repo, calls, outputs = fake_planner
+    selected={"routing":{"planner":"native-codex"}}
+    monkeypatch.setattr(config,"load_config",lambda:selected)
+    pid=plan.create("goal",repo)["id"]
+    outputs[0]=json.dumps({"verdict":"approve","findings":[]})
+    for explicit,configured,expected in [
+        (None,None,"native-codex"), (None,"custom-a","custom-a"), ("custom-b","custom-a","custom-b")
+    ]:
+        if configured: selected["routing"]["plan_review"]=configured
+        if explicit:
+            plan.review(pid, route=explicit)
+        else:
+            plan.review(pid)
+        row=_await_plan_status(pid,"reviewed")
+        assert calls[-1]["route"]==expected
+        assert row["review_json"]["review_route"]==expected
+    selected["routing"]["plan_review"]="auto"
+    with pytest.raises(ValueError):
+        plan.review(pid)
+    assert plan.get_plan(pid)["status"]=="reviewed"
+
+
+def test_review_start_failure_never_leaves_old_approval_or_hung_state(fake_planner,monkeypatch):
+    _,repo,calls,outputs=fake_planner
+    pid=plan.create("goal",repo)["id"]
+    outputs[0]=json.dumps(dict(verdict="approve", findings=[]))
+    plan.review(pid)
+    _await_plan_status(pid,"reviewed")
+    def fail(*args,**kwargs):
+        raise RuntimeError("no available provider")
+    monkeypatch.setattr(plan,"_start_planner_run",fail)
+    with pytest.raises((ValueError,RuntimeError),match="no available provider"):
+        plan.review(pid)
+    current=plan.get_plan(pid)
+    assert current["status"]=="review_failed" and not current.get("review_json")
+    with pytest.raises(ValueError):
+        plan.approve(pid,"human")
