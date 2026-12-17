@@ -21,7 +21,7 @@ def ready(tmp_path,monkeypatch,mcp_http):
     monkeypatch.setattr(budget,"check",lambda **kw:dict(over=False,gated=False))
     def write(**options):
         policy=dict(billing={"native-codex":"subscription","deepseek":"api","relay":"relay","minimax":"api"},
-                    included_available=["native-codex"])
+                    included_available=["native-codex"], usage={"native-codex":"background"})
         config.config_path().write_text(json.dumps(dict(harnesses={"codex":{"native":True}},
                                                        routing={**policy,**options})))
     write()

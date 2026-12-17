@@ -21,6 +21,7 @@ TOP_LEVEL = (
     "down",
     "status",
     "doctor",
+    "setup",
     # work: create, dispatch, follow, inspect
     "task",
     "context",
@@ -44,7 +45,6 @@ TOP_LEVEL = (
     "stats",
     # integration
     "mcp",
-    "serve",
     # rename chores: one-time, dry-run by default
     "migrate-home",
     # the long tail
@@ -57,6 +57,7 @@ STATS_COMMANDS = ("cost", "usage", "bench", "balance", "delivery")
 #: `sodus debug <name>`; also kept as hidden top-level aliases.
 DEBUG_COMMANDS = (
     # machine and account
+    "serve",
     "agents",
     "probe",
     "decisions",

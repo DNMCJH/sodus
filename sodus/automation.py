@@ -5,7 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 
-from . import config
+from . import config, routes
 
 _READ = {"sodus_context", "sodus_work", "sodus_task_context", "sodus_capabilities",
          "sodus_dispatch_preview", "sodus_run_status", "sodus_proposals", "sodus_cost_today",
@@ -113,6 +113,9 @@ def authorize(cwd, selected):
         raise ValueError("automation requires a permitted dispatch")
     _scope(cwd, policy)
     billing = selected.get("billing")
+    provider = selected.get("provider")
+    if not provider or routes.billing_source(provider) != billing or not routes.background_allowed(provider):
+        raise ValueError("automation background use denied; confirm provider usage and remaining quota")
     if (selected["route"] not in policy.get("routes", [])
             or billing not in policy.get("billing", []) or billing in (None,"unknown")
             or billing == "subscription" and not selected.get("included")):

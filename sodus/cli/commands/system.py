@@ -83,7 +83,7 @@ def harness_stats(args) -> int:
 
 
 def add(sub) -> None:
-    p = sub.add_parser("serve", help="run the HTTP daemon in the foreground")
+    p = sub.add_parser("serve", help="start the HTTP service in the foreground")
     p.add_argument("--port", type=int, default=4199)
     p.set_defaults(func=serve, needs_daemon=False)
 
@@ -109,6 +109,8 @@ def add(sub) -> None:
     p = sub.add_parser("agents", help="adapter readiness")
     p.set_defaults(func=agents_cmd)
 
+    from ... import onboarding
+    onboarding.add(sub)
     p = sub.add_parser("doctor", help="self-check: state dirs, token, db, agents, sessions")
     p.set_defaults(func=doctor, needs_daemon=False)
 

@@ -101,6 +101,7 @@ def execute(aid: str) -> None:
     ctx = None
     rid = None
     try:
+        route = row.get('route') or config.default_route()
         target = Path(row.get('cwd') or Path.cwd()).resolve()
         root = propose.repo_root(target)
         if root:
@@ -113,8 +114,8 @@ def execute(aid: str) -> None:
                 brief = 'Previous question: ' + parent['text'] + '\nPrevious answer: ' + (parent.get('answer') or '') + '\n\n' + brief
         task = db.create_task(brief)
         started = time.time()
-        run = runner.RUNNER.start(task['id'], route_name=row.get('route') or config.default_route(),
-                                  cwd=str(target), kind='ask', verify_run=False, include_handoff=False)
+        run = runner.RUNNER.start(task['id'], route_name=route, cwd=str(target), kind='ask',
+                                  readonly=True, verify_run=False, include_handoff=False)
         rid = run['id']
         db.ask_update(aid, run_id=rid, status='running')
         run = runner.RUNNER.wait(rid)

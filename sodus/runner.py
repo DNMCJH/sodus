@@ -306,7 +306,7 @@ class Runner:
     def start(
         self,
         task_id: str,
-        route_name: str = "claude",
+        route_name: str = "",
         cwd: str | None = None,
         parent_run_id: str | None = None,
         note: str = "",
@@ -341,6 +341,8 @@ class Runner:
         # Checked against the *requested* route before anything is written: an
         # expensive one must be refused before a task lookup, a profile write or
         # a worktree is created, otherwise the refusal itself leaves debris.
+        if not route_name and kind != "dream":
+            route_name = config.default_route()
         if type(queue) is not bool:
             raise ValueError("queue must be a boolean")
         if queue and (kind != "work" or wait or propose_run or force_review or clarify_first
@@ -416,6 +418,8 @@ class Runner:
             raise RuntimeError(f"route {route.name} is not usable: {', '.join(gap)}")
         spec = agents.get(route.agent)
         assert spec is not None  # routes.problems already checked
+        if readonly and spec.vendor not in ("codex","claude","pi","agy"):
+            raise ValueError(f"{spec.vendor} cannot enforce read-only execution")
         if model and not agents.model_argument(spec, model):
             raise ValueError(f"{spec.vendor} cannot pin this model on the command line")
         if spec.model_required and model and model != route.model:
@@ -425,6 +429,9 @@ class Runner:
 
         secrets = config.load_secrets()
         table = providers.load()
+        if queue or route_name.lower() == "auto" or kind in {"review", "plan_review", "plan", "dream", "ask"}:
+            if not all(routes.background_allowed(name) for name in route.providers):
+                raise ValueError("background route denied; check usage and remaining quota")
         if not any(routes.permitted(name) for name in route.providers):
             raise RuntimeError(f"{route.name} denied by routing billing policy")
         ready = [
@@ -586,7 +593,7 @@ class Runner:
         route = routes.resolve_for_run(run["route"])
         provider = run["provider"]
         if (route.agent != run["agent"] or provider not in route.providers
-                or dispatch.route_id(route.name) != ticket["route_id"] or not routes.permitted(provider)
+                or dispatch.route_id(route.name) != ticket["route_id"] or not routes.background_allowed(provider)
                 or routes.included(provider) != ticket["included"]):
             raise ValueError("dispatch_changed")
         spec = agents.get(route.agent)
@@ -947,8 +954,6 @@ class Runner:
             {"provider": provider.name, "model": model, "attempt": index + 1},
         )
         try:
-            if readonly and spec.vendor in ("dsh", "opencode"):
-                self._emit(rid, "run.warning", {"message": f"{spec.vendor} has no readonly flag; relying on isolated cwd (no OS sandbox)"})
             from . import capabilities
             from .dispatch import session_identity
             launch_home = capabilities.effective_home(spec, provider.name, profile_name)
@@ -1043,6 +1048,9 @@ class Runner:
         returned = ref.get("session_id")
         if not attempt["output_lines"] and not attempt["error"]:
             attempt["error"] = "no response from worker; check side effects before resubmitting"
+        if spec.vendor == "codex" and not attempt["error"] and code == 0:
+            if not returned or not attempt.get("terminal") or not any(t.strip() for t in attempt["texts"]):
+                attempt["error"] = "codex missing final answer or turn receipt"
         if spec.model_required and not attempt["error"]:
             if not returned or not attempt.get("terminal") or not attempt.get("final_message"):
                 attempt["error"] = f"{spec.vendor} missing final response or session receipt"
@@ -1124,6 +1132,8 @@ class Runner:
                 for ev in events:
                     kind = ev.pop("type")
                     if kind == "usage":
+                        if ev.get("terminal"):
+                            attempt["terminal"] = True
                         message_id = ev.get("message_id")
                         if isinstance(message_id, str) and message_id:
                             if message_id in seen_messages:

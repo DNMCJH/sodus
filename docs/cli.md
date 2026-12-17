@@ -246,7 +246,7 @@ after run submission. Failures persist with errors; repeat `new` for a fresh att
 Approval runs locally via `plan.approve(id, "human")`, retaining hash/HEAD/AGENTS/validator checks. HTTP `POST /plans/{id}/approve` is disabled (403 `approve_requires_cli`).
 Validate, import, show and list run locally; import writes directly to local SQLite
 as a transitional behavior.
-The default planner route is `opus`, configurable as `routing.planner` in config.json.
+Set `routing.planner` explicitly, or select a concrete `routing.default` for both roles. Without a selection, `sodus setup` explains the missing role and no planning worker is launched.
 Planning/review request read-only behavior but do not enforce a filesystem sandbox.
 
 `mcp install` 默认包含 opencode；`--opencode-config PATH` 覆盖其配置路径，也支持 `OPENCODE_CONFIG` / `XDG_CONFIG_HOME`。详见 [MCP 文档](mcp.md)。
@@ -289,6 +289,16 @@ HTTP 只读 `GET /handoff?cwd=...`、`GET /handoffs`、`GET /handoff/check?cwd=.
 均需 bearer token；cwd 必须解析到当前或已有 task/run 的项目根。
 相对控制台路径禁止通过 symlink/上级路径逃到项目外；显式绝对配置路径由用户信任。
 不提供写端点、内容聚合或自动 hook。
+
+## 首次接入和权限
+
+`sodus setup` 在本机检查工具和接入设置。技术详情见 `sodus setup --json`。找到程序、已写入设置、成功登录、模型可以调用、任务获得验收是分开的证据。默认不会向模型发送数据。
+
+新安装未绑定默认执行工具。指定具体的 `routing.default` 后，未单独设置的规划工具会沿用它。规划和复核需要支持只读的入口。不要用 `auto` 充当具体规划者。原来的自定义名称和已选择的角色不需要重命名。
+
+在 `routing.usage` 中按提供方标明用途。明确指定 `interactive` 会阻止非交互执行，`manual` 只允许直接运行。订阅用于自动工作时，必须同时有 `background` 使用资格和 `routing.included_available` 中的额度确认。额度不构成后台授权。变更后旧预览和排队选择失效。以供应商允许的范围和账户实际余量为准。
+
+受管 Codex 默认限制在工作区内写入，只读时请求只读沙箱。受管 Claude Code 遇到未获许可的操作将拒绝，受管 OpenCode 不再自动同意操作。只读任务对 DSH、OpenCode 会拒绝启动。规划目录隔离失败时保留原件，不退回原目录执行。配置或目录锁不能取代操作系统的安全隔离。
 
 ## 0.22 长任务与恢复
 

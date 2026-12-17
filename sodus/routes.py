@@ -216,9 +216,30 @@ def included(provider: str) -> bool:
                                  and provider in confirmed)
 
 
+def usage_scope(provider: str) -> str:
+    """How the operator allows this account to be used, independent of its balance."""
+    policy = config.load_config().get("routing") or {}
+    usage = policy.get("usage", {}) if isinstance(policy, dict) else None
+    if not isinstance(usage, dict):
+        return "invalid"
+    value = usage.get(provider, "unconfirmed")
+    return value if value in ("interactive", "manual", "background", "unconfirmed") else "invalid"
+
+
+def background_allowed(provider: str) -> bool:
+    if not permitted(provider):
+        return False
+    scope = usage_scope(provider)
+    if billing_source(provider) == "subscription":
+        return scope == "background" and included(provider)
+    return scope in ("background", "unconfirmed")
+
+
 def permitted(provider: str) -> bool:
     policy = config.load_config().get("routing") or {}
     if not isinstance(policy, dict):
+        return False
+    if usage_scope(provider) in ("interactive", "invalid"):
         return False
     if "allowed_providers" in policy:
         allowed = policy["allowed_providers"]

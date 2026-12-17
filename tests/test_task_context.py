@@ -174,7 +174,7 @@ def test_duplicate_failed_start_is_not_falsely_pending(home, monkeypatch):
         seen.append(True)
         raise RuntimeError("policy denied")
     monkeypatch.setattr(runner.RUNNER, "start", denied)
-    body = {"task_id": db.create_task("preflight")["id"], "request_id": "one"}
+    body = {"task_id": db.create_task("preflight")["id"], "request_id": "one", "route": "codex"}
     with pytest.raises(RuntimeError, match="400.*denied"):
         client.call("POST", "/runs", body)
     with pytest.raises(RuntimeError, match="409.*request_failed"):

@@ -10,7 +10,9 @@
 
 从 [GitHub Releases](https://github.com/DNMCJH/sodus/releases) 选择有 `Sodus-<版本>-windows-x64-setup.exe` 和同名 `.sha256` 文件的版本。没有这些附件的旧版本尚未提供 Windows 安装程序。校验、首次连接和卸载见 [Windows 安装说明](docs/windows.md)。
 
-## 本地开发版 0.22.0.dev0
+## 本地开发版 0.22.1.dev0
+
+先运行 `sodus setup`。它检查本机工具、连接配置和默认分工，不发起模型请求。新装环境没有预选中转、模型或规划者。你的工具可以先接入 Sodus 查询任务，需要委派时再选择通道。详见 [首次接入和权限](docs/cli.md#首次接入和权限)。
 
 新增进程启动保护、回执不确定时停止重发、可暂停的受限长期计划和工作区消息列表。已有个人配置不会自动启用 L3。详见 [长任务与恢复](docs/cli.md#022-长任务与恢复)。
 
@@ -51,27 +53,17 @@ sodus show $id --full-handoff
 
 ## 快速开始
 
-```powershell
-pip install -e .                 # 装一次，之后任何目录都能用 sodus
-sodus topology                   # 一眼看全：agent × provider × route
-sodus task "目标" --accept "验收标准"
-sodus run <task-id> --route claude --cwd D:\work\demo
-```
-
-不装也行，等价写法是 `A:\Anaconda\python.exe sodus.py ...` 或 `python -m sodus ...`。
-
-`sodus run` 会自动在 4199 端口拉起 daemon，**作为独立进程**，客户端退出它不退：
-跑了三个并发 run、全部结束后 daemon PID 不变。日志在 `~/.sodus/daemon.log`。
-
-要前台看输出就手动起：
+已安装 Windows 版可直接打开 Sodus。开发者可在源码根目录运行 `python -m pip install -e .`。先检查工具和进度，无须提供模型密钥。
 
 ```powershell
-sodus serve
+sodus setup
+sodus up
+sodus context --all
 ```
 
-daemon 启动时会**重新对账**：库里任何还标着 `running` 的 run，其所有者进程必然已经死了，
-一律标失败，并把 worker 已经写出的文件捞成 artifact（实测一次捞回 7 个产物文件）。
-所以"exit 1 但东西其实做完了"这件事，现在库里看得见。
+选择你正在使用的工具并预览接入，例如 `sodus mcp install --host codex --dry-run`。配置前核对目标文件，之后用 `--check` 复查。Sodus 使用本机独立进程，命令窗口退出后服务仍可运行。需要停止时先处理进行中的工作，再运行 `sodus down`。
+
+重启时先核对所有者、仍存活的工作进程和目录锁。失联且确认退出的执行会保留已有文件。无法判断写入是否完成时停止重放。
 
 ## 命令
 
@@ -420,13 +412,13 @@ worker 什么都没干、把"被阻断"写进结论、进程照样退出 0，Sod
 
 例外：审查 run 不注入交接单。审查者读上一轮的结论等于让它给自己找理由，实测会锚定（见下文 review 一节）。
 
-## 各家的必需参数（实测）
+## 受管执行的权限
 
 | CLI | 端点 | 关键参数 | 说明 |
 |---|---|---|---|
-| claude | relay（默认）/ minimax | `--permission-mode bypassPermissions` | 否则 `-p` 模式下写文件会被拒 |
+| claude | 用户选定的服务 | `--permission-mode dontAsk` | 需要另行审批的操作被拒绝。只读时使用计划模式 |
 | minimax | minimax | 同 claude | 复用 Claude Code 这个壳，只换后端；差别只在 base URL、模型映射和价目 |
-| codex | relay-openai | `--skip-git-repo-check` + `--dangerously-bypass-approvals-and-sandbox` | `-s workspace-write` 在 Windows 非交互下会挂起；`[windows] sandbox = elevated` 同样挂起 |
+| codex | 用户选定的服务 | `--sandbox workspace-write` | 只读使用 `--sandbox read-only`，启动失败时不自动关闭沙箱 |
 | dsh | deepseek | `DEEPSEEK_API_KEY` | DSH 启动子进程会清掉 `*_KEY`，必须在 `secrets.json` 里显式给 |
 
 MiniMax 走的是 Anthropic 兼容端点（`https://api.minimax.cn/anthropic`），所以它和 claude 是同一个
@@ -751,7 +743,7 @@ PRAGMA integrity_check = ok；每个 run 的 seq 无重复
 ## 已知限制
 
 - Windows 上子进程可能继承 stdout 管道不释放，runner 用 2s 退出宽限兜底，不是完美方案。
-- codex 的 bypass 参数等于关掉沙箱，只在受控 cwd 下用。
+- 目录锁负责协调写入。宿主能否执行操作取决于实际权限、插件和系统隔离。
 - CLI 的 `sodus watch` 仍是轮询（0.5s），没有 SSE 客户端；只读状态快照由 `GET /state` 与 `GET /handoff/decisions` 提供（旧 `/board` 网页看板已退役）。
 - handoff 是确定性的模板，不是模型总结；接 `--parent` 做分叉还没验证。
 - dsh 已跑通（2026-10-20）：headless + `--json` 的 `tool_call` / `tool_result` / `usage` / `text` 都能解析。没有 per-run effort 入口。
@@ -775,7 +767,7 @@ PRAGMA integrity_check = ok；每个 run 的 seq 无重复
 - 读会话依赖 `zstandard`（本机已装）；会话是 append-only，Sodus 只读不写。
 - ~~流水线命令在 CLI 进程里执行（ADR-004）：关终端会中断~~ —— 2026-10-21 已改成 daemon 作业：`sodus tdd/review/fix` 提交给 daemon，CLI 只跟随；实测杀掉客户端进程后流水线照常跑完。
 - `sodus run` 不会自动跑验收：`completed` 只等于 exit 0，要不要验证得显式调 `sodus tdd` 或 `sodus verify`。`verify=none` 就是这个意思，别把它读成通过。
-- 安全边界是 cwd：agent 以 bypass 权限跑，能执行任意命令。`~/.sodus/secrets.json` 已收紧 ACL（去掉继承，只留当前用户 + SYSTEM），但 `token` 文件没有做同样处理。
+- 工作目录不提供安全隔离。仅在可信项目中执行工作，限制配置和服务令牌的读取权限。
 - `sodus route` 的画像表里还没有 minimax，`--agent auto` 只会在 claude / codex / dsh 里选。
 - minimax 复用的是 Claude Code，所以 Claude Code 的限制它全都有：本地按 200k 上下文档位算（MiniMax 实际是 1M）、`--effort` 档位走 Claude 的枚举（MiniMax 支持 low/medium/high/xhigh/max，`xhigh` 没验证过）、不能 `sodus resume`。
 - profiles 是快照，不是运行时隔离：切换只影响新起的 run，正在跑的那一个还用着旧目录。两个 run 用不同 provider 并发是安全的（目录按 provider 分开），用同一个 provider 但不同 profile 也安全（按 profile 分开）。

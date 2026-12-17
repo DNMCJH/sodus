@@ -433,7 +433,7 @@ def test_daemon_unavailable_has_start_hint(monkeypatch):
 
 
 @pytest.mark.parametrize("default,provided,expected", [
-    ("sol", None, "sol"), ("sol", "claude", "claude"), ("", None, "claude"),
+    ("sol", None, "sol"), ("sol", "claude", "claude"), ("", None, None),
 ])
 def test_run_route_defaults_owned_by_daemon(home, monkeypatch, default, provided, expected):
     from sodus import runner
@@ -447,8 +447,13 @@ def test_run_route_defaults_owned_by_daemon(home, monkeypatch, default, provided
     params = {"task_id": task["id"], "cwd": str(home)}
     if provided:
         params["route"] = provided
-    assert not tool("sodus_run", params)["result"]["isError"]
-    assert seen == [expected]
+    reply = tool("sodus_run", params)["result"]
+    if expected is None:
+        assert reply["isError"] and "sodus setup" in reply["content"][0]["text"]
+        assert not seen and not db.list_runs(task["id"])
+    else:
+        assert not reply["isError"]
+        assert seen == [expected]
 
 
 def test_handshake_guides_recovery_without_automatic_dispatch(home):

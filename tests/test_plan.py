@@ -181,6 +181,9 @@ def test_cli_invalid_plan(valid, tmp_path, capsys):
 
 def test_planner_route(monkeypatch):
     monkeypatch.setattr(config, 'load_config', lambda: {})
+    with pytest.raises(ValueError, match="sodus setup"):
+        config.planner_route()
+    monkeypatch.setattr(config, 'load_config', lambda: {'routing': {'planner': 'opus'}})
     assert config.planner_route() == 'opus'
     monkeypatch.setattr(config, 'load_config', lambda: {'routing': {'planner': ' sol '}})
     assert config.planner_route() == 'sol'
@@ -190,7 +193,7 @@ def test_planner_route(monkeypatch):
 def fake_planner(valid, monkeypatch):
     value, repo = valid
     config.HOME.mkdir(exist_ok=True)
-    config.config_path().write_text(json.dumps({'routing':{'plan_review':'sol'}}))
+    config.config_path().write_text(json.dumps({'routing':{'planner':'opus','plan_review':'sol'}}))
     calls = []
     outputs = [json.dumps(value)]
     def start(prompt, cwd, route, kind='plan'):
@@ -419,6 +422,8 @@ def test_runner_contract_and_failure(valid, monkeypatch):
     from sodus import runner
     value, repo = valid
     calls = []
+    config.ensure_dirs()
+    config.config_path().write_text('{"routing":{"planner":"opus"}}')
     def start(task_id, **kwargs):
         calls.append(kwargs)
         assert 'last assistant message' in db.get_task(task_id)['goal']
@@ -441,7 +446,7 @@ def test_runner_contract_and_failure(valid, monkeypatch):
 def test_contract_packaged_and_read_failure(fake_planner, monkeypatch):
     _, repo, calls, _ = fake_planner
     monkeypatch.setattr(Path, 'read_text', lambda *a, **kw: (_ for _ in ()).throw(OSError('no docs')))
-    assert plan.create('goal', repo)['status'] == 'validated'
+    assert plan.create('goal', repo, route='custom')['status'] == 'validated'
     assert 'schema_version' in calls[-1]['prompt']
     monkeypatch.setattr(plan, '_plan_contract', lambda: (_ for _ in ()).throw(OSError('contract unavailable')))
     row = plan.create('goal', repo)
@@ -454,7 +459,7 @@ def test_planning_deadline(valid, monkeypatch):
     monkeypatch.setenv('SODUS_PLAN_TIMEOUT', '0.01')
     monkeypatch.setattr(plan, '_start_planner_run', lambda *a, **kw: {'id': 'forever'})
     monkeypatch.setattr(runner.RUNNER, 'wait', lambda *a, **kw: {'status': 'running'})
-    row = plan.create('goal', repo)
+    row = plan.create('goal', repo, route='custom')
     assert row['status'] == 'failed' and 'deadline' in row['errors_json']
 
 
@@ -609,7 +614,7 @@ def test_planner_isolation_cleanup(valid, monkeypatch, failure):
         return {'id': 'isolated-test'}
     monkeypatch.setattr(runner.RUNNER, 'start', start)
     monkeypatch.setattr(runner.RUNNER, 'wait', lambda *a, **kw: {'status': 'completed'})
-    row = plan.create('isolation', repo)
+    row = plan.create('isolation', repo, route='custom')
     assert row['status'] == ('failed' if failure else 'validated')
     assert seen and not seen[0].exists()
     assert not (repo / 'worker-write.txt').exists()
@@ -636,7 +641,7 @@ def test_planner_copy_filter(tmp_path):
     assert not Path(cwd).exists()
 
 
-def test_isolation_fallback_warning(valid, monkeypatch, caplog):
+def test_isolation_failure_never_launches_in_original_directory(valid, monkeypatch):
     from sodus import runner
     _, repo = valid
     def fail(*a):
@@ -644,9 +649,9 @@ def test_isolation_fallback_warning(valid, monkeypatch, caplog):
     monkeypatch.setattr(plan, '_isolated_cwd', fail)
     seen = []
     monkeypatch.setattr(runner.RUNNER, 'start', lambda *a, **kw: seen.append(kw) or {'id': 'fallback'})
-    plan._start_planner_run('test', str(repo), 'sol')
-    assert seen[0]['cwd'] == str(repo) and seen[0]['readonly']
-    assert 'falling back to original cwd' in caplog.text
+    with pytest.raises(ValueError, match="planner isolation failed"):
+        plan._start_planner_run('test', str(repo), 'sol')
+    assert not seen and db.count_runs() == 0
 
 
 @pytest.mark.parametrize('kind', ['plan', 'plan_review'])
@@ -1121,7 +1126,8 @@ def test_mcp_plan_transfers_full_output_between_two_harness_processes(executable
                 "assert os.environ['CODEX_HOME'].endswith('codex')\n"
                 "print(json.dumps(dict(type='thread.started',thread_id='first')))\n"
                 "print(json.dumps(dict(type='item.completed',item=dict(type='agent_message',"
-                "text='a'*4600+'HANDOFF-END-7129'))))\n")
+                "text='a'*4600+'HANDOFF-END-7129'))))\n"
+                "print(json.dumps(dict(type='turn.completed')))\n")
         else:
             script.write_text(prelude+
                 "assert os.environ['CLAUDE_CONFIG_DIR'].endswith('claude')\n"
@@ -1361,7 +1367,8 @@ def bounded_plan(valid, monkeypatch, tmp_path):
         "with open('marks','a') as f: f.write('2' if 'n1 / task-' in s else '1')\n"
         "if pathlib.Path('hang').exists(): time.sleep(12)\n"
         "print(json.dumps(dict(type='thread.started',thread_id='offline')))\n"
-        "print(json.dumps(dict(type='item.completed',item=dict(type='agent_message',text='OK'))))\n")
+        "print(json.dumps(dict(type='item.completed',item=dict(type='agent_message',text='OK'))))\n"
+        "print(json.dumps(dict(type='turn.completed')))\n")
     get = agents.get
     def offline(name):
         if name == "native-codex":

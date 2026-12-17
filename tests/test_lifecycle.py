@@ -723,5 +723,5 @@ def test_tdd_cache_uses_task_mapping(home, monkeypatch, review, expected):
     monkeypatch.setattr(tdd.RUNNER, 'start', start)
     monkeypatch.setattr(tdd.RUNNER, 'wait', lambda rid: db.get_run(rid))
     monkeypatch.setattr(tdd.review_mod, 'run_review', lambda *a, **k: dict(ok=True, verdict=review))
-    tdd.run_tdd(task['id'], home, review=True)
+    tdd.run_tdd(task['id'], home, writer='claude', impl='codex', review=True)
     assert db.get_task(task['id'])['status'] == expected

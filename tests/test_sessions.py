@@ -386,11 +386,11 @@ def test_codex_continue_and_branch_use_a_subcommand():
     openai = providers.Provider(name="relay-openai", protocol=providers.OPENAI, model="m")
     resume = agents.argv(agents.SPECS["codex"], openai, session_id="abc")
     at = resume.index("exec")
-    assert resume[at : at + 3] == ["exec", "resume", "abc"]
+    assert resume[at : at + 5] == ["exec", "--sandbox", "workspace-write", "resume", "abc"]
     assert "--json" in resume
     fork = agents.argv(agents.SPECS["codex"], openai, session_id="abc", session_mode="fork")
     at = fork.index("exec")
-    assert fork[at : at + 3] == ["exec", "fork", "abc"]
+    assert fork[at : at + 5] == ["exec", "--sandbox", "workspace-write", "fork", "abc"]
 
 
 def test_dsh_continue_keeps_the_stdin_marker_last():

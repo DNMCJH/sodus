@@ -222,20 +222,14 @@ def install(args):
     if any(h not in config.HARNESS_VENDORS for h in hosts):
         raise ValueError("--host must be codex|claude|dsh|opencode|pi|agy")
     failed = False
+    from ...onboarding import connection_path
     for host in hosts:
-        if host == "dsh":
-            path = Path(args.dsh_home).expanduser() if args.dsh_home else config.harness_home("dsh")
-            if not (args.dsh_home or os.environ.get("DSH_HOME") or config.harness_options("dsh").get("home") or path.is_dir()):
-                print("dsh: missing — 跳过 DSH：未找到配置目录")
-                continue
-            path = path / "cordis.patch.yml"
-        elif host == "codex":
-            path = config.harness_home("codex") / "config.toml"
-        elif host in ("claude","pi","agy"):
-            path = config.json_mcp_path(host)
-        else:
-            path = Path(args.opencode_config or os.environ.get("OPENCODE_CONFIG")
-                        or config.harness_home("opencode") / "opencode.json")
+        path = connection_path(host, dsh_home=args.dsh_home if host == "dsh" else None,
+                               opencode_config=args.opencode_config if host == "opencode" else None)
+        if host == "dsh" and not (args.dsh_home or os.environ.get("DSH_HOME")
+                                  or config.harness_options("dsh").get("home") or path.parent.is_dir()):
+            print("dsh: missing — 跳过 DSH：未找到配置目录")
+            continue
         try:
             text = path.read_text(encoding='utf-8') if path.exists() else ''
             state, updated = _merge(host, text, args.uninstall)

@@ -89,7 +89,9 @@ def test_native_launch_never_materializes_managed_files(local, monkeypatch):
     assert spec is not None
     worker = local/"probe.py"
     worker.write_text("import os, json\nassert os.environ['CODEX_HOME'].endswith('user-home')\n"
-                      "print(json.dumps({'type':'thread.started','thread_id':'sample'}))\n")
+                      "print(json.dumps({'type':'thread.started','thread_id':'sample'}))\n"
+                      "print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':'OK'}}))\n"
+                      "print(json.dumps({'type':'turn.completed'}))\n")
     fake = replace(spec, command=(sys.executable, str(worker)))
     real = agents.get
     monkeypatch.setattr(agents, "get", lambda name: fake if name=="native-codex" else real(name))

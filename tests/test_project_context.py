@@ -434,9 +434,10 @@ def test_same_version_catalog_mismatch_reports_missing_tools_on_the_correct_side
     assert view["client"]["host_tools_observed"] is False
 
 
-def test_role_sources_distinguish_builtin_configured_and_inherited(home):
+def test_role_sources_distinguish_unset_configured_and_inherited(home):
     roles = context(project="a")["runtime"]["roles"]
-    assert roles["executor"]["source"] == roles["planner"]["source"] == "builtin"
+    assert roles["executor"]["source"] == roles["planner"]["source"] == "unset"
+    assert roles["planner"]["route"] is roles["executor"]["route"] is None
     assert roles["plan_review"]["source"] == "unset"
     config.config_path().write_text(json.dumps({"routing": {"default": "codex", "planner": "dsh"}}))
     roles = context(project="a")["runtime"]["roles"]

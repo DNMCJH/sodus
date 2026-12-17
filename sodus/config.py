@@ -206,11 +206,13 @@ def load_secrets(ws: str | None = None) -> dict[str, str]:
     return secrets_map
 
 
-def _route_setting(routing: dict, key: str, fallback: str) -> tuple[str, str]:
-    value = routing.get(key)
-    if isinstance(value, str) and value.strip():
+def _route_setting(routing: dict, key: str) -> tuple[str | None, str]:
+    if key not in routing:
+        return None, "unset"
+    value = routing[key]
+    if isinstance(value, str) and value.strip() and (key == "default" or value.strip().lower() != "auto"):
         return value.strip(), f"routing.{key}"
-    return fallback, "builtin"
+    return None, "invalid"
 
 
 def _review_setting(routing: dict) -> tuple[str | None, str]:
@@ -228,19 +230,26 @@ def role_defaults() -> dict[str, tuple[str | None, str]]:
     """Report the actual selection and its source from a single settings read."""
     raw = load_config().get("routing") or {}
     routing = raw if isinstance(raw, dict) else {}
-    return {
-        "executor": _route_setting(routing, "default", "claude"),
-        "planner": _route_setting(routing, "planner", "opus"),
-        "plan_review": _review_setting(raw) if isinstance(raw, dict) else (None, "invalid"),
-    }
+    executor = _route_setting(routing, "default")
+    planner = _route_setting(routing, "planner")
+    if planner[1] == "unset" and executor[0] and executor[0].lower() != "auto":
+        planner = executor
+    return {"executor": executor, "planner": planner, "plan_review": _review_setting(raw)}
+
+
+def _required_route(role: str) -> str:
+    name, source = role_defaults()[role]
+    if not name:
+        raise ValueError(f"{role} route {source}; run sodus setup or choose an explicit route")
+    return name
 
 
 def default_route() -> str:
-    return role_defaults()["executor"][0]
+    return _required_route("executor")
 
 
 def planner_route() -> str:
-    return role_defaults()["planner"][0]
+    return _required_route("planner")
 
 
 def plan_review_route(override: str | None = None) -> str:

@@ -175,9 +175,10 @@ def test_background(tmp_path, monkeypatch, git, fail):
     monkeypatch.setattr(propose, '_git', git_command)
     _, parent = ask.submit(dict(request_id='parent', text='previous'))
     db.ask_update(parent['id'], answer='context', status='answered')
-    _, row = ask.submit(dict(request_id='child', text='question', cwd=str(target), follow_up_of=parent['id']))
+    _, row = ask.submit(dict(request_id='child', text='question', cwd=str(target), route='codex', follow_up_of=parent['id']))
     def start(tid, **kwargs):
         assert kwargs['kind'] == 'ask' and kwargs['verify_run'] is False
+        assert kwargs['readonly'] and kwargs['route_name'] == 'codex'
         assert kwargs['cwd'] == (ctx['worktree'] if git else str(target))
         assert 'previous' in db.get_task(tid)['goal'] and 'context' in db.get_task(tid)['goal']
         if fail:

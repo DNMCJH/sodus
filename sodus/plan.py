@@ -3,7 +3,7 @@
 from __future__ import annotations
 import time
 import threading
-import shutil, tempfile
+import shutil
 import hashlib, json, logging, math, os, re, shlex, subprocess
 from pathlib import PureWindowsPath
 from pathlib import Path
@@ -350,7 +350,8 @@ _planner_workspaces = {}
 
 
 def _isolated_cwd(cwd):
-    root = Path(tempfile.mkdtemp(prefix='sodus-plan-'))
+    from .plan_snapshot import staging
+    root = staging("sodus-plan-", cwd)
     target = root / 'workspace'
     git = False
 
@@ -398,11 +399,8 @@ def _start_planner_run(prompt, cwd, route, kind='plan'):
     cleanup = None
     try:
         isolated, cleanup = _isolated_cwd(cwd)
-    except Exception:
-        logging.getLogger(__name__).warning(
-            'planner isolation failed; falling back to original cwd, readonly is not guaranteed: %s', cwd,
-            exc_info=True)
-        isolated = cwd
+    except Exception as exc:
+        raise ValueError("planner isolation failed; original directory left untouched") from exc
     try:
         task = db.create_task(prompt)
         run = runner.RUNNER.start(task['id'], route_name=route, cwd=isolated, kind=kind,

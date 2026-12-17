@@ -4,8 +4,31 @@ from __future__ import annotations
 from contextlib import contextmanager
 import hashlib
 from pathlib import Path, PureWindowsPath
+import os
 import re
+import secrets
+import shutil
 import tempfile
+
+from . import config
+
+
+def staging(prefix, source):
+    """Private workspace, separate from the source and readable by the host sandbox."""
+    original = Path(source).resolve()
+    if os.name != "nt":
+        parent = Path(tempfile.gettempdir()).resolve()
+        if parent.is_relative_to(original):
+            raise ValueError("temporary directory overlaps project")
+        return Path(tempfile.mkdtemp(prefix=prefix, dir=parent))
+    # Python 3.13 mkdtemp applies a Windows owner-only ACL which excludes
+    # restricted sandbox tokens. Inherit the user's existing Sodus ACL instead.
+    parent = config.HOME.resolve() / "staging"
+    if parent.resolve() != parent or parent.is_relative_to(original):
+        raise ValueError("staging directory overlaps project or is redirected")
+    folder = parent / (prefix + secrets.token_hex(16))
+    folder.mkdir(parents=True)
+    return folder
 
 
 def _read(root, relative, expected):
@@ -42,10 +65,8 @@ def workspace(root, node):
         yield str(root)
         return
     source = Path(root).resolve()
-    with tempfile.TemporaryDirectory(prefix="review-input-") as name:
-        target = Path(name).resolve()
-        if target.is_relative_to(source):
-            raise ValueError("snapshot directory overlaps project")
+    target = staging("review-input-", source)
+    try:
         files = node["readonly_inputs"]
         for path,digest in files.items():
             data = _read(source,path,digest)
@@ -60,3 +81,5 @@ def workspace(root, node):
         for path,digest in files.items():
             _read(target,path,digest)
             _read(source,path,digest)
+    finally:
+        shutil.rmtree(target)

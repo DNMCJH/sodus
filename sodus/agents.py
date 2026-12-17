@@ -32,18 +32,11 @@ CLAUDE_ARGS = [
     "stream-json",
     "--verbose",
     "--permission-mode",
-    "bypassPermissions",
+    "dontAsk",
 ]
 
-#: opencode's headless contract. Three differences from the others matter:
-#: the message is a positional argument (not stdin), the endpoint plus key come
-#: from its own config file, so the provider on the route only decides what
-#: Sodus meters the run against, and permissions must be pre-approved here
-#: because there is no terminal to answer opencode's prompt. Without --auto a
-#: headless run gets "The user rejected permission to use this specific tool
-#: call" for every read, finishes with exit 0 and no answer — which is what
-#: made the flash runs look like the model returned nothing.
-OPENCODE_ARGS = ("opencode", "run", "--format", "json", "--auto")
+# Keep host approval policies intact, including in non-interactive runs.
+OPENCODE_ARGS = ("opencode", "run", "--format", "json")
 
 
 @dataclass(frozen=True)
@@ -108,7 +101,7 @@ def _specs() -> dict[str, AgentSpec]:
                 "exec",
                 "--json",
                 "--skip-git-repo-check",
-                "--dangerously-bypass-approvals-and-sandbox",
+                "--sandbox", "workspace-write",
             ),
             accepts=(providers.OPENAI,),
             resume_mode="subcommand",
@@ -317,23 +310,20 @@ def argv(
     if spec.vendor == "agy":
         cmd += ["--input-format","stream-json","--output-format","stream-json",
                 "--sandbox","--disable-slash-commands"]
-    if spec.native and readonly:
+    if readonly:
         if spec.vendor == "pi":
             cmd += ["--no-extensions", "--no-mcp", "--tools", "read,grep,find,ls"]
         elif spec.vendor == "agy":
             cmd += ["--mode", "plan"]
-        elif spec.vendor == "claude":
-            cmd += ["--permission-mode", "plan"]
-        elif spec.vendor == "codex":
-            cmd += ["--sandbox", "read-only"]
-    elif readonly and spec.vendor == "codex":
-        # Codex's sandbox helper (read-only or workspace-write) is cancelled on this
-        # Windows host (ShellExecuteExW 1223), so the run cannot execute shell at all.
-        # Plan/review isolation is provided by the temporary worktree cwd; the prompt
-        # still instructs the worker not to write. Keep the normal headless flags.
-        pass
-    elif readonly and spec.vendor == "claude":
-        cmd[cmd.index("--permission-mode") + 1] = "plan"
+        elif spec.vendor in ("codex", "claude"):
+            flag, value = (("--sandbox", "read-only") if spec.vendor == "codex"
+                           else ("--permission-mode", "plan"))
+            if flag in cmd:
+                cmd[cmd.index(flag) + 1] = value
+            else:
+                cmd += [flag, value]
+        else:
+            raise ValueError(f"{spec.vendor} cannot enforce read-only execution")
     chosen = model_argument(spec, model or provider.model)
     if chosen:
         if spec.vendor == "codex":

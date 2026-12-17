@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from . import db, verify, lifecycle
+from . import config, db, verify, lifecycle
 from . import review as review_mod
 from .runner import RUNNER
 
@@ -48,8 +48,8 @@ def plan(cwd: Path, test_cmd: str = "") -> dict:
 def run_tdd(
     task_id: str,
     cwd: Path,
-    writer: str = "claude",
-    impl: str = "codex",
+    writer: str = "",
+    impl: str = "",
     test_cmd: str = "",
     retries: int = 2,
     dry_run: bool = False,
@@ -65,6 +65,8 @@ def run_tdd(
     if not detected:
         return {"ok": False, "stage": "detect", "error": f"no test runner detected in {cwd}"}
 
+    writer = writer or config.planner_route()
+    impl = impl or config.default_route()
     cmd = detected["cmd"]
     result = {
         "ok": False,

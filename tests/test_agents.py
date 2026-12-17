@@ -269,11 +269,13 @@ def test_worker_env_allowlist(monkeypatch):
 def test_readonly_argv(monkeypatch):
     monkeypatch.setattr(agents.shutil, "which", lambda _: None)
     codex = agents.argv(agents.SPECS["codex"], _provider(), readonly=True)
-    # Codex keeps its normal headless flags: the Windows sandbox helper is cancelled
-    # inside sodus worktrees, and the temporary cwd is the isolation boundary.
-    assert "--dangerously-bypass-approvals-and-sandbox" in codex
-    assert codex == agents.argv(agents.SPECS["codex"], _provider())
+    assert "--dangerously-bypass-approvals-and-sandbox" not in codex
+    assert codex[codex.index("--sandbox")+1] == "read-only"
+    normal = agents.argv(agents.SPECS["codex"], _provider())
+    assert normal[normal.index("--sandbox")+1] == "workspace-write"
     claude = agents.argv(agents.SPECS["claude"], _provider(), readonly=True)
     assert claude[claude.index("--permission-mode") + 1] == "plan"
     assert "bypassPermissions" not in claude
-    assert "bypassPermissions" in agents.argv(agents.SPECS["claude"], _provider())
+    regular = agents.argv(agents.SPECS["claude"], _provider())
+    assert regular[regular.index("--permission-mode")+1] == "dontAsk"
+    assert "bypassPermissions" not in regular

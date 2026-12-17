@@ -21,6 +21,7 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "HOME", tmp_path / "home")
     monkeypatch.setenv("SODUS_WORKSPACE", "ws-auto")
     (tmp_path / "home").mkdir()
+    config.config_path().write_text('{"routing":{"default":"claude"}}')
     return tmp_path
 
 

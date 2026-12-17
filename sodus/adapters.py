@@ -18,6 +18,7 @@ upgrade degrades to noise rather than silence.
 from __future__ import annotations
 
 import json
+import re
 
 
 def _load(line: str) -> dict | None:
@@ -154,7 +155,7 @@ def parse_codex(line: str) -> list[dict]:
             hit = min(total, max(0, int(reported.get("cached_input_tokens") or 0)))
             write = min(total - hit, max(0, int(reported.get("cache_write_input_tokens") or 0)))
             u.update(input_tokens=total-hit-write, cache_read=hit, cache_write=write)
-        return [{"type": "usage", **u}] if u else []
+        return [{"type": "usage", "terminal": True, **u}] if u else [{"type": "terminal"}]
     if t in ("item.started", "item.completed"):
         item = obj.get("item") or {}
         it = item.get("type")
@@ -164,7 +165,13 @@ def parse_codex(line: str) -> list[dict]:
         if it == "reasoning" and done:
             return [{"type": "thinking", "text": item.get("text", "")}]
         if it == "error":
-            return [{"type": "error", "message": item.get("message", "codex error")}]
+            message = item.get("message") or "codex error"
+            if done and isinstance(message, str) and re.fullmatch(
+                r"Model metadata for `[^`\r\n]+` not found\. Defaulting to fallback metadata; "
+                r"this can degrade performance and cause issues\.", message
+            ):
+                return [{"type": "run.warning", "message": message}]
+            return [{"type": "error", "message": message}]
         if it == "mcp_tool_call":
             if done:
                 return [{"type": "tool_result", "id": item.get("id"),

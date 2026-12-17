@@ -822,6 +822,11 @@ def _start_retry(run: dict, plan: dict, attempt: int, limit: int) -> dict:
     route = routes.resolve_for_run(route_name)
     provider = str(run.get("provider") or "")
     pin = provider if provider in route.providers else ""
+    from . import automation
+    if automation.settings() is not None or not all(
+        routes.background_allowed(name) for name in ((pin,) if pin else route.providers)
+    ):
+        raise ValueError("background retry denied; create a fresh authorized dispatch")
     model = str(run.get("model") or "") if pin else ""
     session = _session_id(run) if plan.get("mode") == "resume" else ""
     return runner.RUNNER.start(

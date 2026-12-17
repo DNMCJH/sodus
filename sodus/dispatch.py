@@ -78,7 +78,7 @@ def route_id(name: str) -> str | None:
         if not provider:
             return None
         data.append([provider.base_url, provider.protocol, provider.wire_api, provider.model,
-                     provider.key_secret, routes.billing_source(key),
+                     provider.key_secret, routes.billing_source(key), routes.usage_scope(key),
                      capabilities.home_id(capabilities.effective_home(spec,key))])
     return hashlib.sha256(json.dumps(data,sort_keys=True).encode()).hexdigest()
 
@@ -159,6 +159,7 @@ def preview(request: dict) -> dict:
                     reasons.append("budget")
             row = dict(route=name, agent=spec.name, harness=spec.vendor, provider=endpoint,
                        billing=source, included=routes.included(endpoint), model=sent, effort=effort,
+                       usage_scope=routes.usage_scope(endpoint), background_allowed=routes.background_allowed(endpoint),
                        profile=profile, home_id=capabilities.home_id(
                            capabilities.effective_home(spec, endpoint, profile)),
                        mode="native" if spec.native else "managed", reasons=reasons)

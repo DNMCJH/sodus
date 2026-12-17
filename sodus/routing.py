@@ -33,6 +33,10 @@ def decide(task: dict, requested: str, force_review: bool = False, skip_review: 
     """
     requested = (requested or "").strip() or config.default_route()
     auto = requested.lower() == "auto"
+    if auto and not config.role_defaults()["executor"][0]:
+        if preview:
+            return dict(route=None, fallback={"reason":"no_default_route"})
+        raise ValueError("no default route for automatic selection; run sodus setup")
     decision: dict = {
         "requested": requested,
         "chosen_by": "policy" if auto else "operator",
@@ -130,14 +134,17 @@ def decide(task: dict, requested: str, force_review: bool = False, skip_review: 
     return decision
 
 def protects_native_default():
-    return config.default_route().startswith("native-")
+    name = config.role_defaults()["executor"][0]
+    return not name or name.startswith("native-")
 
 
 def auto_authorized(name):
     """A personal subscription is not permission to use an unrelated managed account."""
+    route = routes.resolve(name)
+    if not route or not all(routes.background_allowed(p) for p in route.providers):
+        return False
     if not protects_native_default():
         return True
-    route = routes.resolve(name)
     policy = config.load_config().get("routing") or {}
     allowed = policy.get("allowed_providers") or []
     return bool(route and route.providers and all(
@@ -159,7 +166,7 @@ def ready_route(recommendation: dict) -> str:
         str(alt.get("route") or "")
         for alt in (recommendation.get("alternatives") or [])
     ]
-    candidates.append(config.default_route())
+    candidates.append(config.role_defaults()["executor"][0])
     candidates += list(table)
     seen: set[str] = set()
     for name in candidates:
