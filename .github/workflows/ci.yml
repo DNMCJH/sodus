@@ -6,19 +6,30 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   test:
-    # Windows is the target platform: process handling, ACLs and .cmd shims
-    # all behave differently here, so CI has to run where the product runs.
-    runs-on: windows-latest
+    name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
+        os: [windows-latest]
         python-version: ["3.11", "3.12", "3.13"]
+        include:
+          - os: ubuntu-latest
+            python-version: "3.13"
+          - os: macos-latest
+            python-version: "3.13"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -28,7 +39,10 @@ jobs:
           python -m pip install -e ".[dev]"
 
       - name: Tests
-        run: python -m pytest -q
+        env:
+          SODUS_HOME: ${{ runner.temp }}/sodus-tests
+          SODUS_OBSERVE_SYNC: "0"
+        run: python -m pytest -q --tb=short
 
       - name: CLI answers without a daemon
         shell: pwsh
@@ -47,23 +61,28 @@ jobs:
     if: github.event_name == 'workflow_dispatch'
     runs-on: windows-2025
     timeout-minutes: 12
-    permissions:
-      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
       - name: Build, install, connect, reinstall and uninstall
         id: installer
         shell: pwsh
         run: ./packaging/windows/verify.ps1
-      - name: Keep candidate assets for release review
-        uses: actions/upload-artifact@v4
+      - name: Keep standalone installer for release review
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: windows-x64-candidate
-          path: ${{ steps.installer.outputs.assets }}
+          archive: false
+          path: ${{ steps.installer.outputs.assets }}/*.exe
+          if-no-files-found: error
+          retention-days: 7
+      - name: Keep installer checksum
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          archive: false
+          path: ${{ steps.installer.outputs.assets }}/*.exe.sha256
           if-no-files-found: error
           retention-days: 7
