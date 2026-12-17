@@ -10,23 +10,75 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
 from .. import config
+from .. import daemon
 from ..daemon import write_state
 
-BASE = "http://127.0.0.1:4199"
+
+def _instance_port():
+    state = daemon.read_state()
+    port = state.get("port") if isinstance(state, dict) else None
+    return port if type(port) is int and 0 < port <= 65535 else daemon.DEFAULT_PORT
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+PORT = _instance_port()
+BASE = f"http://127.0.0.1:{PORT}"
+_LOCAL = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+_checked = None
+
+
+def _confirm_home():
+    """Do not send local credentials to another installation or an unrelated listener."""
+    global _checked
+    home = config.home_id()
+    if _checked and _checked[:2] == (BASE, home) and time.monotonic() - _checked[2] < 5:
+        return
+    endpoint = urllib.parse.urlsplit(BASE)
+    if endpoint.scheme != "http" or endpoint.hostname != "127.0.0.1" or not endpoint.port:
+        raise RuntimeError("Sodus requires a local service")
+    info = daemon.health_info(endpoint.port)
+    if not info or not isinstance(info, dict) or info.get("ok") is not True:
+        raise RuntimeError("daemon unreachable: no local Sodus service")
+    if info.get("home") != home:
+        raise RuntimeError("daemon uses a different state directory")
+    _checked = BASE, home, time.monotonic()
+
+
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
-def alive(port: int = 4199) -> bool:
+def local_scope(cwd=None):
+    """Scope a local lookup to this folder and its nearest repository, never a parent of that repo."""
+    if os.environ.get("SODUS_ROLE") == "worker" or os.environ.get("SODUS_DEPTH", "0") != "0":
+        return {}
+    from ..handoff import project_root
+    try:
+        folder = Path(cwd or Path.cwd()).expanduser().resolve(strict=True)
+        root = project_root(folder)
+        if (root == root.parent or root == Path.home().resolve() or folder.is_relative_to(config.HOME.resolve())):
+            return {}
+        return {"directory_root":str(root)}
+    except (OSError, RuntimeError, ValueError):
+        return {}
+
+
+def alive(port: int = PORT) -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.settimeout(0.3)
         return s.connect_ex(("127.0.0.1", port)) == 0
 
 
-def ensure_daemon(port: int = 4199) -> None:
+def ensure_daemon(port: int = PORT) -> None:
     """Start the daemon as its own process, never inside this one.
 
     An in-process daemon used to die with whichever CLI happened to start it:
@@ -80,6 +132,8 @@ def call(method: str, path: str, body: dict | None = None, retries: int = 2, *, 
         needs = [k for k in ("request_id", "continue_run", "dispatch", "queue", "handoff_run") if k in body]
         if path == "/tasks" and "project" in body:
             needs.append("project_context_v1")
+        if path == "/tasks" and "cwd" in body:
+            needs.append("task_origin")
         if needs:
             available = call("GET", "/health").get("capabilities", [])
             for capability in needs:
@@ -97,6 +151,9 @@ def call(method: str, path: str, body: dict | None = None, retries: int = 2, *, 
         os.environ.get("SODUS_ROLE")=="worker" or os.environ.get("SODUS_DEPTH","0")!="0"
     ):
         raise RuntimeError("recursion_denied")
+    protected = not (method == "GET" and path == "/health")
+    if protected:
+        _confirm_home()
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(
         BASE + path,
@@ -104,14 +161,14 @@ def call(method: str, path: str, body: dict | None = None, retries: int = 2, *, 
         method=method,
         headers={
             "Content-Type": "application/json",
-            "Authorization": f"Bearer {config.token()}",
+            **({"Authorization": f"Bearer {config.token()}"} if protected else {}),
             **(headers or {}),
         },
     )
     attempt = 0
     while True:
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
+            with _LOCAL.open(req, timeout=timeout) as r:
                 return json.loads(r.read().decode())
         except urllib.error.HTTPError as e:
             detail = e.read().decode(errors="replace")

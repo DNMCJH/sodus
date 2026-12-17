@@ -14,20 +14,24 @@ if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne
     (Get-Content -LiteralPath "$file.sha256" -Raw).Split(' ')[0]) { throw '校验失败' }
 ```
 
-## 先接入一个宿主
+## 先连接一个工具
 
-在开始菜单打开的 Sodus 窗口中运行以下命令。使用 DSH 时将 `codex` 改为 `dsh`。先看预览中的配置目录是否正确。已存在的配置在实际更新前会备份到同目录。
+从开始菜单打开 Sodus。在窗口中运行以下命令。示例用 Codex，使用 DSH 时把 `codex` 换成 `dsh`。
 
 ```powershell
-sodus --version
-sodus up
-sodus mcp install --host codex --dry-run
-sodus mcp install --host codex
-sodus mcp install --host codex --check
-sodus context --all
+sodus setup --host codex
 ```
 
-新开宿主会话，尝试查询已有项目的进度。如果没有项目，空结果正常。显示 configured 只表示配置项已存在。先确认新会话确实能读取服务版本，再按需要设置执行通道。能查询进度不代表有模型额度或已允许自动执行。
+核对将要修改的文件，再在同一条命令后加上 `--apply` 和窗口里显示的预览码。执行下面两条命令，检查连接并启动后台。
+
+```powershell
+sodus setup --host codex --check
+sodus up
+```
+
+这一步不需要模型密钥，不发送项目内容。已配置表示连接设置存在。请在项目文件夹中新开会话，让它记录一件待办，在另一个会话中问“上次要做什么？”。只连接一个工具即可完成这项验证。
+
+撤回连接时，运行 `sodus setup --undo`。确认后加 `--apply` 和本次撤销预览码。向导会恢复最近一次变更，用户后来手工改过的文件不会被覆盖。备份存放在本地 Sodus 数据目录。
 
 ## 升级和卸载
 

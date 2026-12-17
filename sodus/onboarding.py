@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 
 from . import agents, automation, config, routes
 
@@ -24,11 +25,7 @@ def connection_path(host, *, dsh_home=None, opencode_config=None):
     return config.json_mcp_path(host)
 
 
-def host_info(host):
-    if host not in config.HARNESS_VENDORS:
-        raise ValueError("unknown harness")
-    from .cli.commands import mcp
-
+def detected(host):
     if host == "dsh":
         cmd = agents._dsh_command()
         installed = bool(shutil.which(cmd[0]) and (cmd[1] == "headless" or Path(cmd[1]).is_file()))
@@ -36,6 +33,15 @@ def host_info(host):
         installed = bool(shutil.which(agents._native_command(host)[0]))
     else:
         installed = bool(shutil.which(host))
+    return installed
+
+
+def host_info(host):
+    if host not in config.HARNESS_VENDORS:
+        raise ValueError("unknown harness")
+    from .cli.commands import mcp
+
+    installed = detected(host)
     try:
         path = connection_path(host)
         if not path.is_file():
@@ -81,13 +87,167 @@ def inspect():
                 hosts=[host_info(name) for name in config.HARNESS_VENDORS])
 
 
+def _enable_work(settings, host, workspace, billing, included, background):
+    if not background or billing not in ("local","subscription","api","relay","credits"):
+        raise ValueError("choose billing and explicitly allow background use")
+    if (billing == "subscription") != included:
+        raise ValueError("confirm included subscription quota only for a subscription")
+    if not detected(host):
+        raise ValueError("the selected command line tool is missing")
+    if host in config.EXPLICIT_MODEL_VENDORS and not config.harness_model(host):
+        raise ValueError("select the exact model in harness settings first")
+    path = Path(workspace).expanduser().resolve(strict=True)
+    if not path.is_dir() or path == Path(path.anchor) or path == Path.home().resolve():
+        raise ValueError("select a specific project folder")
+    name = "native-" + host
+    grant = dict(level=2, roots=[str(path)], routes=[name], billing=[billing])
+    expected = dict(default=name, allowed_providers=[name], billing={name:billing},
+                    usage={name:"background"}, included_available=[name] if included else [])
+    previous = settings.get("automation")
+    if previous not in (None, {"level":1}, grant):
+        raise ValueError("preserve existing automation settings; edit the policy separately")
+    routing = settings.setdefault("routing",{})
+    if not isinstance(routing,dict) or any(key in routing and routing[key]!=v for key,v in expected.items()):
+        raise ValueError("existing routing settings would be replaced")
+    hosts = settings.setdefault("harnesses",{})
+    if not isinstance(hosts, dict):
+        raise ValueError("invalid host settings")
+    options = hosts.setdefault(host,{})
+    if not isinstance(options, dict) or options.get("native", True) is not True:
+        raise ValueError("native execution explicitly disabled")
+    options["native"] = True
+    routing.update(expected)
+    settings["automation"] = grant
+    stat = path.stat()
+    return [str(path), stat.st_dev, stat.st_ino]
+
+
+def configure(host, *, workspace=None, billing=None, included=False, background=False, apply=None):
+    """Connect one host. Changing dispatch requires a separate, scoped user choice."""
+    from . import setup_changes
+    from .cli.commands import mcp
+    setup_changes.guard()
+    if host not in config.HARNESS_VENDORS:
+        raise ValueError("unknown harness")
+    path = connection_path(host)
+    primary = config.config_path()
+    if path.resolve() == primary.resolve():
+        raise ValueError("host settings cannot point at Sodus settings")
+    try:
+        source = setup_changes.read(primary)
+        settings = json.loads(source.lstrip("\ufeff")) if source is not None else {}
+        if not isinstance(settings, dict):
+            raise ValueError
+        original = setup_changes.read(path)
+        raw = (original or "").lstrip("\ufeff")
+        state, merged = mcp._merge(host, raw.replace("\r\n","\n"), False)
+    except (ValueError, TypeError, OSError):
+        raise ValueError("settings are unreadable or unsafe; nothing changed") from None
+    if state not in ("configured","missing"):
+        raise ValueError("existing connection needs manual review; nothing changed")
+    if state == "configured":
+        merged = original
+    else:
+        if "\r\n" in raw:
+            merged = merged.replace("\n","\r\n")
+        if (original or "").startswith("\ufeff"):
+            merged = "\ufeff" + merged
+    binding = None
+    updated = source
+    if workspace is not None:
+        binding = _enable_work(settings, host, workspace, billing, included, background)
+        if source is None or settings != json.loads(source.lstrip("\ufeff")):
+            updated = json.dumps(settings, ensure_ascii=False, indent=2) + "\n"
+    elif billing or background or included:
+        raise ValueError("select a project folder before configuring dispatch")
+    elif source is None and state == "missing":
+        updated = json.dumps(dict(automation=dict(level=1)), indent=2) + "\n"
+    result = setup_changes.apply(host, [(primary,source,updated),(path,original,merged)], binding, apply)
+    return dict(**result, connection=state, workspace=binding[0] if binding else None,
+                billing=billing, path=str(path), limits_changed=updated!=source)
+
+
+def undo(*, apply=None):
+    from . import setup_changes
+    return setup_changes.undo(apply,connection_path)
+
+
+def check(host):
+    """Test the registered local bridge. Never execute a command supplied by a host file."""
+    from .cli.commands import mcp
+    info = host_info(host)
+    if info["connection"] != "configured":
+        return {**info, "bridge":False, "reason":CONNECTIONS[info["connection"]]}
+    requests = [{"jsonrpc":"2.0","id":i,"method":m,"params":{}}
+                for i,m in enumerate(["initialize","tools/list"],1)]
+    try:
+        proc = subprocess.run([mcp.COMMAND, *mcp.ARGS], cwd=Path(__file__).resolve().parents[1],
+                              input="".join(json.dumps(q)+"\n" for q in requests), capture_output=True,
+                              timeout=15, creationflags=config.NO_WINDOW, encoding="utf8")
+        hello, tools = [json.loads(s)["result"] for s in proc.stdout.splitlines()]
+        names = {item["name"] for item in tools["tools"]}
+        ok = (proc.returncode == 0 and hello["serverInfo"]["version"] == config.VERSION
+              and {"sodus_context", "sodus_work", "sodus_task_context"} <= names)
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+        ok = False
+    return {**info, "bridge":ok, "reason":"本机连接程序正常" if ok else "本机连接程序未响应或版本不一致"}
+
+
 def add(sub):
     parser = sub.add_parser("setup", help="inspect hosts without sending a model request")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--host", choices=config.HARNESS_VENDORS)
+    mode.add_argument("--undo", action="store_true", help="preview undo for the last connection")
+    parser.add_argument("--check", action="store_true", help="check the expected local bridge without a model request")
+    parser.add_argument("--workspace", help="enable background work in one project folder")
+    parser.add_argument("--billing", choices=("local","subscription","api","relay","credits"))
+    parser.add_argument("--included", action="store_true", help="subscription has included quota")
+    parser.add_argument("--background", action="store_true", help="account permits background use")
+    parser.add_argument("--apply", metavar="PREVIEW", help="apply the exact preview")
     parser.add_argument("--json", action="store_true")
     parser.set_defaults(func=run, needs_daemon=False, skip_setup=True)
 
 
 def run(args):
+    if args.check:
+        if not args.host or any([args.apply,args.billing,args.workspace,args.included,args.background]):
+            raise ValueError("--check requires just --host")
+        result = check(args.host)
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False))
+        else:
+            print(result["name"], result["reason"], "· 尚未验证宿主是否已加载、账号是否可用")
+        return int(not result["bridge"])
+    if args.undo or args.host:
+        if args.undo and any([args.workspace, args.billing, args.included, args.background]):
+            raise ValueError("cannot combine undo with connection options")
+        try:
+            result = undo(apply=args.apply) if args.undo else configure(
+                args.host, workspace=args.workspace, billing=args.billing, included=args.included,
+                background=args.background, apply=args.apply)
+        except OSError as exc:
+            raise ValueError("cannot access the selected settings or project folder") from exc
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        else:
+            print(LABELS[result["host"]])
+            if result.get("path"):
+                print("连接位置",result["path"])
+            if result.get("workspace"):
+                print("允许在此项目后台执行任务", result["workspace"])
+            elif result.get("limits_changed"):
+                print("仅查询进度和记录任务，暂不允许派工。")
+            elif not args.undo:
+                print("保留 Sodus 原有权限和执行设置。")
+            if result["action"] == "preview":
+                print("将更新", "、".join(result["changes"]) or "没有需要修改的文件")
+                if result["changes"] or args.undo:
+                    print("确认后在刚才的命令后加 --apply", result["token"])
+            else:
+                print("已还原" if args.undo else "配置已就绪。请在新会话中验证连接。")
+        return 0
+    if args.apply or args.workspace or args.billing or args.included or args.background:
+        raise ValueError("select one host first")
     view = inspect()
     if args.json:
         print(json.dumps(view, ensure_ascii=False, indent=2))
@@ -106,5 +266,6 @@ def run(args):
         for title, entry in zip(("制订计划", "执行任务", "复核结果"), roles):
             print(f"  {title}    {role_label(entry)}")
     print("本次只检查本机设置，未验证登录或调用模型。")
+    print("预览接入可运行 sodus setup --host codex，将 codex 换成要连接的工具。")
     print("查看技术详情可运行 sodus setup --json")
     return 0

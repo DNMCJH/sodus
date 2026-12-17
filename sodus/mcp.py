@@ -197,6 +197,9 @@ def _work(args: dict) -> dict:
     _no_extra(args)
     if not any(k in query for k in ("project", "task_id", "cwd")):
         query["cwd"] = str(Path.cwd().resolve())
+    if "cwd" in query and _local_directory(query["cwd"]).resolve() == Path.cwd().resolve():
+        query["cwd"] = str(Path.cwd().resolve())
+        query.update(client.local_scope())
     if "task_id" in query:
         query.setdefault("view", "all")
     data = _http("GET", "/work?" + urlencode(query))
@@ -229,6 +232,8 @@ def _task_create(args: dict) -> dict:
     fields = _request_fields(args)
     if "project" in args:
         fields["project"] = _string(args,"project")
+    else:
+        fields.update(cwd=str(Path.cwd().resolve()), **client.local_scope())
     _no_extra(args)
     task = _http("POST", "/tasks", {**fields, "goal": description, "acceptance": acceptance, "title": title})
     return {"task_id": task["id"], "description": task.get("goal", description), **task}
@@ -323,8 +328,8 @@ def _run_status(args: dict) -> dict:
 def _http(method, path, body=None, **kwargs):
     from . import daemon
     try:
-        if client.BASE == f"http://127.0.0.1:{daemon.DEFAULT_PORT}":
-            daemon.recover_for_mcp()
+        if client.BASE == f"http://127.0.0.1:{client.PORT}":
+            daemon.recover_for_mcp(port=client.PORT)
         if body is None:
             return client.call(method, path, **kwargs)
         return client.call(method, path, body, **kwargs)

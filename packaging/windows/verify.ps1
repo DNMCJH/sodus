@@ -29,6 +29,8 @@ try {
     & "$app/sodus-shell.cmd" | Out-Null
     if ($LASTEXITCODE) { throw 'Start menu command failed' }
 } finally { Pop-Location }
+& "$app/runtime/python.exe" -I -B -X utf8 "$PSScriptRoot/../../scripts/check_first_use.py" --cli $cli
+if ($LASTEXITCODE) { throw 'First user workflow failed in installer' }
 $version = & $cli --version
 if ($LASTEXITCODE -or $version -notmatch '^sodus ' -or $installer -notlike "*$($version.Split(' ')[1])*") { throw 'Version mismatch' }
 New-Item -ItemType Directory $env:CODEX_HOME | Out-Null

@@ -10,7 +10,9 @@
 
 从 [GitHub Releases](https://github.com/DNMCJH/sodus/releases) 选择有 `Sodus-<版本>-windows-x64-setup.exe` 和同名 `.sha256` 文件的版本。没有这些附件的旧版本尚未提供 Windows 安装程序。校验、首次连接和卸载见 [Windows 安装说明](docs/windows.md)。
 
-## 本地开发版 0.22.1.dev0
+## 本地开发版 0.23.0.dev0
+
+首次接入时，先在项目目录运行 `sodus setup --host codex`，确认预览后按提示连接。没有执行记录的新任务也能从创建目录找回。运行 `sodus work`，或在已经连接的工具里问“这个项目上次做到哪里？”。查看 [安装和接入说明](docs/windows.md)。
 
 先运行 `sodus setup`。它检查本机工具、连接配置和默认分工，不发起模型请求。新装环境没有预选中转、模型或规划者。你的工具可以先接入 Sodus 查询任务，需要委派时再选择通道。详见 [首次接入和权限](docs/cli.md#首次接入和权限)。
 
@@ -61,7 +63,7 @@ sodus up
 sodus context --all
 ```
 
-选择你正在使用的工具并预览接入，例如 `sodus mcp install --host codex --dry-run`。配置前核对目标文件，之后用 `--check` 复查。Sodus 使用本机独立进程，命令窗口退出后服务仍可运行。需要停止时先处理进行中的工作，再运行 `sodus down`。
+选择你正在使用的工具，预览接入后用 `sodus setup --host codex --check` 核对本机连接程序。Sodus 使用本机独立进程，命令窗口退出后服务仍可运行。需要停止时先处理进行中的工作，再运行 `sodus down`。
 
 重启时先核对所有者、仍存活的工作进程和目录锁。失联且确认退出的执行会保留已有文件。无法判断写入是否完成时停止重放。
 

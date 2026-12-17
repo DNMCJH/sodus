@@ -9,6 +9,7 @@ from contextlib import contextmanager
 import json
 import os
 import socket
+import time
 
 from . import config, db
 
@@ -104,6 +105,10 @@ def register(conn, rid, data):
         if reason:
             raise Full(f"capacity exhausted: {reason}; submit with queue=true to wait")
     now = db.now()
+    if waiting and "submitted_clock" in ticket:
+        # A monotonic clock cannot be carried across boots. Only persist elapsed work.
+        ticket = dict(ticket)
+        ticket["intake_s"] = time.monotonic() - ticket.pop("submitted_clock")
     conn.execute("INSERT INTO run_schedule(run_id,workspace_id,harness,provider,phase,"
                  "queued_at,admitted_at,ticket_json) VALUES (?,?,?,?,?,?,?,?)",
                  (rid,config.workspace_id(),vendor,provider,"preparing" if waiting else "active",
@@ -176,7 +181,10 @@ def claim():
             conn.execute("UPDATE run_schedule SET phase='active',admitted_at=? WHERE run_id=?",(now,rid))
             conn.execute("UPDATE run SET owner_pid=?,owner_host=?,started_at=? WHERE id=?",
                          (os.getpid(),socket.gethostname(),now,rid))
-            return rid, json.loads(row["ticket_json"])
+            ticket = json.loads(row["ticket_json"])
+            if "intake_s" in ticket:
+                ticket["submitted_clock"] = time.monotonic() - ticket["intake_s"] - (now - row["queued_at"])
+            return rid, ticket
     return None
 
 

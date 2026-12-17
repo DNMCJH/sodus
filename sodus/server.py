@@ -360,7 +360,7 @@ class Handler(BaseHTTPRequestHandler):
                 200,
                 {
                     "ok": True,
-                    "capabilities": ["request_id", "task_context_v1", "continue_run", "full_handoff", "harness_capabilities", "task_revisions", "assessments", "dispatch", "plan_schedule", "queue", "plan_review_route", "project_context_v1", "work_v1", "handoff_run"],
+                    "capabilities": ["request_id", "task_context_v1", "continue_run", "full_handoff", "harness_capabilities", "task_revisions", "assessments", "dispatch", "plan_schedule", "queue", "plan_review_route", "project_context_v1", "work_v1", "handoff_run", "task_origin"],
                     "version": config.VERSION,
                     "pid": os.getpid(),
                     "profile": config.active_profile(),
@@ -371,7 +371,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/work":
             from . import work
             try:
-                if qs.keys() - {"project","cwd","task_id","session","query","view","limit","offset"} or any(len(v) != 1 for v in qs.values()):
+                if qs.keys() - {"project","cwd","task_id","session","query","view","limit","offset","directory_root"} or any(len(v) != 1 for v in qs.values()):
                     raise ValueError("invalid work query")
                 params = {k: int(v[0]) if k in ("limit","offset") else v[0] for k,v in qs.items()}
                 data = work.read(**params)
@@ -738,7 +738,7 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/tasks", "/runs") and not isinstance(body, dict):
             return _json(self, 400, {"error": "object required"})
         if path == "/tasks":
-            if "request_id" in body or "project" in body:
+            if any(k in body for k in ("request_id", "project", "cwd", "directory_root")):
                 try:
                     task, created = db.create_task_once(body)
                 except db.RequestConflict as exc:
@@ -756,7 +756,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/runs":
             try:
-                reserved = {"submitted_at": time.time()}
+                reserved = {"submitted_clock": time.monotonic()}
                 if "request_id" in body:
                     rid, replay = db.reserve_run(body)
                     if replay:

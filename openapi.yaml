@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Sodus HTTP API
-  version: 0.22.1.dev0
+  version: 0.23.0.dev0
   summary: Sodus daemon 的 HTTP + SSE 接口
   description: '产品名 Sodus。
 
@@ -589,6 +589,7 @@ paths:
       parameters:
       - {name: project, in: query, schema: {type: string}}
       - {name: cwd, in: query, schema: {type: string}}
+      - {name: directory_root, in: query, schema: {type: string}, description: Exact directory index for unregistered work. No file access is granted.}
       - {name: task_id, in: query, schema: {type: string}}
       - {name: query, in: query, schema: {type: string}, description: Title substring or exact task or run ID}
       - {name: session, in: query, schema: {type: string}, description: Workspace-scoped session key returned by this endpoint}
@@ -1955,7 +1956,7 @@ components:
       properties:
         version:
           type: string
-          const: 0.22.1.dev0
+          const: 0.23.0.dev0
         workspace_id:
           type: string
         now:
@@ -2431,6 +2432,8 @@ components:
       type: object
       properties:
         project: {type: string, description: Registered project ID or unique project name for attribution}
+        cwd: {type: string, description: Absolute task origin when no project or session is supplied}
+        directory_root: {type: string, description: Nearest local repository root or the same directory}
         request_id: {type: string, minLength: 1, maxLength: 160}
         goal:
           type: string

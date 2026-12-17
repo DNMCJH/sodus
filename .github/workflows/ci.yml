@@ -42,7 +42,10 @@ jobs:
         env:
           SODUS_HOME: ${{ runner.temp }}/sodus-tests
           SODUS_OBSERVE_SYNC: "0"
-        run: python -m pytest -q --tb=short
+        run: python -m pytest -q --tb=short --durations=5
+
+      - name: New user connection, task recovery and undo
+        run: python -I -B -X utf8 scripts/check_first_use.py
 
       - name: CLI answers without a daemon
         shell: pwsh

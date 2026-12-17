@@ -254,7 +254,7 @@ def instance_lock(filename="daemon.lock"):
                 fcntl.flock(lock, fcntl.LOCK_UN)
 
 
-def recover_for_mcp() -> None:
+def recover_for_mcp(port: int = DEFAULT_PORT) -> None:
     """Opt in to restoring a daemon recorded before an unexpected shutdown.
 
     Check before the HTTP request. Replaying a failed write can duplicate work.
@@ -268,7 +268,7 @@ def recover_for_mcp() -> None:
         return
 
     def serving():
-        info = health_info(DEFAULT_PORT)
+        info = health_info(port)
         if not info:
             return False
         if info.get("home") != config.home_id():
@@ -278,7 +278,7 @@ def recover_for_mcp() -> None:
     if serving():
         return
     state = read_state()
-    if (not isinstance(state, dict) or state.get("port") != DEFAULT_PORT
+    if (not isinstance(state, dict) or state.get("port") != port
             or type(state.get("pid")) is not int or state["pid"] <= 0):
         return
     deadline = time.monotonic() + 20
@@ -287,7 +287,7 @@ def recover_for_mcp() -> None:
             with instance_lock("mcp-start.lock"):
                 if serving() or read_state() != state or alive(state["pid"]):
                     return
-                result = start(port=DEFAULT_PORT)
+                result = start(port=port)
                 if not result.get("ok") or not serving():
                     raise RuntimeError("daemon recovery failed; inspect sodus up")
                 return

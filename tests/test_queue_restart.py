@@ -17,6 +17,7 @@ def test_restart_after_owner_exit_rechecks_living_worker(tmp_path):
         with path.open("a") as f:
             f.write(str(os.getpid())+"\\n")
         if not Path("release").exists():
+            Path("started").write_text(str(time.monotonic()))
             deadline = time.monotonic()+35
             while not Path("release").exists() and time.monotonic()<deadline:
                 time.sleep(.03)
@@ -39,6 +40,10 @@ def test_restart_after_owner_exit_rechecks_living_worker(tmp_path):
         work=base/"sample"
         assert config.HOME == base/"state"
         config.ensure_dirs()
+        def trace(step):
+            with (base/"stages").open("a") as f:
+                print(step,round(time.monotonic(),2),file=f)
+        trace("owner_entered")
         agents.SPECS["stub"]=agents.AgentSpec("stub","claude",
             (sys.executable,str(base/"child.py")),(providers.ANTHROPIC,))
         def until(fn, seconds=14):
@@ -56,7 +61,11 @@ def test_restart_after_owner_exit_rechecks_living_worker(tmp_path):
             done = subprocess.run([sys.executable,"-B","-X","utf8","-c",setup+textwrap.dedent(snippet)],
                                   cwd=tmp_path, env=env, stdin=subprocess.DEVNULL, stdout=output,
                                   stderr=subprocess.STDOUT, timeout=40)
-        assert done.returncode == 0, log.read_text(encoding="utf8", errors="replace")[-1400:]
+        if done.returncode:
+            timeline = (tmp_path/"stages").read_text()
+            start = tmp_path/"sample"/"started"
+            raise AssertionError(f"worker start {start.read_text() if start.exists() else None}\\n{timeline}\\n"
+                                 + log.read_text(encoding="utf8", errors="replace")[-1400:])
     try:
         run("""
             work.mkdir()
@@ -66,17 +75,21 @@ def test_restart_after_owner_exit_rechecks_living_worker(tmp_path):
             tid=db.create_task("test")["id"]
             a=runner.RUNNER.start(tid,"stub",cwd=str(work),verify_run=False)["id"]
             until(lambda:(work/"launches").exists())
+            trace("first_launched")
             b=runner.RUNNER.start(tid,"stub",cwd=str(work),queue=True,verify_run=False)["id"]
             (base/"ids.json").write_text(json.dumps([a,b]))
+            trace("second_queued")
             os._exit(0)
         """)
         run("""
             a,b=json.loads((base/"ids.json").read_text())
             with server._QuietServer(("127.0.0.1",0),server.Handler) as http:
+                trace("restart_bound")
                 th=threading.Thread(target=server._serve_bound,args=(http,http.server_port,"127.0.0.1"),daemon=True)
                 th.start()
                 from sodus import daemon
                 until(lambda:daemon.health(http.server_port))
+                trace("restart_healthy")
                 assert db.write_holder(work)["run_id"]==a, (db.get_run(a)["status"],db.get_run(b)["status"])
                 assert db.get_run(b)["status"]=="queued"
                 assert len((work/"launches").read_text().splitlines())==1

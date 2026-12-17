@@ -300,7 +300,8 @@ def test_work_cli_shows_current_action_and_next_page(home, capsys):
     assert args.func(args) == 0
     output = capsys.readouterr().out
     assert f"sodus show {tid} --run-id {rid}" in output and "--offset 1" in output
-    assert "核对收尾" in output and "unverified" in output
+    assert "核对收尾" in output and "尚未通过自动验收" in output
+    assert "unverified" not in output and "accepted" not in output
     assert "private request" not in output
     assert search(project="a", limit=1, offset=1)["items"][0]["task_id"] != tid
 
@@ -318,3 +319,81 @@ def test_v12_migration_preserves_attribution_and_evidence(home, monkeypatch):
     assert search(project="a")["items"][0]["run_id"] == rid
     assert before == (db.get_task(tid), db.get_run(rid))
     assert task_context.read(tid)["filing"]["history"] == []
+
+
+def test_fresh_workspace_recovers_new_task_and_isolated_history(home, monkeypatch, capsys):
+    target=home/"temp"
+    (target/".git").mkdir()
+    (target/"sub").mkdir()
+    other=home/"other"/"temp"
+    other.mkdir(parents=True)
+    before=handoff.projects_registry_path().read_bytes()
+    monkeypatch.chdir(target)
+    params={"request_id":"fresh","title":"Ship cards","description":"never print this full user prompt"}
+    def create():
+        result=mcp.call_tool("sodus_task_create",params)
+        assert not result["isError"],result
+        return json.loads(result["content"][0]["text"])["task_id"]
+    tid=create()
+    assert create()==tid
+    assert db.get_session(db.get_task(tid)["session_id"])["workspace"]==str(target.resolve())
+    pair, rid=sample(home,"temp")
+    sample(home,"other/temp")
+    _, late=sample(home,"b",tid=pair)
+    monkeypatch.chdir(target/"sub")
+    for data in (search(),cli(capsys,"work","--json")):
+        assert data["project"] is None and data["match"]=="directory"
+        assert not any(k in str(data) for k in (str(target),"never print",late,"native-secret"))
+        by_id={it["task_id"]:it for it in data["items"]}
+        assert set(by_id)=={tid,pair}
+        assert by_id[tid]["delivery"]=="open" and by_id[tid]["attribution"]=="created_here"
+        assert by_id[pair]["run_id"]==rid and by_id[pair]["historical"]
+    assert not (target/"HANDOFF.md").exists() and handoff.projects_registry_path().read_bytes()==before
+    monkeypatch.chdir(other)
+    assert tid not in str(search()) and pair not in str(search())
+    monkeypatch.chdir(target/"sub")
+    (target/"sub"/".git").mkdir()
+    assert not search()["items"]
+    monkeypatch.chdir(target)
+    project_context.link(tid,"unassigned")
+    assert tid not in str(search())
+    assert rid in str(search())
+    monkeypatch.setenv("SODUS_ROLE","worker")
+    assert not search()["items"]
+
+
+def test_never_broaden_unregistered_access_from_remote_lookup(home,monkeypatch):
+    from sodus.cli import client
+    from urllib.parse import urlencode
+    tid,rid=sample(home,"temp")
+    monkeypatch.chdir(home/"a")
+    assert not search(cwd=str(home/"temp"))["items"]
+    data=client.call("GET","/work?"+urlencode({"cwd":str(home/"temp")}))
+    assert not data["items"] and tid not in str(data)
+    excluded = home / "no-grant"
+    excluded.mkdir()
+    (excluded / "HANDOFF.md").write_text("do not load")
+    before = set(handoff.known_roots())
+    assert excluded not in before
+    data = client.call("POST","/tasks", {"goal":"new","title":"Demo","cwd":str(excluded)})
+    reply = client.call("GET","/work?"+urlencode({"cwd":str(excluded),"directory_root":str(excluded)}))
+    assert reply["items"][0]["task_id"] == data["id"] and "do not load" not in str(reply)
+    assert set(handoff.known_roots()) == before
+    assert mcp.call_tool("sodus_handoff_show",{"cwd":str(excluded)})["isError"]
+    # An existing execution already belongs to the historical read scope.
+    assert home/"temp" in before
+    monkeypatch.chdir(home/"temp")
+    assert search()["items"][0]["run_id"]==rid
+    assert mcp.call_tool("sodus_work",{"directory_root":str(home)})["isError"]
+
+
+def test_new_task_follows_multiple_registered_roots_and_workspace_boundary(home,monkeypatch):
+    handoff.register_project(home/"a",name="a",extra_roots=[home/"temp"])
+    monkeypatch.chdir(home/"temp")
+    task=mcp.call_tool("sodus_task_create",{"title":"Only a title","description":"not the public label"})
+    tid=json.loads(task["content"][0]["text"])["task_id"]
+    assert search(project="a")["items"][0]["task_id"]==tid
+    assert not search(project="b")["items"]
+    assert not search(session="unknown")["items"]
+    monkeypatch.setenv("SODUS_WORKSPACE","different")
+    assert not search()["items"]

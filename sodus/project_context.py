@@ -175,12 +175,19 @@ def describe_link(tid, run):
                     (config.workspace_id(), tid, run.get("id")),
                 )
             }
-        item = {"id": run.get("id"), "task_id": tid, "cwd": run.get("cwd")}
+            original = None
+            if not run:
+                row = c.execute("SELECT s.workspace FROM task t JOIN session s ON s.id=t.session_id"
+                                " AND s.workspace_id=t.workspace_id WHERE t.id=? AND t.workspace_id=?"
+                                " AND EXISTS (SELECT 1 FROM event WHERE run_id=t.id AND type='task.origin')",
+                                (tid, config.workspace_id())).fetchone()
+                original = row[0] if row else None
+        item = {"id": run.get("id"), "task_id": tid, "cwd": run.get("cwd") or original}
         key, source = _attribution(item, links, catalog, {})
     except (ValueError, TypeError, OSError, RuntimeError):
         return dict(project=None, source="registry_unavailable", match="unassigned")
     if not run and source == "directory":
-        source = "no_run"
+        source = "created_here" if original else "no_run"
     return dict(
         project=_public(catalog[key]) if key in catalog else None,
         source=source,

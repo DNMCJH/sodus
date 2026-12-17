@@ -712,12 +712,18 @@ def create_task_once(body: dict) -> tuple[dict, bool]:
                 project=project_context.resolve(body["project"])
             goal = body.get("goal", "")
             session = body.get("session_id")
+            cwd, root = body.get("cwd"), body.get("directory_root")
+            if "cwd" in body and (not isinstance(cwd, str) or not os.path.isabs(cwd) or session or project):
+                raise ValueError("cwd must be absolute and cannot override a session or project")
+            if "directory_root" in body and (not cwd or not isinstance(root,str) or not os.path.isabs(root)
+                    or not Path(os.path.normpath(cwd)).is_relative_to(Path(os.path.normpath(root)))):
+                raise ValueError("directory_root must contain the task directory")
             if not session:
                 session = new_id("ses")
                 conn.execute(
                     "INSERT INTO session(id, workspace_id, workspace, title, created_at)"
                     " VALUES(?,?,?,?,?)",
-                    (session, config.workspace_id(), str(Path.cwd()), "", now()),
+                    (session, config.workspace_id(), cwd or str(Path.cwd()), "", now()),
                 )
             conn.execute(
                 "INSERT INTO task(id, workspace_id, session_id, title, goal, acceptance, created_at)"
@@ -725,6 +731,10 @@ def create_task_once(body: dict) -> tuple[dict, bool]:
                 (tid, config.workspace_id(), session, body.get("title") or goal[:60],
                  goal, body.get("acceptance", ""), now()),
             )
+            if cwd:
+                # Keep caller-provided origins separate from historical daemon working directories.
+                conn.execute("INSERT INTO event(run_id,seq,type,payload_json,ts) VALUES (?,1,'task.origin',?,?)",
+                             (tid, json.dumps(dict(root=root or cwd)), now()))
             if project:
                 conn.execute("INSERT INTO project_link(workspace_id,subject,target,created_at) VALUES(?,?,?,?)",
                              (config.workspace_id(),tid,project,now()))

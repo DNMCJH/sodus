@@ -256,7 +256,9 @@ def work_cmd(args) -> int:
         raise ValueError("choose an exact task or one project; filing requires an action")
     query = {k: getattr(args, k) for k in ("project", "session", "task_id", "query") if getattr(args, k)}
     if not args.task_id and not args.project and not args.unassigned:
+        from ..client import local_scope
         query["cwd"] = str(Path(args.cwd or Path.cwd()).expanduser().resolve())
+        query.update(local_scope(query["cwd"]))
     query.update(view=args.view or ("all" if args.task_id else "active"), limit=args.limit, offset=args.offset)
     if args.unassigned:
         from ... import work
@@ -272,28 +274,15 @@ def work_cmd(args) -> int:
     if not data["items"]:
         print("目录未唯一匹配，请用 sodus context --all 查看项目。" if not args.unassigned and data["match"] in ("unassigned", "shared")
               else "没有匹配的任务。可用 --view all 查看延期和归档记录。")
-    labels = {
-        "inspect_history": "仅供追溯，先核对任务最新进度", "review_closure": "核对收尾",
-        "archived": "已归档", "deferred": "已延期", "resume_deferred": "延期到期，核对下一步",
-        "inspect_run": "查看执行状态", "recheck_materials": "复查文件与检查结果",
-        "apply_revisions": "对照最新要求", "inspect_test_changes": "复核测试改动",
-        "inspect_checks": "查看失败的检查", "inspect_review": "核对审查意见",
-        "inspect_assessment": "核对外部判断", "inspect_requirements": "核对验收条件",
-    }
+    from ...work import describe
     for row in data["items"]:
-        assessment = row["assessment"]
-        verdict = ""
-        if assessment:
-            verdict = f" · {assessment['source']} {assessment['verdict']}" + ("" if assessment["current"] else "（已过期）")
-        print(_display(f"{row['task_id']}  {row['title']}  [{row['state']}] {row['delivery']}{verdict}"))
+        display = describe(row)
+        print(_display(f"{display['title']} · {display['state']}"))
         evidence = row["evidence"]
-        label = labels.get(row["next"], row["next"])
-        print(_display(f"  {row['runs']} 次执行 · {evidence['files']} 个文件 · {evidence['checks']} 项检查 · {label} {row['next_step']}"))
+        print(_display(f"  {row['runs']} 次执行 · {evidence['files']} 个文件 · {evidence['checks']} 项检查 · {display['next']}"))
         if row["state"] == "deferred":
             from datetime import datetime
             print("  延期至 " + datetime.fromtimestamp(row["due_at"]).astimezone().isoformat())
-        for item in row["sessions"]:
-            print(_display(f"  {item['harness']}  {item['key']}  {item['runs']} 次"))
         suffix = " --run-id " + row["run_id"] if row["run_id"] else ""
         print(f"  sodus show {row['task_id']}{suffix}")
     if data["next_offset"] is not None:
@@ -309,11 +298,14 @@ def link_project(args) -> int:
 
 
 def task(args) -> int:
+    from ..client import local_scope
+    origin = {"project":args.project} if getattr(args,"project",None) else dict(
+        cwd=str(Path.cwd().resolve()), **local_scope())
     t = call(
         "POST",
         "/tasks",
         {"goal": args.goal, "acceptance": args.accept, "title": args.title,
-         **({"project":args.project} if getattr(args,"project",None) else {}),
+         **origin,
          **({"request_id": args.request_id} if args.request_id else {})},
     )
     print(t["id"])

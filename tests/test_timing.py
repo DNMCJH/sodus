@@ -94,8 +94,22 @@ def test_gateway_can_still_settle_when_reachable(monkeypatch):
 
 
 @pytest.mark.parametrize("queued", [False, True])
-def test_measured_task_has_disjoint_phases_and_no_early_pass(job, monkeypatch, queued):
+@pytest.mark.parametrize("jump", [False, True])
+def test_measured_task_has_disjoint_phases_and_no_early_pass(job, monkeypatch, queued, jump):
     tid, root = job
+    if jump:
+        # Move only the system wall clock backwards while the actual child runs.
+        import time
+        import types
+        original = runner.Runner._pump
+        offset = [0]
+        def pump(*a, **kw):
+            offset[0] = -120
+            return original(*a, **kw)
+        clock = types.SimpleNamespace(**vars(time))
+        clock.time = lambda: time.time() + offset[0]
+        monkeypatch.setattr(runner, "time", clock)
+        monkeypatch.setattr(runner.Runner, "_pump", pump)
     worker = root / "worker.py"
     worker.write_text("import sys,json\nsys.stdin.read()\nprint(json.dumps(dict(type='result', result='OK')))\n")
     monkeypatch.setitem(agents.SPECS, "fixture", agents.AgentSpec(

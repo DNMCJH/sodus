@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from pathlib import Path
 from collections import Counter, defaultdict
 
 from . import config, db, project_context as projects, task_context
@@ -203,10 +204,39 @@ def _card(task, rows, ctx, historical, source, *, private=False):
     )
 
 
+def describe(item):
+    """User-facing labels. Keep durable IDs, evidence fields and verdicts in the structured result."""
+    action = {
+        "inspect_history": "这是历史记录，请先核对最新进度", "review_closure":"核对收尾",
+        "archived":"已归档", "deferred":"已延期", "resume_deferred":"延期已到，核对下一步",
+        "inspect_run":"查看执行情况", "recheck_materials":"复查文件与检查结果",
+        "apply_revisions":"对照最新要求", "inspect_test_changes":"复核测试改动",
+        "inspect_checks":"查看失败的检查", "inspect_review":"核对复核意见",
+        "inspect_assessment":"核对外部验收", "inspect_requirements":"核对验收条件",
+        "inspect_evidence":"查看验收依据",
+    }.get(item["next"], "查看任务详情")
+    status = {
+        "open":"未开始", "queued":"排队中", "running":"进行中", "stalled":"进度停滞",
+        "stale":"依据已变化", "failed":"未通过", "unverified":"尚未通过自动验收",
+        "verified":"自动验收通过", "needs_review":"需要复核",
+    }.get(item["delivery"], "需要核对")
+    last = item.get("assessment")
+    if last:
+        sources = {"manual":"人工", "external":"外部"}
+        results = {"accepted":"接受", "rejected":"拒绝", "inconclusive":"尚无结论"}
+        status += " · " + sources.get(last.get("source"),"") + "验收" + results.get(last.get("verdict"),"待核对")
+        if not last.get("current"):
+            status += "（已过期）"
+    if item["next_step"]:
+        action += " · " + item["next_step"]
+    return dict(title=item["title"] or "未命名任务", state=status, next=action)
+
+
 def read(
     *,
     project="",
     cwd="",
+    directory_root="",
     task_id="",
     session="",
     query="",
@@ -225,6 +255,11 @@ def read(
         raise ValueError("choose a project, cwd or exact task ID")
     if cwd and not os.path.isabs(cwd):
         raise ValueError("cwd must be absolute")
+    if directory_root:
+        root = Path(os.path.normpath(directory_root))
+        if (not cwd or not root.is_absolute() or root == root.parent
+                or not Path(os.path.normpath(cwd)).is_relative_to(root)):
+            raise ValueError("invalid directory scope")
     if view not in ("active", "archived", "deferred", "all"):
         raise ValueError("invalid work view")
     if type(limit) is not int or not 1 <= limit <= 50 or type(offset) is not int or offset < 0:
@@ -239,15 +274,23 @@ def read(
         items=[],
         next_offset=None,
     )
-    if not task_id and not unassigned and key not in catalog:
+    local = bool(directory_root and key == "unassigned" and not task_id and not unassigned)
+    if local:
+        # Exact index keys only. Never open a caller-supplied directory or scan its children.
+        locations = {root, Path(os.path.normpath(cwd))}
+        result["match"] = "directory"
+    elif not task_id and not unassigned and key not in catalog:
         return result
     ws = config.workspace_id()
     with db.connect() as c:
         c.execute("BEGIN")
         rows, links = projects._facts(0, float("inf"), connection=c, subject=task_id)
         tasks = c.execute(
-            "SELECT id,title,substr(goal,1,60) AS goal,revision,created_at FROM task"
-            " WHERE workspace_id=? AND (?='' OR id=?) ORDER BY created_at DESC,rowid DESC",
+            "SELECT t.id,t.title,substr(t.goal,1,60) AS goal,t.revision,t.created_at,"
+            " s.workspace AS origin,e.payload_json AS origin_info FROM task t"
+            " LEFT JOIN session s ON s.id=t.session_id AND s.workspace_id=t.workspace_id"
+            " LEFT JOIN event e ON e.run_id=t.id AND e.type='task.origin' AND e.seq=1"
+            " WHERE t.workspace_id=? AND (?='' OR t.id=?) ORDER BY t.created_at DESC,t.rowid DESC",
             (ws, task_id, task_id),
         ).fetchall()
         filed = {
@@ -258,11 +301,16 @@ def read(
         }
     query = query.casefold()
     groups, latest, cache, sources = defaultdict(list), {}, {}, {}
+    origins = {t["id"]: json.loads(t["origin_info"])["root"] for t in tasks
+               if t["origin_info"] and t["origin"]}
     for row in rows:
         tid = row["task_id"]
         latest[tid] = row["id"]
         owner, source = projects._attribution(row, links, catalog, cache)
         if not task_id and owner != key:
+            continue
+        if local and (source != "directory" or not row["cwd"]
+                      or Path(os.path.normpath(row["cwd"])) not in locations):
             continue
         if session and session != _session(row):
             continue
@@ -272,8 +320,19 @@ def read(
     for task in tasks:
         tid = task["id"]
         history = groups[tid]
-        if not history and (session or tid in latest or (not task_id and links.get(tid) != key)):
-            continue
+        if not history:
+            if session or tid in latest:
+                continue
+            if not task_id:
+                owner = links.get(tid)
+                if owner in (None, "auto") and tid in origins:
+                    owner = projects._match(catalog, task["origin"])
+                    if local and Path(os.path.normpath(origins[tid])) not in locations:
+                        continue
+                elif local:
+                    continue  # An explicit correction outranks the folder.
+                if owner != key:
+                    continue
         title = task["title"] or ""
         if (
             query
@@ -311,6 +370,7 @@ def read(
         ):
             raise ValueError("work changed during lookup; retry")
         result["items"].append(
-            _card(task, history, ctx, historical, sources.get(rid, "task"), private=unassigned)
+            _card(task, history, ctx, historical, sources.get(rid, ctx["project_link"]["source"]),
+                  private=unassigned)
         )
     return result

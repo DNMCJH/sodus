@@ -331,10 +331,10 @@ class Runner:
         reserved_id: str = "",
         dispatch_selection: dict | None = None,
         queue: bool = False,
-        submitted_at: float | None = None,
+        submitted_clock: float | None = None,
         handoff_run: str = "",
     ) -> dict:
-        submitted_at = time.time() if submitted_at is None else submitted_at
+        submitted_clock = time.monotonic() if submitted_clock is None else submitted_clock
         # A per-task budget already exists; nothing stopped ten tasks from each
         # staying inside theirs and adding up to a number nobody agreed to.
         # This refuses *new* runs only — killing a run that is mid-edit would
@@ -464,7 +464,7 @@ class Runner:
             from . import dispatch
             if not workdir.is_dir():
                 raise ValueError("queue requires an existing working directory")
-            ticket = dict(version=config.VERSION, submitted_at=submitted_at, route_id=dispatch.route_id(route.name), included=routes.included(ready[0]),
+            ticket = dict(version=config.VERSION, submitted_clock=submitted_clock, route_id=dispatch.route_id(route.name), included=routes.included(ready[0]),
                           handoff=include_handoff, memory=include_memory, session=session_id,
                           mode=session_mode, verify=verify_run, readonly=readonly,
                           allow_expensive=allow_expensive)
@@ -523,7 +523,7 @@ class Runner:
         thread = threading.Thread(
             target=self._execute,
             args=(run["id"], route, spec, task, workdir, secrets, profile_name,
-                  include_handoff, include_memory, session_id, session_mode, verify_run, proposal_ctx, readonly, submitted_at),
+                  include_handoff, include_memory, session_id, session_mode, verify_run, proposal_ctx, readonly, submitted_clock),
             daemon=True,
         )
         try:
@@ -611,7 +611,7 @@ class Runner:
         threading.Thread(target=self._execute, daemon=True, args=(
             rid, pinned, spec, task, cwd, secrets, run["profile"], ticket["handoff"],
             ticket["memory"], ticket["session"], ticket["mode"], ticket["verify"], None,
-            ticket["readonly"], ticket.get("submitted_at"))).start()
+            ticket["readonly"], ticket.get("submitted_clock"))).start()
 
     _decide_route = staticmethod(decide)
     _ready_route = staticmethod(ready_route)
@@ -678,7 +678,7 @@ class Runner:
         handoffs describe a state that never existed. Refusing is cheap;
         untangling is not.
         """
-        deadline = time.time() + max(0.0, wait)
+        deadline = time.monotonic() + max(0.0, wait)
         while True:
             try:
                 return db.create_run(
@@ -700,11 +700,11 @@ class Runner:
             except (db.Busy, scheduler.Full) as busy:
                 # create_run already cleared a lock whose run had finished, so
                 # anything left here has a live owner.
-                if time.time() >= deadline:
+                if time.monotonic() >= deadline:
                     if isinstance(busy, scheduler.Full):
                         raise
                     raise RuntimeError(str(busy)) from None
-                time.sleep(min(1.0, max(0, deadline - time.time())))
+                time.sleep(min(1.0, max(0, deadline - time.monotonic())))
 
     # ---- attempt loop --------------------------------------------------
 
@@ -725,12 +725,12 @@ class Runner:
         verify_run: bool,
         proposal_ctx: dict | None,
         readonly: bool = False,
-        submitted_at: float | None = None,
+        submitted_clock: float | None = None,
     ) -> None:
         try:
             self._execute_inner(
                 rid, route, spec, task, workdir, secrets, profile_name,
-                include_handoff, include_memory, session_id, session_mode, verify_run, proposal_ctx, readonly, submitted_at,
+                include_handoff, include_memory, session_id, session_mode, verify_run, proposal_ctx, readonly, submitted_clock,
             )
         except Exception as exc:  # never leave a run stuck in "running"
             import traceback
@@ -754,7 +754,7 @@ class Runner:
         verify_run: bool,
         proposal_ctx: dict | None,
         readonly: bool = False,
-        submitted_at: float | None = None,
+        submitted_clock: float | None = None,
     ) -> None:
         run_dir = config.HOME / "runs" / rid
         run_dir.mkdir(parents=True, exist_ok=True)
@@ -895,7 +895,7 @@ class Runner:
         scheduler.release(rid)
         self._finalize(
             rid, route, spec, task, workdir, run_dir, attempts, chosen,
-            first_started or time.time(), session_id, verify_run, proposal_ctx, submitted_at,
+            first_started or time.time(), session_id, verify_run, proposal_ctx, submitted_clock,
         )
 
     @staticmethod
@@ -1096,7 +1096,7 @@ class Runner:
 
             threading.Thread(target=reader, daemon=True).start()
             exited_at: float | None = None
-            last_activity = time.time()
+            last_activity = time.monotonic()
             while True:
                 try:
                     line = incoming.get(timeout=0.5)
@@ -1104,12 +1104,12 @@ class Runner:
                     # A child can hold the stdout pipe open after the CLI exits;
                     # do not wait on EOF forever.
                     if proc.poll() is not None:
-                        exited_at = exited_at or time.time()
-                        if time.time() - exited_at > 2.0:
+                        exited_at = exited_at or time.monotonic()
+                        if time.monotonic() - exited_at > 2.0:
                             break
                     # A live child that stops writing is hung on something
                     # (API stall, dead MCP server). No output is not progress.
-                    elif time.time() - last_activity > IDLE_TIMEOUT:
+                    elif time.monotonic() - last_activity > IDLE_TIMEOUT:
                         attempt["error"] = f"no output for {int(IDLE_TIMEOUT)}s, killed"
                         attempt["errors"].append(attempt["error"])
                         self._emit(rid, "run.failed", {"error": attempt["error"]})
@@ -1118,7 +1118,7 @@ class Runner:
                     continue
                 if line is None:
                     break
-                last_activity = time.time()
+                last_activity = time.monotonic()
                 if not attempt["output_lines"] and "launch_clock" in attempt:
                     attempt["first_line_s"] = time.monotonic() - attempt["launch_clock"]
                 attempt["output_lines"] += 1
@@ -1338,7 +1338,7 @@ class Runner:
         session_id: str,
         verify_after: bool = True,
         proposal_ctx: dict | None = None,
-        submitted_at: float | None = None,
+        submitted_clock: float | None = None,
     ) -> None:
         final_text = chosen["texts"][-1] if chosen["texts"] else ""
         (run_dir / "final.md").write_text(final_text, encoding="utf-8")
@@ -1435,7 +1435,7 @@ class Runner:
         from .telemetry import run_timing
         schedule = scheduler.get(rid)
         ended_at = time.time()
-        usage["timing"] = run_timing(submitted_at, ended_at, schedule, attempts, verify_s, review_s)
+        usage["timing"] = run_timing(submitted_clock, time.monotonic(), schedule, attempts, verify_s, review_s)
         db.update_run(
             rid,
             status=status,

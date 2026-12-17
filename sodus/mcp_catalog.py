@@ -96,7 +96,7 @@ _DISPATCH = {
 TOOLS: list[dict] = [
     {
         "name": "sodus_work",
-        "description": "按项目、标题、会话键或任务 ID 找回工作与证据入口。只读，historical 是旧执行，不按旧进度派工。",
+        "description": "按项目、标题、会话键或任务 ID 找回工作与证据入口。未登记时省略路径可用当前目录找回。只读，historical 是旧执行，不按旧进度派工。",
         "annotations": {"readOnlyHint": True},
         "inputSchema": _schema({
             "project": {"type":"string"}, "cwd":{"type":"string"}, "task_id":{"type":"string"},
