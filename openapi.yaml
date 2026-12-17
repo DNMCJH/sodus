@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Sodus HTTP API
-  version: 0.19.0.dev0
+  version: 0.20.0.dev2
   summary: Sodus daemon 的 HTTP + SSE 接口
   description: '产品名 Sodus。
 
@@ -591,6 +591,10 @@ paths:
       operationId: getProjectContext
       summary: Read active roles, registered project attribution, handoff advice and evidence gaps
       parameters:
+      - name: X-Sodus-Tool-Catalog
+        in: header
+        description: Bridge input digest. On a mismatch runtime.input_schemas is returned for local comparison. Without this header older bridges get a compact runtime.compatibility hint.
+        schema: {type: string}
       - {name: project, in: query, schema: {type: string}, description: ID or unique registered name}
       - {name: cwd, in: query, schema: {type: string}, description: Absolute working directory to match}
       - {name: all, in: query, schema: {type: boolean}, description: Return aggregate coverage across registered projects}
@@ -637,6 +641,14 @@ paths:
                 required: [capability_version, routes]
                 properties:
                   capability_version: {const: 1}
+                  sodus:
+                    type: object
+                    description: Advertised by the responding instance. Does not prove the host has loaded the tools.
+                    required: [version, tool_catalog, fallbacks]
+                    properties:
+                      version: {type: string}
+                      tool_catalog: {type: string}
+                      fallbacks: {type: object, additionalProperties: {type: string}}
                   observed: {type: object}
                   routes: {type: array, items: {type: object}}
         '400':
@@ -960,21 +972,33 @@ paths:
       tags:
       - runs
       operationId: getRun
-      summary: 按 id 取 run
-      description: run 不存在时返回 `200 {}`（不是 404）。
+      summary: Read a run or wait for terminal state or new progress
+      description: With both wait_ms and after, return a progress page instead of full run details.
       parameters:
       - $ref: '#/components/parameters/RunId'
+      - {name: wait_ms, in: query, schema: {type: integer, minimum: 0, maximum: 10000}}
+      - {name: after, in: query, schema: {type: integer, minimum: 0, maximum: 9223372036854775807}}
       responses:
         '200':
-          description: run 记录；不存在时为空对象
+          description: Run detail or up to 500 events strictly after the cursor
           content:
             application/json:
               schema:
                 oneOf:
                 - $ref: '#/components/schemas/Run'
-                - $ref: '#/components/schemas/EmptyObject'
+                - type: object
+                  required: [id, status, events, more]
+                  properties:
+                    id: {type: string}
+                    status: {type: string}
+                    events: {type: array, maxItems: 500, items: {$ref: '#/components/schemas/Event'}}
+                    more: {type: boolean}
+        '400':
+          description: Invalid wait or cursor
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Unknown run for this workspace
         '500':
           $ref: '#/components/responses/InternalError'
   /runs/{id}/events:
@@ -1904,7 +1928,7 @@ components:
       properties:
         version:
           type: string
-          const: 0.19.0.dev0
+          const: 0.20.0.dev2
         workspace_id:
           type: string
         now:
@@ -2337,6 +2361,19 @@ components:
           description: JSON 编码的预算；目前没有写入方
         created_at:
           type: number
+    RunTiming:
+      type: [object, 'null']
+      description: One run from submission to terminal timestamp. Null when unavailable. Never add nested review time twice.
+      required: [total_s, queue_s, harness_s, meter_s, verify_s, review_s, other_s, control_pct]
+      properties:
+        total_s: {type: number, exclusiveMinimum: 0}
+        queue_s: {type: number, minimum: 0}
+        harness_s: {type: number, minimum: 0, description: All worker processes including overlapping output handling}
+        meter_s: {type: number, minimum: 0, description: Meter probes and receipt processing}
+        verify_s: {type: number, minimum: 0}
+        review_s: {type: number, minimum: 0, description: Blocking reviews}
+        other_s: {type: number, minimum: 0, description: Residual including setup and finalization}
+        control_pct: {type: number, minimum: 0, description: 100 times (other_s + meter_s) divided by total_s}
     TaskContext:
       type: object
       required: [context_version, task_id, task, run, delivery, checks, artifacts, reviews, next_actions]
@@ -2344,6 +2381,7 @@ components:
         context_version: {const: 1}
         project_link: {type: object, description: Effective project attribution and its source}
         scheduling: {type: object}
+        timing: {$ref: '#/components/schemas/RunTiming'}
         dispatch: {type: object}
         revisions: {type: array, items: {type: object}}
         assessment_subject: {type: [string, 'null']}
@@ -2402,6 +2440,8 @@ components:
         mcp:
           type: object
           description: Compatibility status payload for MCP clients (GET run detail).
+          properties:
+            timing: {$ref: '#/components/schemas/RunTiming'}
         id:
           type: string
         workspace_id:

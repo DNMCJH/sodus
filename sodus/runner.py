@@ -322,6 +322,7 @@ class Runner:
 
     # ---- entry point ---------------------------------------------------
 
+    @db.connection_scope()
     def start(
         self,
         task_id: str,
@@ -349,7 +350,9 @@ class Runner:
         reserved_id: str = "",
         dispatch_selection: dict | None = None,
         queue: bool = False,
+        submitted_at: float | None = None,
     ) -> dict:
+        submitted_at = time.time() if submitted_at is None else submitted_at
         # A per-task budget already exists; nothing stopped ten tasks from each
         # staying inside theirs and adding up to a number nobody agreed to.
         # This refuses *new* runs only — killing a run that is mid-edit would
@@ -461,7 +464,7 @@ class Runner:
             from . import dispatch
             if not workdir.is_dir():
                 raise ValueError("queue requires an existing working directory")
-            ticket = dict(version=config.VERSION, route_id=dispatch.route_id(route.name), included=routes.included(ready[0]),
+            ticket = dict(version=config.VERSION, submitted_at=submitted_at, route_id=dispatch.route_id(route.name), included=routes.included(ready[0]),
                           handoff=include_handoff, memory=include_memory, session=session_id,
                           mode=session_mode, verify=verify_run, readonly=readonly,
                           allow_expensive=allow_expensive)
@@ -516,7 +519,7 @@ class Runner:
         thread = threading.Thread(
             target=self._execute,
             args=(run["id"], route, spec, task, workdir, secrets, profile_name,
-                  include_handoff, include_memory, session_id, session_mode, verify_run, proposal_ctx, readonly),
+                  include_handoff, include_memory, session_id, session_mode, verify_run, proposal_ctx, readonly, submitted_at),
             daemon=True,
         )
         try:
@@ -596,7 +599,7 @@ class Runner:
         threading.Thread(target=self._execute, daemon=True, args=(
             rid, pinned, spec, task, cwd, secrets, run["profile"], ticket["handoff"],
             ticket["memory"], ticket["session"], ticket["mode"], ticket["verify"], None,
-            ticket["readonly"])).start()
+            ticket["readonly"], ticket.get("submitted_at"))).start()
 
     def _decide_route(self, task: dict, requested: str, force_review: bool = False, skip_review: bool = False, *, clarify_first: bool = False) -> dict:
         """Pick the route to run, and remember who picked it.
@@ -824,10 +827,11 @@ class Runner:
                     if isinstance(busy, scheduler.Full):
                         raise
                     raise RuntimeError(str(busy)) from None
-                time.sleep(1.0)
+                time.sleep(min(1.0, max(0, deadline - time.time())))
 
     # ---- attempt loop --------------------------------------------------
 
+    @db.connection_scope()
     def _execute(
         self,
         rid: str,
@@ -844,11 +848,12 @@ class Runner:
         verify_run: bool,
         proposal_ctx: dict | None,
         readonly: bool = False,
+        submitted_at: float | None = None,
     ) -> None:
         try:
             self._execute_inner(
                 rid, route, spec, task, workdir, secrets, profile_name,
-                include_handoff, include_memory, session_id, session_mode, verify_run, proposal_ctx, readonly,
+                include_handoff, include_memory, session_id, session_mode, verify_run, proposal_ctx, readonly, submitted_at,
             )
         except Exception as exc:  # never leave a run stuck in "running"
             import traceback
@@ -872,6 +877,7 @@ class Runner:
         verify_run: bool,
         proposal_ctx: dict | None,
         readonly: bool = False,
+        submitted_at: float | None = None,
     ) -> None:
         run_dir = config.HOME / "runs" / rid
         run_dir.mkdir(parents=True, exist_ok=True)
@@ -1004,7 +1010,7 @@ class Runner:
         scheduler.release(rid)
         self._finalize(
             rid, route, spec, task, workdir, run_dir, attempts, chosen,
-            first_started or time.time(), session_id, verify_run, proposal_ctx,
+            first_started or time.time(), session_id, verify_run, proposal_ctx, submitted_at,
         )
 
     @staticmethod
@@ -1097,9 +1103,13 @@ class Runner:
             except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
                 attempt.update(error=str(exc), errors=[str(exc)], ended_at=time.time())
                 return attempt
+        metering = time.monotonic()
         before = meter.read(provider, secrets)
+        attempt["meter_s"] = time.monotonic() - metering
         raw_path = config.HOME / "runs" / rid / f"raw-{index + 1}.jsonl"
         creation = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW
+        launched = time.monotonic()
+        attempt["launch_clock"] = launched
         try:
             proc = subprocess.Popen(
                 argv,
@@ -1138,6 +1148,7 @@ class Runner:
         except subprocess.TimeoutExpired:
             self._kill_tree(proc)
             code = proc.wait(timeout=5)
+        attempt["harness_s"] = time.monotonic() - launched
         with self.lock:
             self.procs.pop(rid, None)
             if rid in self._cancelled:
@@ -1164,7 +1175,9 @@ class Runner:
         if not attempt["ok"] and not attempt["error"]:
             attempt["error"] = f"exit code {code}"
             attempt["errors"].append(attempt["error"])
+        metering = time.monotonic()
         self._price(attempt, spec, provider, secrets, before)
+        attempt["meter_s"] += time.monotonic() - metering
         return attempt
 
     def _pump(
@@ -1213,6 +1226,8 @@ class Runner:
                 if line is None:
                     break
                 last_activity = time.time()
+                if not attempt["output_lines"] and "launch_clock" in attempt:
+                    attempt["first_line_s"] = time.monotonic() - attempt["launch_clock"]
                 attempt["output_lines"] += 1
                 raw.write(line if line.endswith("\n") else line + "\n")
                 raw.flush()
@@ -1425,6 +1440,7 @@ class Runner:
         session_id: str,
         verify_after: bool = True,
         proposal_ctx: dict | None = None,
+        submitted_at: float | None = None,
     ) -> None:
         final_text = chosen["texts"][-1] if chosen["texts"] else ""
         (run_dir / "final.md").write_text(final_text, encoding="utf-8")
@@ -1451,6 +1467,9 @@ class Runner:
                 "harness_version": a.get("harness_version"),
                 "started_at": a.get("started_at"),
                 "ended_at": a.get("ended_at"),
+                "harness_s": a.get("harness_s"),
+                "first_line_s": a.get("first_line_s"),
+                "meter_s": a.get("meter_s"),
                 "status": "ok" if a["ok"] else "failed",
                 "tool_calls": a["tool_calls"],
                 "used_tools": a.get("used_tools", []),
@@ -1479,8 +1498,11 @@ class Runner:
 
         handoff_path = run_dir / "handoff.md"
         verify_mark = db.verify_states([rid]).get(rid, "none")
+        verify_s = review_s = 0.0
         if verify_mark == "none" and verify_after and files:
+            mark = time.monotonic()
             verify_mark = self._auto_verify(rid, task["id"], workdir)
+            verify_s = time.monotonic() - mark
 
         plan = self._plans.get(rid)
         blocking_review = bool(
@@ -1490,7 +1512,9 @@ class Runner:
             # The reviewer needs the directory lock after the executor is done.
             # Keep the parent run non-terminal until the gate has a real result.
             db.release_write(rid)
+            mark = time.monotonic()
             gate = self._auto_review(rid, task, workdir, verify_mark, artifacts)
+            review_s = time.monotonic() - mark
             if gate.get("blocked"):
                 status = "failed"
                 err = gate["error"]
@@ -1508,10 +1532,14 @@ class Runner:
             # Free the directory before the status write: `wait()` returning
             # a terminal state means the caller can start the next run here.
             db.release_write(rid)
+        from .telemetry import run_timing
+        schedule = scheduler.get(rid)
+        ended_at = time.time()
+        usage["timing"] = run_timing(submitted_at, ended_at, schedule, attempts, verify_s, review_s)
         db.update_run(
             rid,
             status=status,
-            ended_at=time.time(),
+            ended_at=ended_at,
             usage_json=json.dumps(usage),
             session_ref_json=json.dumps(chosen["session_ref"]),
             error=err or None,
@@ -1753,8 +1781,7 @@ class Runner:
 
     def _emit(self, rid: str, etype: str, payload: dict) -> None:
         try:
-            seq = db.next_seq(rid)
-            ev = db.append_event(rid, seq, etype, payload)
+            ev = db.append_event(rid, None, etype, payload)
             BUS.publish({"run_id": rid, **{k: ev[k] for k in ("seq", "type", "payload", "ts")}})
         except Exception:
             pass
@@ -1817,15 +1844,34 @@ class Runner:
         self._kill_tree(proc)
         return True
 
-    def wait(self, rid: str, timeout: int = 1800, poll: float = 1.0) -> dict:
-        """Block until the run leaves queued/running, or the timeout fires."""
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            run = db.get_run(rid)
-            if run.get("status") in ("completed", "failed"):
-                return run
-            time.sleep(poll)
-        return db.get_run(rid)
+    def wait_for_change(self, rid, timeout, *, after=None, poll=1.0):
+        """Subscribe before the DB read. Notifications wake us; persisted facts decide."""
+        deadline = time.monotonic() + max(0, timeout)
+        changes = BUS.subscribe()
+        try:
+            while True:
+                run = db.get_run(rid)
+                events = db.events_after(rid, after, limit=501) if run and after is not None else []
+                if not run or run["status"] not in ("queued", "running") or events:
+                    return run, events
+                if time.monotonic() >= deadline:
+                    return run, events
+                # A dropped signal or a worker in another process cannot block the caller.
+                check = min(deadline, time.monotonic() + max(0.01, poll))
+                while time.monotonic() < check:
+                    try:
+                        event = changes.get(timeout=max(0, check - time.monotonic()))
+                    except queue.Empty:
+                        break
+                    if event.get("run_id") != rid:
+                        continue
+                    if after is not None or event.get("type") in ("run.completed", "run.failed"):
+                        break
+        finally:
+            BUS.unsubscribe(changes)
+
+    def wait(self, rid: str, timeout: float = 1800, poll: float = 1.0) -> dict:
+        return self.wait_for_change(rid, timeout, poll=poll)[0]
 
     def salvage(self, run: dict) -> list[str]:
         """Record files the worker wrote before its owner died.

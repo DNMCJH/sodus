@@ -10,6 +10,7 @@ import sqlite3
 import tomllib
 
 from . import agents, config, profiles, routes
+from .mcp_catalog import FALLBACKS, TOOLS, catalog_digest
 
 _PACKAGES = {"dsh": "@deepseek-ai/dsh", "codex": "@openai/codex",
              "claude": "@anthropic-ai/claude-code", "opencode": "opencode-ai",
@@ -153,10 +154,13 @@ def _observed(run_id: str) -> dict:
 
 
 def describe(route_name: str = "", run_id: str = "") -> dict:
+    # Existing clients already understand /capabilities, even before sodus_context.
+    advertised = dict(version=config.VERSION, tool_catalog=catalog_digest(TOOLS),
+                      fallbacks=dict(FALLBACKS))
     if run_id:
         if route_name:
             raise ValueError("choose either route or run_id")
-        return {"capability_version": 1, "routes": [], "observed": _observed(run_id)}
+        return {"capability_version": 1, "sodus": advertised, "routes": [], "observed": _observed(run_id)}
     names = [route_name] if route_name else list(routes.load()) + [
         "native-" + vendor for vendor in config.native_vendors()
     ]
@@ -181,4 +185,4 @@ def describe(route_name: str = "", run_id: str = "") -> dict:
                               effort=spec.supports_effort, input_kinds=list(spec.input_kinds)),
             observed=None,
         ))
-    return {"capability_version": 1, "routes": result}
+    return {"capability_version": 1, "sodus": advertised, "routes": result}

@@ -448,8 +448,13 @@ def _file_lock(path: Path):
     while True:
         try:
             fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_RDWR)
-            os.write(fd, f'{os.getpid()}:{time.time()}\n'.encode('utf-8'))
             break
+        except PermissionError:
+            # Windows can report EACCES while a previous handle is pending deletion.
+            # Only retry creation. Never remove the contended lock on this path.
+            if os.name != "nt" or time.monotonic() >= deadline or lock_path.is_dir():
+                raise
+            time.sleep(0.02)
         except FileExistsError:
             try:
                 age = time.time() - lock_path.stat().st_mtime
@@ -462,6 +467,7 @@ def _file_lock(path: Path):
                 raise TimeoutError(f'handoff file locked: {lock_path}')
             time.sleep(0.02)
     try:
+        os.write(fd, f'{os.getpid()}:{time.time()}\n'.encode('utf-8'))
         yield
     finally:
         if fd is not None:

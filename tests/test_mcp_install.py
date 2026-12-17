@@ -171,3 +171,87 @@ def test_mcp_command_hides_console_window_on_windows():
     if os.name != "nt":
         return
     assert Path(mcp.COMMAND).name.lower() == "pythonw.exe"
+
+
+@pytest.mark.parametrize("host,relative,text", [
+    ("codex", ".codex/config.toml", '[mcp_servers.sodus]\nenabled=false\ncommand=' +
+     json.dumps(mcp.COMMAND) + '\nargs=["-m","sodus","mcp"]\n'),
+    ("opencode", ".config/opencode/opencode.json",
+     '{"mcp":{"sodus":{"enabled":false,"type":"local","command":["custom"]}}}'),
+])
+def test_disabled_entry_stays_disabled_even_on_install(home, host, relative, text, capsys):
+    path = home / relative
+    path.parent.mkdir(parents=True)
+    path.write_bytes(text.encode())
+    for flags in [("--check",), ("--dry-run",), ()]:
+        assert run(host, *flags) == 1
+        assert "disabled" in capsys.readouterr().out
+        assert path.read_bytes() == text.encode()
+        assert not list(path.parent.glob("*.bak-*"))
+    assert run(host, "--uninstall") == 0
+
+
+def test_codex_upgrade_only_edits_launch_fields_of_parent_table(home):
+    import tomllib
+    path = home / ".codex/config.toml"
+    path.parent.mkdir()
+    text = ('[mcp_servers.sodus]\ncommand="legacy"\nstartup_timeout_sec=45\n'
+            '[mcp_servers.sodus.env]\nSETTING="keep"\ncommand="unchanged"\n'
+            '[mcp_servers.peer]\ncommand="peer"\n')
+    path.write_text(text, encoding="utf8")
+    assert run("codex") == 0
+    after = tomllib.loads(path.read_text(encoding="utf8"))
+    expected = tomllib.loads(text)
+    expected["mcp_servers"]["sodus"].update(command=mcp.COMMAND, args=mcp.ARGS)
+    assert after == expected
+    assert run("codex", "--check") == 0
+    assert run("codex", "--uninstall") == 0
+    assert tomllib.loads(path.read_text(encoding="utf8")) == {"mcp_servers": {"peer": {"command": "peer"}}}
+
+
+def test_configured_multiline_codex_table_is_a_noop(home):
+    path = home / ".codex/config.toml"
+    path.parent.mkdir()
+    original = ('[mcp_servers.sodus]\n  command = ' + json.dumps(mcp.COMMAND)
+                + '\n  args = [\n    "-m", "sodus", "mcp",\n  ]\n').encode()
+    path.write_bytes(original)
+    assert run("codex", "--check") == 0
+    assert run("codex") == 0
+    assert path.read_bytes() == original and not list(path.parent.glob("*.bak-*"))
+
+
+@pytest.mark.parametrize("host,relative,text", [
+    ("codex", ".codex/config.toml", '[mcp_servers.sodus]\nurl="https://example.invalid/private"\n'),
+    ("claude", ".claude.json", '{"mcpServers":{"sodus":{"type":"http","url":"https://example.invalid/private"}}}'),
+    ("opencode", ".config/opencode/opencode.json", '{"mcp":{"sodus":{"type":"remote","url":"https://example.invalid/private"}}}'),
+])
+def test_install_does_not_convert_remote_server_into_a_local_process(home, host, relative, text, capsys):
+    path = home / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(text.encode())
+    assert run(host) == 1
+    assert path.read_bytes() == text.encode()
+    assert "private" not in capsys.readouterr().out
+    assert not list(path.parent.glob("*.bak-*"))
+
+
+def test_dsh_repeated_server_preserves_both_entries(home, capsys):
+    path = home / "dsh" / "cordis.patch.yml"
+    path.parent.mkdir()
+    entry = '- insert:\n  - name: "@deepseek-ai/dsh-mcp-client"\n    config: {serverName: sodus, command: '
+    text = entry + "first}\n" + entry + "second}\n"
+    path.write_bytes(text.encode())
+    assert run("dsh") == 1
+    assert "multiple" in capsys.readouterr().out
+    assert path.read_bytes() == text.encode() and not list(path.parent.glob("*.bak-*"))
+
+
+def test_check_never_echoes_invalid_host_configuration(home, capsys):
+    path = home / "dsh" / "cordis.patch.yml"
+    path.parent.mkdir()
+    raw = b"- insert: [CREDENTIAL_SENTINEL"
+    path.write_bytes(raw)
+    assert run("dsh", "--check") == 1
+    captured = capsys.readouterr()
+    assert "CREDENTIAL_SENTINEL" not in captured.out + captured.err
+    assert path.read_bytes() == raw

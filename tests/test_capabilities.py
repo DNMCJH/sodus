@@ -57,3 +57,17 @@ def test_managed_profile_does_not_claim_user_skills(home):
 def test_invalid_route_is_not_a_file_lookup(home):
     with pytest.raises(RuntimeError, match="404"):
         client.call("GET","/capabilities?route=unknown-route")
+
+
+def test_legacy_capability_lookup_advertises_read_only_fallbacks(home):
+    # An old bridge can forward /capabilities without understanding new tools.
+    reply = client.call("GET", "/capabilities?route=codex")
+    advertised = reply["sodus"]
+    assert advertised["version"] == config.VERSION
+    assert advertised["fallbacks"] == {
+        "sodus_context": "sodus context", "sodus_work": "sodus work", "sodus_queue": "sodus debug queue"
+    }
+    assert not set(advertised["fallbacks"]) - {t["name"] for t in mcp.TOOLS}
+    assert advertised["tool_catalog"] == client.call("GET", "/context?all=1")["runtime"]["tool_catalog"]
+    assert "host_tools" not in advertised
+    assert not client.call("GET", "/queue")["items"]

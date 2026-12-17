@@ -24,6 +24,25 @@ from . import config, db, ledger, providers
 PROBE_LOG = "probes.jsonl"
 
 
+def run_timing(submitted, ended, schedule, attempts, verify_s, review_s):
+    """Partition one run up to terminal persistence. Never sum overlapping child runs."""
+    if submitted is None or not attempts or not schedule.get("admitted_at"):
+        return None
+    total = ended - submitted
+    queued = schedule["admitted_at"] - schedule["queued_at"]
+    harness = sum(a.get("harness_s", 0.0) for a in attempts)
+    metering = sum(a.get("meter_s", 0.0) for a in attempts)
+    other = total - queued - harness - metering - verify_s - review_s
+    # Reject inconsistent clocks or missing observations instead of reporting a fake zero.
+    if total <= 0 or min(queued, other, verify_s, review_s) < 0 or any(
+        "harness_s" not in a and a.get("exit_code") is not None for a in attempts
+    ):
+        return None
+    return dict(total_s=total, queue_s=queued, harness_s=harness,
+                meter_s=metering, verify_s=verify_s, review_s=review_s,
+                other_s=other, control_pct=100 * (other + metering) / total)
+
+
 def record(result: dict) -> dict:
     """Append one probe result to the log `sodus status` reads.
 

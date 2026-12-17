@@ -449,3 +449,12 @@ def test_run_route_defaults_owned_by_daemon(home, monkeypatch, default, provided
         params["route"] = provided
     assert not tool("sodus_run", params)["result"]["isError"]
     assert seen == [expected]
+
+
+def test_handshake_guides_recovery_without_automatic_dispatch(home):
+    result = call("initialize", {})["result"]
+    instructions = result["instructions"]
+    for tool in ("sodus_context", "sodus_work", "sodus_queue", "sodus_capabilities"):
+        assert tool in instructions
+    assert "历史" in instructions and "授权" in instructions
+    assert "route sol" not in instructions

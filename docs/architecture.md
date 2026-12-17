@@ -1,6 +1,25 @@
 # Sodus 架构
 
-> 版本 0.9.0（主干）· 2026-11-10 · 这份文档解释「为什么代码长这样」，README 解释「怎么用」。
+## 从用户动作找到代码
+
+Sodus 在一台机器上由多个入口共享本地状态。以 0.20 开发版为准，下面列出最短阅读路径。箭头表示数据经过的主要步骤，同一模块可能参与多条路径。
+
+| 想弄清什么 | 从哪里开始读 | 重要边界 |
+|---|---|---|
+| 宿主怎样接入 | [安装与检查](../sodus/cli/commands/mcp.py) → [声明](../sodus/mcp_catalog.py) → [stdio 桥接](../sodus/mcp.py) | 配置文件、桥接进程、当前 Agent 可见工具是三种证据 |
+| 一句话如何变成执行 | [任务命令](../sodus/cli/commands/tasks.py) 或 MCP → [HTTP](../sodus/server.py) → [执行器](../sodus/runner.py) | [显式候选筛选](../sodus/dispatch.py) 和 [自动规划](../sodus/coordinator.py) 是不同入口。自动路径还经过 [策略](../sodus/policy.py) |
+| 谁启动程序、谁限制并发 | [调度](../sodus/scheduler.py) → 执行器 → [宿主命令与环境](../sodus/agents.py) → [事件解析](../sodus/adapters.py) | [计划](../sodus/plan.py) 决定节点顺序。调度负责名额和排队，数据库保存写锁。直接运行也经过资源检查 |
+| 为什么这次工作还没有通过 | [验收](../sodus/verify.py) 和 [复核](../sodus/review.py) → [任务证据](../sodus/task_context.py) | 进程状态、检查、外部判断、归档各有依据，不能互相代替 |
+| 为何某个项目找不到任务 | [项目归属](../sodus/project_context.py) → [工作列表](../sodus/work.py) → [交接](../sodus/handoff.py) | 后两者各自读取归属记录。先查执行覆盖，再查任务覆盖和所属目录。未登记不等于没有工作 |
+| 费用从何而来 | 宿主回执 → [用量与金额](../sodus/ledger.py) → [预算](../sodus/budget.py) | 核对币种、计价依据和缺失值。订阅标记不能用作零费用证据 |
+
+[SQLite 与迁移](../sodus/db.py) 保存任务、执行、事件、请求、锁和证据索引。产物和完整交接还依赖磁盘文件。CLI 部分本地命令直接访问库或配置，例如归档和归属纠正，不能假设全部写入都经过 HTTP。查跨端问题时分别核对工作区、状态目录、版本和具体运行 ID。
+
+建议先看 [工作找回用例](../tests/test_work.py)、[调度用例](../tests/test_scheduler.py) 或 [配置写入用例](../tests/test_mcp_install.py)，再沿对应路径下钻。[产品原则](vision.md) 记录决策依据。下方按历史版本保留原有讨论，涉及当前行为时请回查代码。
+
+## 历史架构与决策
+
+> 版本 0.9.0 · 2026-11-10 · 以下为当时的设计依据，后续增补见各节。
 > 2026-11-03 校准：补齐 0.4.0 之后进主干的模块（observe / ledger / usage / telemetry / budget / policy /
 > recover / memory / lineage / bench / llm / jobs / harness_status / lifecycle），把已实现的 ADR 标出来，
 > 第 7 节改成真实现状。同一天新增 `sodus/lifecycle.py`（状态机，只定义不迁移调用方）和

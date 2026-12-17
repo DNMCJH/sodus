@@ -92,10 +92,11 @@ def state_dir(ws: str | None = None) -> Path:
 
 def token() -> str:
     """Local API token. Generated once, readable only by the user."""
-    ensure_dirs()
     path = HOME / "token"
-    if path.exists():
+    try:
         return path.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        ensure_dirs()
     value = secrets.token_hex(24)
     path.write_text(value, encoding="utf-8")
     try:
@@ -109,22 +110,6 @@ def active_profile() -> str:
     """Which profile new runs use. Stored here because it is a setting, not a
     capability: `profiles` owns the contents, `config` owns the pointer."""
     return str(load_config().get("profile") or "default")
-
-
-def default_route() -> str:
-    """Which route a bare `sodus run` uses when the caller names none.
-
-    A setting, not a capability: the route table owns what exists, this owns
-    what is picked by default. Kept out of `routes.py` so the default can be
-    changed without editing the route table, and so a benchmark/replay that
-    loads routes from a scratch home still resolves the operator's default.
-    """
-    routing = load_config().get("routing") or {}
-    if isinstance(routing, dict):
-        value = routing.get("default")
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-    return "claude"
 
 
 def ensure_dirs() -> None:
@@ -221,10 +206,41 @@ def load_secrets(ws: str | None = None) -> dict[str, str]:
     return secrets_map
 
 
+def _route_setting(routing: dict, key: str, fallback: str) -> tuple[str, str]:
+    value = routing.get(key)
+    if isinstance(value, str) and value.strip():
+        return value.strip(), f"routing.{key}"
+    return fallback, "builtin"
+
+
+def _review_setting(routing: dict) -> tuple[str | None, str]:
+    # An invalid explicit choice must not silently select a different reviewer.
+    for key in ("plan_review", "planner", "default"):
+        if key in routing:
+            value = routing[key]
+            if isinstance(value, str) and value.strip() and value.strip().lower() != "auto":
+                return value.strip(), f"routing.{key}"
+            return None, "invalid"
+    return None, "unset"
+
+
+def role_defaults() -> dict[str, tuple[str | None, str]]:
+    """Report the actual selection and its source from a single settings read."""
+    raw = load_config().get("routing") or {}
+    routing = raw if isinstance(raw, dict) else {}
+    return {
+        "executor": _route_setting(routing, "default", "claude"),
+        "planner": _route_setting(routing, "planner", "opus"),
+        "plan_review": _review_setting(raw) if isinstance(raw, dict) else (None, "invalid"),
+    }
+
+
+def default_route() -> str:
+    return role_defaults()["executor"][0]
+
+
 def planner_route() -> str:
-    routing = load_config().get("routing") or {}
-    value = routing.get("planner") if isinstance(routing, dict) else None
-    return value.strip() if isinstance(value, str) and value.strip() else "opus"
+    return role_defaults()["planner"][0]
 
 
 def plan_review_route(override: str | None = None) -> str:
@@ -232,12 +248,10 @@ def plan_review_route(override: str | None = None) -> str:
     routing = load_config().get("routing") or {}
     if not isinstance(routing, dict):
         raise ValueError("invalid routing settings")
-    value = override
-    if value is None:
-        value = next((routing[k] for k in ("plan_review", "planner", "default") if k in routing), None)
-    if not isinstance(value, str) or not value.strip() or value.strip().lower() == "auto":
+    choice, _ = _review_setting(routing if override is None else {"plan_review": override})
+    if choice is None:
         raise ValueError("set routing.plan_review or choose a concrete review route")
-    return value.strip()
+    return choice
 
 
 def dream_route() -> str:

@@ -9,9 +9,10 @@ description: 适合在已有项目中找回上次进度、核对交接和验收�
 
 - 接手持续项目时用 `sodus_context`。如果当前目录是多个项目的共同父目录，先查询 `all=true`，再用唯一项目名或 ID 选择。不要把客户端所在目录强行当成项目。
 - 查找任务用 `sodus_work` 或 `sodus work --project <name>`。按标题、执行 ID 或返回的会话键缩小范围。遇到 `historical` 时再查任务最新进度。归档与延期不代表已验收。
+- 连接提示刷新时查 `client.changed_inputs`，未观察到的参数不要直接调用。缺少进度参数时按原执行 ID 查询或用本机 `sodus debug watch`。仅需核对常驻说明时运行 `sodus mcp guidance` 做只读预览。
 - 定位到任务后读 `sodus_task_context`，必要时指定 `run_id` 和 `full_handoff=true`。区分最近执行、任务最新修订和有效交付。缺少数据时标明覆盖范围。
 - 仅需判断是否建项目交接文档时用 `sodus handoff advise --cwd . --json`。优先复用已有材料。未经请求不批量创建文档、不更改用户目录。
-- 工具缺失或版本不一致时先查当前连接的工具列表和 `sodus --version`。可用 `sodus context` 核实后台实际支持的功能。不要沿用旧版固定路由、价格和工具数量。
+- 工具缺失或版本不一致时先查当前连接的工具列表和 `sodus --version`。旧连接可用 `sodus_capabilities` 查 `sodus.fallbacks`，或用 `sodus context` 核实后台实际支持的功能。服务端工具声明不能证明宿主已加载。不要沿用旧版固定路由、价格和工具数量。
 
 ## 再决定是否派工
 

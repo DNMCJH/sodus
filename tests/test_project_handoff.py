@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 from pathlib import Path
 import urllib.request
@@ -498,3 +499,59 @@ def test_sync_only_counts_explicitly_attributed_work_in_the_destination(project)
     project_context.link(row["id"], "destination")
     auto = handoff.sync()["content"].partition(handoff.START)[2].partition(handoff.END)[0]
     assert json.loads(auto.split("```json", 1)[1].split("```", 1)[0])["recent_runs_count"] == 0
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows delete-pending lock name")
+def test_draft_retries_transient_lock_access_denied(project, monkeypatch):
+    handoff.init()
+    path = project / "HANDOFF.md.lock"
+    real_open = handoff.os.open
+    attempts = []
+
+    def pending_delete(filename, *args, **kwargs):
+        if str(filename) == str(path):
+            attempts.append(filename)
+            if len(attempts) == 1:
+                raise PermissionError(13, "access denied", filename)
+        return real_open(filename, *args, **kwargs)
+
+    monkeypatch.setattr(handoff.os, "open", pending_delete)
+    row = handoff.decide_draft("retry once")
+    assert row["id"] == "D-001" and len(attempts) == 2
+    assert handoff.show()["content"].count("### D-001 ") == 1
+    assert not path.exists()
+
+
+def test_persistent_lock_denial_does_not_change_handoff(project, monkeypatch):
+    handoff.init()
+    before = (project / "HANDOFF.md").read_bytes()
+    path = project / "HANDOFF.md.lock"
+    real_open = handoff.os.open
+
+    def denied(filename, *args, **kwargs):
+        if str(filename) == str(path):
+            raise PermissionError(13, "permanent denial", filename)
+        return real_open(filename, *args, **kwargs)
+
+    monkeypatch.setattr(handoff.os, "open", denied)
+    monkeypatch.setattr(handoff, "_LOCK_WAIT_SECONDS", 0.04)
+    with pytest.raises(PermissionError, match="permanent denial"):
+        handoff.decide_draft("never written")
+    assert (project / "HANDOFF.md").read_bytes() == before
+    assert not path.exists()
+
+
+def test_failed_lock_marker_releases_owned_file(project, monkeypatch):
+    handoff.init()
+    before = (project / "HANDOFF.md").read_bytes()
+
+    def write_denied(fd, data):
+        raise PermissionError(13, "marker rejected")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(handoff.os, "write", write_denied)
+        with pytest.raises(PermissionError, match="marker rejected"):
+            handoff.decide_draft("never written")
+    assert (project / "HANDOFF.md").read_bytes() == before
+    assert not (project / "HANDOFF.md.lock").exists()
+    assert handoff.decide_draft("next")["id"] == "D-001"

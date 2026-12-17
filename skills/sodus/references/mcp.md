@@ -6,6 +6,7 @@
 |---|---|
 | 接手项目 | `sodus_context` 传可选 `project`、`cwd` 或 `all=true`。默认 14 天，`days=0` 查看历史覆盖 |
 | 找回会话 | `sodus_work` 传 `project` 及标题片段 `query` 或会话键 `session`，按 `inspect` 查询证据 |
+| 检查更新 | 先查 `sodus_context` 的 `client.changed_inputs` 和缺失工具。老连接查 `runtime.compatibility`。未取得字段证据时只用当前会话明确支持的参数。 |
 | 核对事实 | `sodus_task_context` 传 `task_id`。结果以最新工作执行为主，审查独立列出 |
 | 确认能力与费用 | `sodus_capabilities`、`sodus_dispatch_preview`、`sodus_cost_today` |
 | 保存与修订 | `sodus_task_create`、`sodus_task_revise`。修订需要当前版本和唯一请求号 |

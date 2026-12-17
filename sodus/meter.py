@@ -20,7 +20,9 @@ Meters fail open: a run must never be lost because billing was unreachable.
 
 from __future__ import annotations
 
+import http.client
 import json
+import urllib.parse
 import os
 import time
 import urllib.error
@@ -42,6 +44,22 @@ class Reading:
 
 def _get_json(url: str, token: str | None = None, timeout: float = 15.0):
     headers = {"User-Agent": "sodus/0.4"}
+    target = urllib.parse.urlsplit(url)
+    if (not token and target.scheme == "http" and target.hostname in ("127.0.0.1", "::1")
+            and target.path == "/v1/magpie/usage/requests"):
+        # Windows may take seconds to refuse a closed loopback port. Bound only
+        # the connect phase; a working gateway still gets its normal read timeout.
+        conn = http.client.HTTPConnection(target.hostname, target.port, timeout=min(.25, timeout))
+        try:
+            conn.connect()
+            conn.sock.settimeout(timeout)
+            conn.request("GET", target.path + "?" + target.query, headers=headers)
+            with conn.getresponse() as response:
+                if response.status != 200:
+                    raise OSError("gateway unavailable")
+                return json.loads(response.read().decode("utf-8"))
+        finally:
+            conn.close()
     if token:
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, headers=headers)
@@ -140,20 +158,23 @@ def request_cost(
     """
     if not session_id:
         return None
-    deadline = time.time() + max(0.0, settle)
+    deadline = time.monotonic() + max(0.0, settle)
     while True:
-        result = _request_cost_once(session_id, base)
-        if result is not None or time.time() >= deadline:
+        try:
+            result = _request_cost_once(session_id, base)
+        except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError, TypeError, AttributeError):
+            # Only an available gateway can settle a pending receipt. Keep the
+            # account meter / native receipt fallback when the gateway is down.
+            return None
+        remaining = deadline - time.monotonic()
+        if result is not None or remaining <= 0:
             return result
-        time.sleep(1.5)
+        time.sleep(min(1.5, remaining))
 
 
 def _request_cost_once(session_id: str, base: str | None = None) -> tuple[float, int] | None:
     url = f"{base or _gateway_base()}/v1/magpie/usage/requests?period=7d&limit=5000"
-    try:
-        body = _get_json(url, timeout=8.0)
-    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, ValueError):
-        return None
+    body = _get_json(url, timeout=8.0)
     rows = [
         row
         for row in body.get("rows") or []

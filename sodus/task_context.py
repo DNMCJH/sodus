@@ -177,7 +177,8 @@ def read(tid: str, run_id: str | None = None, *, full_handoff: bool = False) -> 
         usage = {}
     out.update(run={k: run.get(k) for k in ("id", "task_revision", "status", "route", "agent", "provider", "model",
                                             "started_at", "ended_at", "cwd", "error")},
-               attempts=usage.get("attempts", []), checks=checks, reviews=reviews, artifacts=artifacts,
+               attempts=usage.get("attempts", []), timing=usage.get("timing"),
+               checks=checks, reviews=reviews, artifacts=artifacts,
                handoff=handoff, active_writer=writer, artifacts_truncated=truncated,
                delivery=delivery, unmet=missing,
                next_actions=[action])

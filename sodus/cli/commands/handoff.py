@@ -142,4 +142,6 @@ def execute(args):
                 print(f"[{item['project']}] {item['id']} ({item['status']}) {item['title']}{rec}")
     else:
         print(json.dumps(result, ensure_ascii=False, indent=2))
+    if name == "install-rules" and result.get("failed"):
+        return 1
     return 1 if name == 'check' and not result['ok'] else 0

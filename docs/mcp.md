@@ -31,7 +31,7 @@ python -m sodus mcp        # 或装好之后：sodus mcp
 | `sodus_task_context` | `task_id` 必填，可选 `run_id`、`full_handoff` | 只读目标、工作执行、检查与证据，返回 `context_version=1` |
 | `sodus_run` | `task_id`、可选 `request_id`、`route`（默认由服务决定）、`cwd`、`wait`（默认 false）、`continue_run`、`session_mode`、`note`、`dispatch`、`queue` | `run_id`、状态；`wait=true` 阻塞到结束 |
 | `sodus_queue` | 默认 `action=list`，取消使用 `action=cancel` 和 `run_id` | 活动和等待项、资源限额、排队时长、阻塞原因，或取消结果 |
-| `sodus_run_status` | `run_id` | 状态、成本/币种/计价依据、`verify`（ok/red/none）与 `delivery`（当前交付判断） |
+| `sodus_run_status` | `run_id`，可选 `after` 与 `wait_ms` | 默认返回交付、耗时和费用。传入游标后可增量观察风险信号 |
 | `sodus_proposals` | 无 | 未处理的提案（分支、stat、文件） |
 | `sodus_cost_today` | 无 | 今日（本地 0 点起）按 agent 分组的成本 |
 | `sodus_memory_remember` | `text`、`source`（可选） | daemon 写入项目 AGENTS.md 的事实，重复不追加 |
@@ -57,11 +57,58 @@ python -m sodus mcp        # 或装好之后：sodus mcp
 
 用 `sodus_work` 查标题片段或精确任务、执行 ID，按返回的 `sessions[].key` 找回同一项目的相关执行。默认仅显示活跃任务，指定 `task_id` 默认包含归档和延期记录。将 `inspect` 交给 `sodus_task_context`。若为 `historical`，还需只传任务 ID 查看最新状态。外部接受、机器交付、归档相互独立。项目纠正、归档、恢复和延期仅在本机 CLI 提供。
 
-`runtime` 给出后台工具、版本、默认角色与待命入口。`client.tool_catalog` 与 `runtime.tool_catalog` 比较桥接进程和后台的输入契约。不同会提示 `refresh_recommended`。该字段无法证明外层宿主已刷新自己的工具列表。旧客户端找不到入口时可用 `sodus context` 或重载当前 MCP 连接。项目归属写入与创建请求在同一事务内完成，旧后台不能忽略 `project` 参数执行。
+`runtime` 给出后台工具、版本、默认角色与待命入口。`roles.*.source` 是具体配置键或 `builtin`（内置值）、`unset`（未设置）、`invalid`（评审配置无效）。路由选择不代表订阅剩余额度或已登录。`client.tool_catalog` 与 `runtime.tool_catalog` 比较桥接进程和后台的输入契约。不同会提示 `refresh_recommended`。该字段无法证明外层宿主已刷新自己的工具列表。旧客户端找不到入口时可用 `sodus context` 或重载当前 MCP 连接。项目归属写入与创建请求在同一事务内完成，旧后台不能忽略 `project` 参数执行。
+
+0.20 起，`sodus_capabilities` 的 `sodus` 字段提供响应端版本、工具输入契约摘要和三个只读入口。旧桥接只要原样转发响应，就能拿到提示。CLI 的 `sodus debug capabilities` 在本机进程内查询，重启前可能与后台版本不同。
+
+`sodus_context` 返回的 `client.missing_on_bridge` 和 `missing_on_daemon` 指出桥接进程或后台各自缺少哪些名称，旧后台未提供工具清单时省略。名称相同也可能有参数差异。`host_tools_observed=false` 表示服务看不到外层宿主的缓存。这里不推送消息、不热替换已启动的进程、不改写宿主指令。
+
+## 宿主说明与兼容检查
+
+### 同名工具的参数差异
+
+从 0.20.0.dev2 起，新桥接在 `GET /context` 的请求头里附上 `X-Sodus-Tool-Catalog`。摘要相同时，后台无需再传整套输入结构。摘要不同时，后台将结构交给桥接比较。桥接在返回模型前移除原始结构，只返回变化的字段名和可用的只读替代命令。
+
+- `client.missing_on_bridge` 和 `client.missing_on_daemon` 比较工具名。`client.changed_inputs` 只比较同名工具。
+- `only_on_daemon` 里的字段旧桥接可能不接受。`only_on_bridge` 里的字段旧后台可能不认识。`modified` 包括同名字段的定义或必填状态变化。
+- `{}` 表示没有检测到同名工具的输入差异。摘要不同且旧后台缺少明细或明细无法校验时，返回 `null`。工具名相同或版本相同都不能证明输入匹配。
+- 老桥接不发送摘要时，后台会在 `runtime.compatibility` 里提示进度参数和只读替代命令。若当前会话的 `sodus_run_status` 只有 `run_id`，仍可按 ID 查询现状。需要跟踪时使用本机 `sodus debug watch <run-id> --after <seq>`，不要重新派工。
+
+### 在本机预览和更新
+
+```powershell
+sodus mcp guidance
+sodus mcp guidance --host codex
+# 核对目标、状态和说明内容，再将本次 preview 填入下行
+sodus mcp guidance --host codex --apply <preview>
+sodus mcp guidance --host codex --remove
+sodus mcp guidance --host codex --remove --apply <removal-preview>
+```
+
+预览不启动后台，不创建宿主目录，不输出原文件内容。检查 Codex、Claude、DSH、OpenCode、Pi 已有的指令文件。Antigravity 的指令读取位置未经验证，返回 `unverified_location`。文件存在不保证宿主已加载，缺文件也不说明工具不可用。
+
+| 状态 | 处理 |
+|---|---|
+| `available`、`outdated` | 可为单个宿主预览添加或更新。应用值绑定原件、目标路径、操作与新内容 |
+| `current`、`absent` | 内容已匹配，或移除时本来就没有受管区。无需写入 |
+| `remove` | 仅移除已验证的说明块。需要本次移除预览值 |
+| `legacy_conflict` | 发现旧入口、固定版本、固定路由或重复首轮指令。先核对来源，不自动重写 |
+| `modified`、`invalid_block` | 内容被改过或标记不完整。不要用生成内容覆盖自定义约束 |
+| `missing_file`、`unsafe_path`、`unreadable` | 不建文件，不改符号链接，无法读取的配置保持原样 |
+
+说明与新 MCP 连接共用一段长期有效的指引，权限以用户、宿主和项目规则为准。静态说明的内容更新需要重新预览和应用。既有 `sodus handoff install-rules` 只管理旧的决策检查区，损坏或被改写的标记会报错并拒写。两种命令均禁止工作进程改写指令。
+
+## 等待和提前发现问题
+
+直接等待可用 `sodus_run(wait=true)`。需并行做其他事时，用 `wait=false` 拿到执行 ID，再按需要调用 `sodus_run_status`。第一次传 `{"run_id":"run-…","after":0,"wait_ms":10000}`，后续传上次的 `progress.cursor`。每页最多 500 条，`more=true` 时继续取。每次等待上限为 10 秒，超时不取消执行。
+
+运行中，增量模式只给出执行 ID、状态和进度。信号包含事件类型和序号，覆盖工具报错、验收失败、执行异常、告警和通道回退，不包含原始输出、参数或思考内容。出现信号可以先查已有证据，准备不冲突的只读检查。工具失败可能已被后续操作修复，不得据此宣布任务失败、重新派单、并发改写同一目录或切换付费通道。终态返回完整状态，最终验收仍需核对交接与检查。
+
+新桥接会按事件唤醒，后台以数据库记录为准。事件丢失或来自其他进程时，定期回读状态。旧后台不支持游标时返回明确错误，省略游标仍可读常规状态。若旧连接缺新参数，继续使用单参数查询，升级后重载桥接再使用游标。详见[耗时口径与复测](cli.md#耗时口径与复测)。
 
 ## 持久排队
 
-`sodus_run` 显式传 `queue=true` 时，后台可在当前客户端退出后继续等待资源。建议同时传唯一 `request_id`，重试同一次提交时保留它。旧服务必须先升级到支持 `queue` 的版本。客户端的 `wait=true` 只控制轮询。未传 `queue` 时不自动排队。
+`sodus_run` 显式传 `queue=true` 时，后台可在当前客户端退出后继续等待资源。建议同时传唯一 `request_id`，重试同一次提交时保留它。旧服务必须先升级到支持 `queue` 的版本。客户端的 `wait=true` 只影响等待行为。未传 `queue` 时不自动排队。
 
 `sodus_run_status` 和 `sodus_task_context` 在 `scheduling` 中提供领取阶段、等待秒数、Harness、当前提供方和上一次阻塞原因。新工具 `sodus_queue` 的查询对应 `GET /queue`，取消对应 `POST /queue/{id}/cancel`。取消和领取互斥。取消时若任务已取得名额，返回 `cancelled=false`。工作进程不能通过此接口取消任务。见 [排队与恢复](cli.md#排队与恢复)。
 
@@ -108,7 +155,7 @@ sodus mcp install --uninstall --host claude
 
 安装会备份配置为 `.bak-<timestamp>`，重复执行不会产生 diff；`--dry-run` 只预览。DSH 依次查找 `--dsh-home`、配置中的 `home`、`DSH_HOME` 和已存在的 `~/.dsh`。未找到时提示跳过。DSH YAML 编辑需要 PyYAML（`python -m pip install PyYAML`），缺少时明确报错且不写配置。
 
-默认检查原有四个宿主，另加配置中已启用原生入口的 Pi 和 Antigravity。未配置目录的 DSH 可能跳过。`--check` 输出 `configured/missing/drift`，已检查的宿主全部匹配时退出 0，发现缺失或漂移时退出 1。Codex 写 `~/.codex/config.toml` 的 `[mcp_servers.sodus]`，Claude 写 `~/.claude.json` 的 `mcpServers.sodus`，DSH 写 `$DSH_HOME/cordis.patch.yml` 的 insert 项；启动命令为当前 Python 解释器的绝对路径（Windows 优先用同目录的 `pythonw.exe`），参数为 `["-m", "sodus", "mcp"]`。请先安装本项目（`python -m pip install -e .`），再重启宿主。
+默认检查原有四个宿主，另加配置中已启用原生入口的 Pi 和 Antigravity。未配置目录的 DSH 可能跳过。`--check` 输出 `configured/missing/drift/disabled/remote`。`configured` 仅表示配置匹配。检查到显式停用或同名远程连接时，安装与检查都返回 1，并保留对应条目。删除仍需显式 `--uninstall`。检查到多处同名 DSH 入口时拒绝自动合并。Codex 仅改父表启动字段，解析后对比其余设置，无法保留时拒绝写入。Codex 写 `~/.codex/config.toml` 的 `[mcp_servers.sodus]`，Claude 写 `~/.claude.json` 的 `mcpServers.sodus`，DSH 写 `$DSH_HOME/cordis.patch.yml` 的 insert 项；启动命令为当前 Python 解释器的绝对路径（Windows 优先用同目录的 `pythonw.exe`），参数为 `["-m", "sodus", "mcp"]`。请先安装本项目（`python -m pip install -e .`），再重启宿主。
 
 ## 接进 Claude Code
 

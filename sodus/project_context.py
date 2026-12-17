@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 
 from . import config, coordinator, db, handoff, ledger, routes
+from .mcp_catalog import TOOLS, catalog_digest
 
 
 def _catalog():
@@ -343,11 +344,6 @@ def _file_signals(ids):
     return dict(categories)
 
 
-def catalog_digest(tools):
-    surface = {t["name"]: t.get("inputSchema") for t in tools}
-    return hashlib.sha256(json.dumps(surface, sort_keys=True).encode()).hexdigest()[:16]
-
-
 def _activity(rows):
     from . import task_context
     with db.connect() as c:
@@ -528,26 +524,20 @@ def _activity(rows):
 
 
 def runtime():
-    from . import mcp
-
-    try:
-        review = config.plan_review_route()
-    except ValueError:
-        review = None
-    names = dict(executor=config.default_route(), planner=config.planner_route(), plan_review=review)
     roles = {}
-    for role, name in names.items():
+    for role, (name, source) in config.role_defaults().items():
         route = routes.resolve(name) if name else None
         roles[role] = dict(
             route=name,
+            source=source,
             family=coordinator._family(name) if route else "unknown",
             billing=routes.billing_source(route.primary) if route else "unknown",
         )
-    tools = sorted(t["name"] for t in mcp.TOOLS)
+    tools = sorted(t["name"] for t in TOOLS)
     return dict(
         version=config.VERSION,
         tools=tools,
-        tool_catalog=catalog_digest(mcp.TOOLS),
+        tool_catalog=catalog_digest(TOOLS),
         roles=roles,
         native=config.native_vendors(),
         input_kinds=["text"],

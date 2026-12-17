@@ -1,147 +1,177 @@
-"""Install/uninstall sodus decision-check rules into AI host AGENTS.md files."""
+"""Local host instructions. Only replace explicitly delimited, unmodified Sodus text."""
 from __future__ import annotations
 
+import hashlib
+import os
 from pathlib import Path
 import re
 
-from . import config
+from . import config, handoff
+from .mcp_catalog import GUIDANCE
 
 RULE_TEXT = """- **新会话首轮**：先查未决决策：`sodus handoff decisions --all --json`；`count > 0` 时主动列出编号、项目、标题和推荐，请用户优先处理或明确跳过，再继续当前任务。"""
-
 START_MARKER = "<!-- sodus-decisions:start -->"
 END_MARKER = "<!-- sodus-decisions:end -->"
 
+_GUIDE_START = "<!-- sodus-guide:start -->"
+_GUIDE_END = "<!-- sodus-guide:end -->"
+
 
 def host_paths() -> dict[str, Path]:
-    return {
-        "claude": config.harness_home("claude") / "CLAUDE.md",
-        "codex": config.harness_home("codex") / "AGENTS.md",
-        "dsh": config.harness_home("dsh") / "AGENTS.md",
-    }
+    return {name: _path(name) for name in ("claude", "codex", "dsh")}
 
 
-def _find_sodus_section(content: str) -> tuple[int, int] | None:
-    """Find the sodus section bounds (start line, end line) or None."""
-    lines = content.splitlines(keepends=True)
-    sodus_start = None
-    for i, line in enumerate(lines):
-        if "sodus" in line.lower() and line.strip().startswith("##"):
-            sodus_start = i
-            break
-    if sodus_start is None:
-        return None
-    # Find end of section (next ## or EOF)
-    for i in range(sodus_start + 1, len(lines)):
-        if lines[i].strip().startswith("##"):
-            return (sodus_start, i)
-    return (sodus_start, len(lines))
+def _path(host: str) -> Path:
+    return config.harness_home(host) / ("CLAUDE.md" if host == "claude" else "AGENTS.md")
 
 
-def _inject_rule(content: str) -> str:
-    """Inject or update the decision-check rule into sodus section."""
-    lines = content.splitlines(keepends=True)
-
-    # Remove existing rule block if present
-    new_lines = []
-    skip = False
-    for line in lines:
-        if START_MARKER in line:
-            skip = True
-            continue
-        if END_MARKER in line:
-            skip = False
-            continue
-        if not skip:
-            new_lines.append(line)
-
-    lines = new_lines
-    bounds = _find_sodus_section("".join(lines))
-    if not bounds:
-        # No sodus section, append at end
-        rule_block = f"\n{START_MARKER}\n{RULE_TEXT}\n{END_MARKER}\n"
-        return "".join(lines) + rule_block
-
-    start, end = bounds
-    # Insert before the section's last line (usually a blank line or next section)
-    insert_pos = end
-    rule_block = f"{START_MARKER}\n{RULE_TEXT}\n{END_MARKER}\n"
-    lines.insert(insert_pos, rule_block)
-
-    return "".join(lines)
+def _hash(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
-def _remove_rule(content: str) -> str:
-    """Remove the decision-check rule block."""
-    lines = content.splitlines(keepends=True)
-    new_lines = []
-    skip = False
-    for line in lines:
-        if START_MARKER in line:
-            skip = True
-            continue
-        if END_MARKER in line:
-            skip = False
-            continue
-        if not skip:
-            new_lines.append(line)
-    return "".join(new_lines)
+def _guard_write():
+    if (os.environ.get("SODUS_ROLE") == "worker" or os.environ.get("SODUS_RUN") == "1"
+            or os.environ.get("SODUS_DEPTH", "0") != "0"):
+        raise ValueError("recursion_denied")
+
+
+def _save(path, before, after):
+    if before == after:
+        return
+    _guard_write()
+    with handoff._file_lock(path):
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("unsafe instruction file")
+        handoff.atomic_write(path, after, expected_hash=_hash(before))
+
+
+def _block(text: str, start: str, end: str, rule: str, remove: bool):
+    """Keep surrounding bytes, including BOM, original line endings and missing final newline."""
+    newline = "\r\n" if "\r\n" in text else "\n"
+    generated = newline.join(("", start + " <!-- sha256:" + _hash(rule) + " -->", rule, end, ""))
+    if start not in text and end not in text:
+        return ("absent", text) if remove else ("available", text + generated)
+    if text.count(start) != 1 or text.count(end) != 1:
+        raise ValueError("invalid_block")
+    # The extra separator preceding a checksummed block belongs to the installer.
+    pattern = (r"(\r?\n)" + re.escape(start) + r" <!-- sha256:([a-f0-9]{64}) -->\1"
+               + r"([^\r\n]*)\1" + re.escape(end) + r"\1")
+    match = re.search(pattern, text)
+    if match:
+        if match[2] != _hash(match[3]):
+            raise ValueError("modified")
+        if not remove and match[3] == rule:
+            return "current", text
+        left, right = text[:match.start()], text[match.end():]
+        if remove:
+            # Personal lines may have been appended after installation.
+            join = match[1] if left and right and not left.endswith(("\r", "\n")) else ""
+            return "remove", left + join + right
+        return "outdated", left + generated + right
+    # Recognize only the exact three-line legacy decision block.
+    if start == START_MARKER:
+        legacy = re.search(r"(?m)^" + re.escape(start) + r"\r?\n" + re.escape(rule)
+                           + r"\r?\n" + re.escape(end) + r"(?:\r?\n|$)", text)
+        if legacy:
+            if remove:
+                return "remove", text[:legacy.start()] + text[legacy.end():]
+            return "current", text
+    raise ValueError("invalid_block")
 
 
 def install(host: str | None = None, uninstall: bool = False) -> dict:
-    """Install or uninstall decision-check rules.
-
-    Args:
-        host: "claude", "codex", "dsh", or None for all
-        uninstall: True to remove rules instead of installing
-
-    Returns:
-        {"installed": [...], "failed": [...]}
-    """
+    """Compatibility command for the older, opt-in decision rule."""
+    _guard_write()
     paths = host_paths()
-    targets = [host] if host else list(paths)
-    installed = []
-    failed = []
-
-    for name in targets:
+    installed, failed = [], []
+    for name in [host] if host else paths:
         path = paths.get(name)
-        if not path:
-            failed.append({"host": name, "reason": "unknown host"})
+        if not path or not path.is_file() or path.is_symlink():
+            failed.append(dict(host=name, reason="missing or unsafe instruction file"))
             continue
-
-        if not path.exists():
-            failed.append({"host": name, "path": str(path), "reason": "file not found"})
-            continue
-
         try:
-            content = path.read_text(encoding="utf-8")
-            if uninstall:
-                new_content = _remove_rule(content)
-            else:
-                new_content = _inject_rule(content)
-
-            path.write_text(new_content, encoding="utf-8")
-            installed.append({"host": name, "path": str(path), "action": "uninstalled" if uninstall else "installed"})
-        except Exception as e:
-            failed.append({"host": name, "path": str(path), "reason": str(e)})
-
-    return {"installed": installed, "failed": failed}
+            before = path.read_bytes().decode("utf-8")
+            state, after = _block(before, START_MARKER, END_MARKER, RULE_TEXT, uninstall)
+            if state == "available" and RULE_TEXT in before:
+                raise ValueError("unmanaged decision rule already present")
+            _save(path, before, after)
+            installed.append(dict(host=name, path=str(path), action="uninstalled" if uninstall else "installed"))
+        except (OSError, UnicodeError, ValueError, RuntimeError) as exc:
+            failed.append(dict(host=name, path=str(path), reason=str(exc)))
+    return dict(installed=installed, failed=failed)
 
 
 def check() -> dict:
-    """Check installation status of decision-check rules.
-
-    Returns:
-        {"hosts": [{"host": str, "path": str, "installed": bool, "exists": bool}]}
-    """
     result = []
     for name, path in host_paths().items():
-        exists = path.exists()
-        installed = False
-        if exists:
+        exists = path.is_file()
+        row = dict(host=name, path=str(path), exists=exists, installed=False)
+        if exists and not path.is_symlink():
             try:
-                content = path.read_text(encoding="utf-8")
-                installed = START_MARKER in content and END_MARKER in content
-            except Exception:
-                pass
-        result.append({"host": name, "path": str(path), "exists": exists, "installed": installed})
-    return {"hosts": result}
+                text = path.read_bytes().decode("utf-8")
+                row["installed"] = _block(text, START_MARKER, END_MARKER, RULE_TEXT, False)[0] == "current"
+            except (OSError, ValueError):
+                row["invalid"] = True
+        result.append(row)
+    return dict(hosts=result)
+
+
+def _signals(text):
+    flags = []
+    if "<!-- sodus-entry:" in text:
+        flags.append("legacy_entry")
+    if re.search(r"\bsodus\s+v?\d+\.\d+", text, re.I):
+        flags.append("pinned_version")
+    if re.search(r"\bsodus\b[^\r\n]*--route\s+[\w-]", text, re.I):
+        flags.append("fixed_route")
+    if text.count(RULE_TEXT) > 1:
+        flags.append("duplicate_decisions")
+    return flags
+
+
+def guidance(host=None, *, remove=False, apply=None):
+    """Read-only by default. No host file contents are returned to callers."""
+    if host is not None and host not in config.HARNESS_VENDORS:
+        raise ValueError("unknown host")
+    if apply is not None:
+        _guard_write()
+        if not host:
+            raise ValueError("select exactly one --host")
+    rows = []
+    for name in (host,) if host else config.HARNESS_VENDORS:
+        row = dict(host=name, applied=False, signals=[])
+        rows.append(row)
+        if name == "agy":
+            row["state"] = "unverified_location"
+            continue
+        path = _path(name)
+        if path.is_symlink() or not path.is_file():
+            row["state"] = "unsafe_path" if path.is_symlink() else "missing_file"
+            continue
+        try:
+            before = path.read_bytes().decode("utf-8")
+        except (OSError, UnicodeError):
+            row["state"] = "unreadable"
+            continue
+        row["signals"] = _signals(before)
+        try:
+            _block(before, START_MARKER, END_MARKER, RULE_TEXT, False)
+            state, after = _block(before, _GUIDE_START, _GUIDE_END, GUIDANCE, remove)
+        except ValueError as exc:
+            row["state"] = str(exc)
+            continue
+        if not remove and row["signals"]:
+            row["state"] = "legacy_conflict"
+            continue
+        row["state"] = state
+        if before == after:
+            continue
+        preview = _hash("\0".join((name, str(path), _hash(before), _hash(after))))
+        if apply is None:
+            row["preview"] = preview
+        elif apply == preview:
+            _save(path, before, after)
+            row["applied"] = True
+    if apply is not None and not rows[0]["applied"]:
+        raise ValueError("guidance preview unavailable or changed; inspect again")
+    return dict(hosts=rows, guidance=None if remove else GUIDANCE)

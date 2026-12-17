@@ -254,7 +254,8 @@ def main(argv: list[str] | None = None, prog: str | None = None) -> int:
     # happen before any command reads providers or routes. `migrate-home` is
     # exempt: it may be the command that creates ~/.sodus, and ensure_ready
     # would make the target non-empty before the copy runs.
-    if args.cmd != "migrate-home" and getattr(args.func, "__name__", "") != "capabilities_cmd":
+    if (args.cmd != "migrate-home" and not getattr(args, "skip_setup", False)
+            and getattr(args.func, "__name__", "") != "capabilities_cmd"):
         from .. import profiles
 
         try:

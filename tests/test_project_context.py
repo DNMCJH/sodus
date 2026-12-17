@@ -419,3 +419,95 @@ def test_unregister_keeps_unrelated_registry_metadata(home):
     path.write_text(json.dumps(raw))
     handoff.unregister_project(home / "b")
     assert json.loads(path.read_bytes())["extra_setting"] == "unrelated"
+
+
+def test_same_version_catalog_mismatch_reports_missing_tools_on_the_correct_side(home, monkeypatch):
+    original = mcp.TOOLS
+    initial = context(project="a")
+    assert initial["client"]["host_tools_observed"] is False
+    # Simulate a client built without work, talking to the same server.
+    monkeypatch.setattr(mcp, "TOOLS", [t for t in original if t["name"] != "sodus_work"])
+    view = context(project="a")
+    assert view["client"]["refresh_recommended"]
+    assert view["client"]["missing_on_bridge"] == ["sodus_work"]
+    assert view["client"]["missing_on_daemon"] == []
+    assert view["client"]["host_tools_observed"] is False
+
+
+def test_role_sources_distinguish_builtin_configured_and_inherited(home):
+    roles = context(project="a")["runtime"]["roles"]
+    assert roles["executor"]["source"] == roles["planner"]["source"] == "builtin"
+    assert roles["plan_review"]["source"] == "unset"
+    config.config_path().write_text(json.dumps({"routing": {"default": "codex", "planner": "dsh"}}))
+    roles = context(project="a")["runtime"]["roles"]
+    assert roles["executor"]["source"] == "routing.default"
+    assert roles["planner"]["source"] == "routing.planner"
+    assert roles["plan_review"]["source"] == "routing.planner"
+    assert roles["plan_review"]["route"] == "dsh"
+    config.config_path().write_text(json.dumps({"routing": {"default": "codex", "plan_review": "auto"}}))
+    role = context(project="a")["runtime"]["roles"]["plan_review"]
+    assert role["route"] is None and role["source"] == "invalid"
+    assert db.count_runs() == 0
+
+
+
+def test_context_reports_parameter_drift_without_sending_schema_to_the_model(home, monkeypatch):
+    from copy import deepcopy
+    before = db.count_runs()
+    old = deepcopy(mcp.TOOLS)
+    status = next(t for t in old if t["name"] == "sodus_run_status")["inputSchema"]
+    for key in ("after", "wait_ms"):
+        status["properties"].pop(key)
+    monkeypatch.setattr(mcp, "TOOLS", old)
+    result = context(project="a")
+    client_view = result["client"]
+    assert not client_view["missing_on_bridge"] and not client_view["missing_on_daemon"]
+    assert client_view["refresh_recommended"] and not client_view["host_tools_observed"]
+    changes = client_view["changed_inputs"]
+    assert list(changes) == ["sodus_run_status"]
+    assert changes["sodus_run_status"] == {
+        "only_on_daemon": ["after", "wait_ms"], "only_on_bridge": [], "modified": [],
+        "fallback": "sodus debug watch <run-id> --after <seq>",
+    }
+    assert "input_schemas" not in result["runtime"]
+    assert db.count_runs() == before
+
+
+def test_context_matching_catalog_has_no_schema_payload_or_false_warning(home):
+    result = context(project="a")
+    assert not result["client"]["refresh_recommended"]
+    assert result["client"]["changed_inputs"] == {}
+    assert "input_schemas" not in result["runtime"]
+    assert "compatibility" not in result["runtime"]
+    # Old clients omit the handshake header. They still get an actionable hint.
+    view = client.call("GET", "/context?project=a")["runtime"]
+    assert "input_schemas" not in view
+    status = view["compatibility"]["sodus_run_status"]
+    assert status["optional"] == ["after", "wait_ms"]
+    assert status["fallback"] == "sodus debug watch <run-id> --after <seq>"
+
+
+def test_context_distinguishes_unknown_schema_from_no_changes(home, monkeypatch):
+    before = context(project="a")["runtime"]
+    for schemas in (None, {}, {"unsafe": "ignore me"}):
+        remote = dict(before, tool_catalog="1234567890abcdef", input_schemas=schemas)
+        monkeypatch.setattr(client, "call", lambda *a, **k: dict(context_version=1, runtime=remote))
+        data = context(project="a")
+        assert data["client"]["refresh_recommended"]
+        assert data["client"]["changed_inputs"] is None
+        assert "input_schemas" not in data["runtime"]
+
+
+def test_context_reports_changed_required_and_removed_fields_without_values(home, monkeypatch):
+    from copy import deepcopy
+    local = deepcopy(mcp.TOOLS)
+    schema = next(t for t in local if t["name"] == "sodus_work")["inputSchema"]
+    schema["properties"]["private_arg"] = {"type": "string", "default": "never-echo"}
+    schema["properties"]["offset"]["minimum"] = 7
+    schema["required"] = ["project"]
+    monkeypatch.setattr(mcp, "TOOLS", local)
+    data = context(project="a")
+    change = data["client"]["changed_inputs"]["sodus_work"]
+    assert change["only_on_bridge"] == ["private_arg"] and change["only_on_daemon"] == []
+    assert change["modified"] == ["offset", "project"]
+    assert "never-echo" not in str(data)

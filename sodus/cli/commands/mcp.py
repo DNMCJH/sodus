@@ -31,10 +31,6 @@ COMMAND = _mcp_command()
 ARGS = ["-m", "sodus", "mcp"]
 
 
-def _toml_string(value):
-    return '"' + value.replace('\\', '\\\\').replace('"', '\\"') + '"'
-
-
 def add_install(parser):
     sub = parser.add_subparsers(dest="mcp_command")
     p = sub.add_parser("install", help="configure Codex / Claude / DSH / opencode / Pi / agy MCP")
@@ -47,6 +43,22 @@ def add_install(parser):
     p.add_argument("--opencode-config", help="override opencode config file path")
     p.set_defaults(func=install, needs_daemon=False)
 
+    p = sub.add_parser("guidance", help="preview Sodus guidance in local host instruction files")
+    p.add_argument("--host", choices=config.HARNESS_VENDORS)
+    p.add_argument("--remove", action="store_true", help="preview removal of the managed block")
+    p.add_argument("--apply", metavar="PREVIEW", help="apply an exact preview for one host")
+    p.set_defaults(func=guidance_cmd, needs_daemon=False, skip_setup=True)
+
+
+def guidance_cmd(args):
+    from ... import agents_rules
+    try:
+        result = agents_rules.guidance(args.host, remove=args.remove, apply=args.apply)
+    except OSError as exc:
+        raise ValueError("failed to update host guidance") from exc
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
 
 def _yaml():
     try:
@@ -56,50 +68,81 @@ def _yaml():
         raise ValueError("DSH 配置需要 PyYAML；请安装 PyYAML") from None
 
 
+def _protected(entry):
+    """Never take over an explicitly disabled or remote connection by installing locally."""
+    if entry.get("enabled") is False or entry.get("disabled") is True:
+        return "disabled"
+    if ("url" in entry or "serverUrl" in entry or
+            entry.get("type") in ("http", "sse", "remote", "streamable-http")):
+        return "remote"
+    return None
+
+
+def _codex(text, uninstall):
+    data = tomllib.loads(text)
+    servers = data.get("mcp_servers", {})
+    if not isinstance(servers, dict):
+        raise ValueError("mcp_servers must be a table")
+    current = servers.get("sodus")
+    if current is not None and not isinstance(current, dict):
+        raise ValueError("sodus must be a table")
+    launch = {"command": COMMAND, "args": ARGS}
+    expected = {**(current or {}), **launch}
+    state = "missing" if current is None else "configured" if current == expected else "drift"
+    if not uninstall:
+        protected = _protected(current or {})
+        if protected or state == "configured":
+            return protected or state, text
+    elif current is None:
+        return state, text
+
+    # Only the parent table owns launch fields. Subtables belong to the user.
+    headers = list(re.finditer(r'(?m)^[ \t]*(\[\[?[^\n]+\]\]?)[ \t]*(?:#.*)?$', text))
+    spans = []
+    for i, match in enumerate(headers):
+        parsed = tomllib.loads(match.group(1).strip()).get("mcp_servers", {})
+        if isinstance(parsed, dict) and "sodus" in parsed and (uninstall or parsed["sodus"] == {}):
+            end = headers[i + 1].start() if i + 1 < len(headers) else len(text)
+            spans.append((match.start(), end))
+    if current is not None and not spans:
+        raise ValueError("cannot safely edit an inline or implicit sodus table")
+
+    updated = text
+    if current is None:
+        updated = text.rstrip() + "\n\n[mcp_servers.sodus]\n"
+        for key, value in launch.items():
+            updated += f"{key} = {json.dumps(value, ensure_ascii=False)}\n"
+    for start, end in reversed(spans):
+        block = "" if uninstall else updated[start:end]
+        if not uninstall:
+            for key, value in launch.items():
+                if current.get(key) == value:
+                    continue
+                line = f"{key} = {json.dumps(value, ensure_ascii=False)}"
+                pattern = rf"(?m)^[ \t]*{key}[ \t]*=.*$"
+                block, count = re.subn(pattern, lambda _: line, block)
+                if not count:
+                    block += ("" if block.endswith("\n") else "\n") + line + "\n"
+        updated = updated[:start] + block + updated[end:]
+
+    # Check the entire parsed document, including user fields under sodus.env.
+    if uninstall:
+        servers.pop("sodus")
+    else:
+        servers["sodus"] = expected
+    after = tomllib.loads(updated)
+    data.setdefault("mcp_servers", servers)
+    after.setdefault("mcp_servers", {})
+    if after != data:
+        raise ValueError("cannot safely preserve TOML settings")
+    return state, updated
+
+
 def _merge(host, text, uninstall):
-    expected = {"command": COMMAND, "args": ARGS}
     if host == "codex":
-        data = tomllib.loads(text)
-        servers = data.get("mcp_servers", {})
-        if not isinstance(servers, dict):
-            raise ValueError("mcp_servers must be a table")
-        current = servers.get("sodus")
-        if current is not None:
-            expected = dict(current)
-            expected.update({"command": COMMAND, "args": ARGS})
-        # Preserve every byte outside our table, including comments and order.
-        headers = list(re.finditer(r'(?m)^[ \t]*(\[\[?[^\n]+\]\]?)[ \t]*(?:#.*)?$', text))
-        spans = []
-        for i, match in enumerate(headers):
-            name = match.group(1).strip()
-            # tomllib handles quoted table keys without guessing their spelling.
-            parsed = tomllib.loads(name)
-            if isinstance(parsed.get('mcp_servers'), dict) and 'sodus' in parsed['mcp_servers']:
-                spans.append((match.start(), headers[i+1].start() if i+1 < len(headers) else len(text)))
-        if current is not None and not spans:
-            raise ValueError("sodus uses an inline/dotted TOML table; refusing unsafe edit")
-        updated = text
-        for start, end in reversed(spans):
-            block = updated[start:end]
-            if not uninstall:
-                block = re.sub(r'(?m)^command\s*=.*$', lambda _: 'command = ' + _toml_string(COMMAND), block)
-                block = re.sub(r'(?m)^args\s*=.*$', 'args = ["-m", "sodus", "mcp"]', block)
-                if not re.search(r'(?m)^command\s*=', block): block += 'command = ' + _toml_string(COMMAND) + '\n'
-                if not re.search(r'(?m)^args\s*=', block): block += 'args = ["-m", "sodus", "mcp"]\n'
-            updated = updated[:start] + ('' if uninstall else block) + updated[end:]
-        if not uninstall and current is None:
-            updated = updated.rstrip() + '\n\n[mcp_servers.sodus]\ncommand = ' + _toml_string(COMMAND) + '\nargs = ["-m", "sodus", "mcp"]\n'
-        after = tomllib.loads(updated)
-        # Never let a textual table edit silently consume another host setting.
-        before_other = dict(data)
-        after_other = dict(after)
-        for obj in (before_other, after_other):
-            tables = dict(obj.get("mcp_servers", {}))
-            tables.pop("sodus", None)
-            obj["mcp_servers"] = tables
-        if before_other != after_other:
-            raise ValueError("cannot safely preserve unrelated TOML settings")
-    elif host in ("claude", "opencode", "pi", "agy"):
+        return _codex(text, uninstall)
+    expected = {"command": COMMAND, "args": ARGS}
+    if host in ("claude", "opencode", "pi", "agy"):
         data = json.loads(text) if text.strip() else {}
         key = 'mcp' if host == 'opencode' else 'mcpServers'
         if not isinstance(data, dict) or not isinstance(data.get(key, {}), dict):
@@ -107,6 +150,9 @@ def _merge(host, text, uninstall):
         current = data.get(key, {}).get('sodus')
         if current is not None and not isinstance(current, dict):
             raise ValueError("sodus must be an object")
+        protected = _protected(current or {})
+        if protected and not uninstall:
+            return protected, text
         if host == "opencode":
             expected = {"type": "local", "command": [COMMAND, *ARGS], "enabled": True}
         elif host == "claude":
@@ -124,7 +170,10 @@ def _merge(host, text, uninstall):
         try:
             data = yaml.safe_load(text) if text.strip() else []
         except yaml.YAMLError as exc:
-            raise ValueError(str(exc)) from None
+            # PyYAML includes the original line, which may contain inline credentials.
+            mark = getattr(exc, "problem_mark", None)
+            where = f" at line {mark.line + 1}" if mark else ""
+            raise ValueError("invalid DSH YAML" + where) from None
         if not isinstance(data, list):
             raise ValueError("cordis.patch.yml must contain a patch array")
         expected = {"name": "@deepseek-ai/dsh-mcp-client", "config": dict(expected, serverName="sodus", transport="stdio", toolCallTimeoutMs=600000)}
@@ -138,7 +187,13 @@ def _merge(host, text, uninstall):
             for entry in entries:
                 if isinstance(entry, dict) and entry.get('name') == expected['name'] and isinstance(entry.get('config'), dict) and entry['config'].get('serverName') == 'sodus':
                     matches.append(entry)
-        current = matches[0] if len(matches) == 1 else (None if not matches else {})
+        if len(matches) > 1 and not uninstall:
+            raise ValueError("multiple DSH sodus entries; refusing to merge different settings")
+        current = matches[0] if matches else None
+        if current and not uninstall:
+            protected = _protected(current) or _protected(current["config"])
+            if protected:
+                return protected, text
         for patch in data:
             if 'insert' in patch:
                 patch['insert'] = [e for e in patch['insert'] if e not in matches]
@@ -184,7 +239,7 @@ def install(args):
             text = path.read_text(encoding='utf-8') if path.exists() else ''
             state, updated = _merge(host, text, args.uninstall)
             print(f'{host}: {state} ({path})')
-            if args.check:
+            if args.check or state in ("disabled", "remote"):
                 failed |= state != 'configured'
             elif updated != text:
                 if args.dry_run:
@@ -204,6 +259,9 @@ def install(args):
                     finally:
                         if os.path.exists(temp_name):
                             os.unlink(temp_name)
+        except (json.JSONDecodeError, tomllib.TOMLDecodeError, UnicodeError):
+            print(f"{host}: drift — invalid configuration syntax or encoding; no changes")
+            failed = True
         except (ValueError, OSError, TypeError) as exc:
             print(f'{host}: drift — 配置无效，未写入：{exc}')
             failed = True

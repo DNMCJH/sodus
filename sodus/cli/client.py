@@ -174,14 +174,22 @@ def watch(rid: str, after: int = 0) -> int:
     restarts = 0
     while True:
         try:
-            run = call("GET", f"/runs/{rid}")
-            for ev in call("GET", f"/runs/{rid}/events?after={seen}"):
-                seen = max(seen, ev["seq"])
+            run = call("GET", f"/runs/{rid}?wait_ms=10000&after={seen}")
+            live = "events" in run
+            events = run["events"] if live else call("GET", f"/runs/{rid}/events?after={seen}")
+            for ev in events:
+                if ev["seq"] <= seen:
+                    continue
+                seen = ev["seq"]
                 line = fmt_event(ev)
                 if line is not None:
                     print(line, flush=True)
-            if run.get("status") in ("completed", "failed"):
+            if run.get("more") or (not live and len(events) == 500):
+                continue
+            if run.get("status") in ("completed", "failed", "stalled"):
                 return 0 if run["status"] == "completed" else 1
+            if live:
+                continue
         except (TimeoutError, ConnectionError, http.client.HTTPException):
             # A long tool call can leave the event connection idle past the
             # socket timeout. That is a quiet run, not a dead one: reconnect

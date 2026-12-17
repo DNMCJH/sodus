@@ -6,7 +6,13 @@
 本地多 agent 任务编排器。不重写 agent loop，把 Claude Code / Codex / DSH / MiniMax 当 worker 驱动，
 自己只管任务、会话、产物、交接和审计。产品原则见 [docs/vision.md](docs/vision.md)。
 
-## 本地开发版 0.19.0.dev0
+## 本地开发版 0.20.0.dev2
+
+新旧连接的工具数量相同时，参数仍可能不同。用 `sodus_context` 查看 `client.changed_inputs`。本机执行 `sodus mcp guidance` 可预览宿主说明和旧规则冲突，默认不写文件。参见[宿主说明与兼容检查](docs/mcp.md#宿主说明与兼容检查)。
+
+用 `sodus show task-…` 查看新运行的阶段耗时。增量观察用 `sodus_run_status` 的 `after` 与 `wait_ms` 参数。参见[耗时口径与复测](docs/cli.md#耗时口径与复测)和[等待与风险信号](docs/mcp.md#等待和提前发现问题)。
+
+从[架构与代码导航](docs/architecture.md#从用户动作找到代码)了解项目。旧会话没有新版工具时，可调用已有的 `sodus_capabilities` 查看响应端版本和只读 CLI 入口。用 `sodus context` 查看执行、规划与评审路由的选择依据。配置检查会保留已停用的连接，详见 [MCP 接入](docs/mcp.md)。
 
 用 `sodus work --project example` 从项目找回任务、会话和下一步。用 `--query` 筛选标题，按输出的 `sodus show` 命令核对证据。只想让已经处理过的工作退出日常列表时，用 `sodus work <task-id> --archive --reason "已在外部核对"` 预览，再按回执操作。归档可恢复，遇到新执行或证据变化会重新显示。详见[找回与收尾](docs/cli.md#找回与收尾)。
 

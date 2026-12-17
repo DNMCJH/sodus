@@ -174,6 +174,7 @@ def mcp_status_payload(run_id: str) -> dict:
         "started_at": started,
         "ended_at": ended,
         "duration_s": round(ended - started, 3) if started and ended else None,
+        "timing": usage.raw.get("timing"),
         "error": run.get("error") or "",
         # Same shape as always: counts are zero when unrecorded (a caller
         # adding them up wants a number), money is None when unpriced, and an
@@ -225,11 +226,18 @@ class Handler(BaseHTTPRequestHandler):
             except OSError:
                 pass
 
+    def _serve_request(self, handler) -> None:
+        if self.path.startswith("/runs/") or self.path == "/runs":
+            with db.connection_scope():
+                self._guard(handler)
+        else:
+            self._guard(handler)
+
     def do_GET(self) -> None:
-        self._guard(self._get)
+        self._serve_request(self._get)
 
     def do_POST(self) -> None:
-        self._guard(self._post)
+        self._serve_request(self._post)
 
     def _body(self) -> dict:
         length = int(self.headers.get("Content-Length") or 0)
@@ -369,13 +377,14 @@ class Handler(BaseHTTPRequestHandler):
             return _json(self,200,data)
 
         if path == "/context":
-            from . import project_context
+            from . import project_context, mcp_catalog
             try:
                 if qs.keys() - {"project","days","all","cwd"} or any(len(v)!=1 for v in qs.values()):
                     raise ValueError("invalid context query")
                 data=project_context.read(
                     project=qs.get("project",[""])[0],cwd=qs.get("cwd",[""])[0],
                     days=int(qs.get("days",["14"])[0]), all_projects=qs.get("all",["0"])[0] in ("1","true"))
+                mcp_catalog.negotiate(data["runtime"], self.headers.get("X-Sodus-Tool-Catalog"))
             except (ValueError,OSError) as exc:
                 return _json(self,400,{"error":str(exc)})
             return _json(self,200,data)
@@ -539,7 +548,23 @@ class Handler(BaseHTTPRequestHandler):
             rid = parts[2]
             if len(parts) == 3:
                 evidence.fresh_cache()
-                run = db.get_run(rid)
+                if "wait_ms" in qs:
+                    try:
+                        wait_ms = int(qs["wait_ms"][0])
+                        after = int(qs["after"][0]) if "after" in qs else None
+                        if (len(qs["wait_ms"]) != 1 or len(qs.get("after", ["0"])) != 1
+                                or not 0 <= wait_ms <= 10000
+                                or (after is not None and not 0 <= after < 2**63)):
+                            raise ValueError
+                    except ValueError:
+                        return _json(self, 400, {"error": "invalid wait_ms or after"})
+                    run, events = runner.RUNNER.wait_for_change(rid, wait_ms / 1000, after=after)
+                    if run and after is not None:
+                        # A live tail needs no repeated delivery checks or artifact hashing.
+                        return _json(self, 200, {"id": rid, "status": run["status"],
+                                                "events": events[:500], "more": len(events) > 500})
+                else:
+                    run = db.get_run(rid)
                 if not run:
                     return _json(self, 404, {"error": f"run not found: {rid}"})
                 run["mcp"] = mcp_status_payload(rid)
@@ -718,7 +743,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/runs":
             try:
-                reserved = {}
+                reserved = {"submitted_at": time.time()}
                 if "request_id" in body:
                     rid, replay = db.reserve_run(body)
                     if replay:

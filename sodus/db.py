@@ -11,6 +11,7 @@ import sqlite3
 import time
 import threading
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -351,10 +352,35 @@ _SCHEMA_READY: set[str] = set()
 _CONNECT_LOCK = threading.RLock()
 
 
+_LOCAL = threading.local()
+
+
+@contextmanager
+def connection_scope():
+    """Reuse one idle handle per request or worker, without sharing a transaction."""
+    if hasattr(_LOCAL, "handle"):
+        yield
+        return
+    _LOCAL.handle = None
+    try:
+        yield
+    finally:
+        handle = _LOCAL.handle
+        del _LOCAL.handle
+        if handle:
+            handle[1].close()
+
+
 def connect() -> sqlite3.Connection:
-    # Concurrent first requests must not race WAL setup and schema migration.
+    cached = getattr(_LOCAL, "handle", None)
+    if cached and cached[0] == config.HOME and not cached[1].in_transaction:
+        return cached[1]
+    # Never let an inner 'with connect()' commit a caller's active transaction.
     with _CONNECT_LOCK:
-        return _connect()
+        conn = _connect()
+    if cached is None and hasattr(_LOCAL, "handle"):
+        _LOCAL.handle = (config.HOME, conn)
+    return conn
 
 
 def _connect() -> sqlite3.Connection:
@@ -1298,14 +1324,19 @@ def next_seq(rid: str) -> int:
     return (row["m"] or 0) + 1
 
 
-def append_event(rid: str, seq: int, etype: str, payload: dict, version: int = 1) -> dict:
-    ev = {"run_id": rid, "seq": seq, "type": etype, "payload": payload, "ts": now()}
+def append_event(rid: str, seq: int | None, etype: str, payload: dict, version: int = 1) -> dict:
+    encoded = json.dumps(payload, ensure_ascii=False)
     with connect() as c:
+        if seq is None:
+            # Allocate and commit on one connection. No writer lock while awaiting stdout.
+            c.execute("BEGIN IMMEDIATE")
+            seq = c.execute("SELECT COALESCE(MAX(seq),0)+1 FROM event WHERE run_id=?", (rid,)).fetchone()[0]
+        ts = now()
         c.execute(
             "INSERT INTO event(version, run_id, seq, type, payload_json, ts) VALUES(?,?,?,?,?,?)",
-            (version, rid, seq, etype, json.dumps(payload, ensure_ascii=False), ev["ts"]),
+            (version, rid, seq, etype, encoded, ts),
         )
-    return ev
+    return {"run_id": rid, "seq": seq, "type": etype, "payload": payload, "ts": ts}
 
 
 def events_after(rid: str, after: int = 0, limit: int = 500) -> list[dict]:
