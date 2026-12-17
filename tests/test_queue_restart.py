@@ -83,6 +83,7 @@ def test_restart_after_owner_exit_rechecks_living_worker(tmp_path):
         """)
         run("""
             a,b=json.loads((base/"ids.json").read_text())
+            trace("before_server")
             with server._QuietServer(("127.0.0.1",0),server.Handler) as http:
                 trace("restart_bound")
                 th=threading.Thread(target=server._serve_bound,args=(http,http.server_port,"127.0.0.1"),daemon=True)

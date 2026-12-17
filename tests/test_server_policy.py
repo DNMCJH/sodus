@@ -141,3 +141,12 @@ def test_a_real_handler_crash_is_logged_and_answered(monkeypatch):
     assert replies == [(500, {"error": "internal error"})]
     assert "handler crashed" in logged[0]
     assert "ValueError: bad json" in logged[0]
+
+
+def test_loopback_startup_never_waits_for_reverse_dns(monkeypatch):
+    import socket
+    def unsupported(*args):
+        pytest.fail("local daemon tried reverse DNS during startup")
+    monkeypatch.setattr(socket, "getfqdn", unsupported)
+    with server._QuietServer(("127.0.0.1",0),server.Handler) as srv:
+        assert srv.server_port > 0 and srv.server_name == "127.0.0.1"

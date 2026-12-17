@@ -7,6 +7,7 @@ import hmac
 import json
 import os
 import socket
+import socketserver
 import queue
 import re
 import subprocess
@@ -933,7 +934,10 @@ class _QuietServer(ThreadingHTTPServer):
     def server_bind(self):
         if os.name == 'nt':
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-        super().server_bind()
+        # HTTPServer uses getfqdn here. This local service does not need a DNS
+        # lookup to report its own bound address, including during recovery.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
     def handle_error(self, request, client_address) -> None:
         if _is_disconnect(sys.exc_info()[1]):
