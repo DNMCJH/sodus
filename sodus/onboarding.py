@@ -196,6 +196,7 @@ def check(host):
 def add(sub):
     parser = sub.add_parser("setup", help="inspect hosts without sending a model request")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--open", action="store_true", help="open the local Sodus window on demand")
     mode.add_argument("--host", choices=config.HARNESS_VENDORS)
     mode.add_argument("--undo", action="store_true", help="preview undo for the last connection")
     parser.add_argument("--check", action="store_true", help="check the expected local bridge without a model request")
@@ -209,6 +210,11 @@ def add(sub):
 
 
 def run(args):
+    if args.open:
+        if any([args.json,args.check,args.apply,args.workspace,args.billing,args.included,args.background]):
+            raise ValueError("--open does not accept configuration changes")
+        from .desk import launch
+        return launch()
     if args.check:
         if not args.host or any([args.apply,args.billing,args.workspace,args.included,args.background]):
             raise ValueError("--check requires just --host")

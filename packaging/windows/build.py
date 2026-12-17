@@ -42,6 +42,14 @@ def stage(target: Path) -> str:
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / rel, dest)
     shutil.copyfile(ROOT / "openapi.yaml", runtime / "openapi.yaml")
+    for folder, source, assets in (
+        ("web", ROOT/"web", ["index.html","app.js","app.css"]),
+        ("branding", ROOT/"docs/branding/sodus", ["sodus-mark.svg","sodus-mark-reverse.svg","sodus-favicon.ico"]),
+    ):
+        destination = runtime / "share" / "sodus" / folder
+        destination.mkdir(parents=True)
+        for asset in assets:
+            shutil.copyfile(source / asset, destination / asset)
     for name in ("sodus.cmd", "sodus-shell.cmd"):
         shutil.copyfile(HERE / name, target / name)
     subprocess.run([runtime / "python.exe", "-c",

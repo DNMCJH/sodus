@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Sodus</title>
+  <link rel="icon" href="/favicon.ico">
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <aside id="rail">
+    <div class="brand"><span class="mark"></span>sodus</div>
+    <nav id="navigation" aria-label="工作台"></nav>
+    <div class="railTitle">项目<button class="icon" id="add" aria-label="添加项目"></button></div>
+    <div id="projects"></div>
+    <div class="railFooter" id="service"></div>
+  </aside>
+  <button id="scrim" aria-label="关闭导航" hidden></button>
+  <section id="workspace">
+    <header>
+      <button class="icon" id="menu" aria-label="打开导航" aria-controls="rail" aria-expanded="false"></button>
+      <span id="breadcrumb">Sodus</span>
+      <div class="spacer"></div>
+      <button class="icon" id="refresh" aria-label="刷新"></button>
+      <button class="icon" id="theme" aria-label="切换深浅色"></button>
+    </header>
+    <main id="main" tabindex="-1"><div class="loading">正在检查本机设置…</div></main>
+  </section>
+  <dialog aria-labelledby="dialogTitle"><div id="surface"></div></dialog>
+  <div role="status" id="toast" hidden></div>
+  <noscript>此窗口需要 JavaScript。也可在命令行中运行 sodus setup。</noscript>
+</body>
+</html>
