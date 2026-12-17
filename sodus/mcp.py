@@ -194,6 +194,9 @@ def _work(args: dict) -> dict:
             if type(args[k]) is not int:
                 raise ToolError("invalid work page")
             query[k] = args.pop(k)
+    if _boolean(args, "brief"):
+        query["brief"] = 1
+        query.setdefault("view", "all")
     _no_extra(args)
     if not any(k in query for k in ("project", "task_id", "cwd")):
         query["cwd"] = str(Path.cwd().resolve())
@@ -203,8 +206,8 @@ def _work(args: dict) -> dict:
     if "task_id" in query:
         query.setdefault("view", "all")
     data = _http("GET", "/work?" + urlencode(query))
-    if data.get("work_version") != 1:
-        raise ToolError("daemon lacks work lookup")
+    if data.get("work_version") != 1 or ("brief" in query and "brief" not in data):
+        raise ToolError("daemon lacks requested work lookup")
     return data
 
 
@@ -444,8 +447,8 @@ def _handoff_decisions(args: dict) -> dict:
     status = _string(args, 'status', required=False, default='open') or 'open'
     cwd = _string(args, 'cwd', required=False)
     _no_extra(args)
-    if status not in ('open', 'deferred', 'all'):
-        raise ToolError('status 必须是 open、deferred 或 all')
+    if status not in ('open', 'deferred', 'decided', 'all'):
+        raise ToolError('status 必须是 open、deferred、decided 或 all')
     params: dict[str, str] = {'status': status}
     if all_projects:
         params['all'] = '1'

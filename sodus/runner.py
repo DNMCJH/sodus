@@ -1685,6 +1685,12 @@ class Runner:
             BUS.publish({"run_id": rid, **{k: ev[k] for k in ("seq", "type", "payload", "ts")}})
         except Exception:
             pass
+        if etype in ("run.completed", "run.failed"):
+            try:
+                from .handoff_refresh import after_run
+                after_run(rid)
+            except Exception:
+                logging.getLogger(__name__).warning("Could not schedule handoff refresh for %s", rid)
 
     def _fail(self, rid: str, message: str) -> None:
         with self.lock:

@@ -101,6 +101,7 @@ TOOLS: list[dict] = [
         "inputSchema": _schema({
             "project": {"type":"string"}, "cwd":{"type":"string"}, "task_id":{"type":"string"},
             "query": {"type":"string","description":"标题片段或完整任务、执行 ID"},
+            "brief": {"type":"boolean","description":"按标题找回进度时优先使用。仅在唯一匹配时提取最新修订、机器及外部验收和下一步。包含归档，不能翻页。"},
             "session": {"type":"string","description":"本工具返回的会话键"},
             "view": {"type":"string","enum":["active","archived","deferred","all"]},
             "limit": {"type":"integer","minimum":1,"maximum":50},
@@ -336,6 +337,6 @@ TOOLS.append({
     'inputSchema': _schema({
         'cwd': {'type': 'string', 'description': '项目目录；all=false 且不传时默认调用方当前目录'},
         'all': {'type': 'boolean', 'description': 'true = 聚合全部已知项目的待拍板决策', 'default': False},
-        'status': {'type': 'string', 'enum': ['open', 'deferred', 'all'], 'default': 'open'},
+        'status': {'type': 'string', 'enum': ['open', 'deferred', 'decided', 'all'], 'default': 'open'},
     }),
 })

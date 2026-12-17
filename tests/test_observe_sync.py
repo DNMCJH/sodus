@@ -50,3 +50,35 @@ def test_a_failed_sweep_is_logged_and_survived(monkeypatch):
         pass
     assert seen["sleeps"] == 1
     assert any("database is locked" in line for line in logged)
+
+
+def test_no_discovery_or_new_connection_imports_external_history(tmp_path,monkeypatch):
+    import json
+    from sodus import config
+    monkeypatch.delenv("SODUS_OBSERVE_SYNC",raising=False)
+    monkeypatch.setattr(config,"HOME",tmp_path/"new")
+    assert not observe_sync.enabled()
+    assert not config.HOME.exists()
+    config.ensure_dirs()
+    config.config_path().write_text(json.dumps({"automation":{"level":1}}))
+    assert not observe_sync.enabled()
+    config.config_path().write_text(json.dumps({"daemon":{"observe_dsh":True}}))
+    assert observe_sync.enabled()
+    monkeypatch.setenv("SODUS_OBSERVE_SYNC","0")
+    assert not observe_sync.enabled()
+
+
+def test_legacy_import_requires_existing_workspace_history(tmp_path,monkeypatch):
+    from sodus import config,db
+    monkeypatch.setattr(config,"HOME",tmp_path/"state")
+    monkeypatch.setenv("SODUS_WORKSPACE","original")
+    monkeypatch.delenv("SODUS_OBSERVE_SYNC",raising=False)
+    config.ensure_dirs()
+    config.config_path().write_text('{"routing":{"default":"native-codex"}}')
+    assert not observe_sync.enabled()
+    with db.connect() as c:
+        c.execute("INSERT INTO observation(id,workspace_id,harness,project,session_id,seq,at,tokens_json)"
+                  " VALUES('sample','original',?,'project','s',1,1,'{}')",(observe.HARNESS,))
+    assert observe_sync.enabled()
+    monkeypatch.setenv("SODUS_WORKSPACE","fresh")
+    assert not observe_sync.enabled()

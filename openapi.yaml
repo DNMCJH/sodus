@@ -592,6 +592,7 @@ paths:
       - {name: directory_root, in: query, schema: {type: string}, description: Exact directory index for unregistered work. No file access is granted.}
       - {name: task_id, in: query, schema: {type: string}}
       - {name: query, in: query, schema: {type: string}, description: Title substring or exact task or run ID}
+      - {name: brief, in: query, schema: {type: boolean}, description: Resolve one current match including archived work}
       - {name: session, in: query, schema: {type: string}, description: Workspace-scoped session key returned by this endpoint}
       - {name: view, in: query, schema: {type: string, enum: [active, archived, deferred, all], default: active}}
       - {name: offset, in: query, schema: {type: integer, minimum: 0, default: 0}}

@@ -372,9 +372,15 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/work":
             from . import work
             try:
-                if qs.keys() - {"project","cwd","task_id","session","query","view","limit","offset","directory_root"} or any(len(v) != 1 for v in qs.values()):
+                if qs.keys() - {"project","cwd","task_id","session","query","view","limit","offset","directory_root","brief"} or any(len(v) != 1 for v in qs.values()):
                     raise ValueError("invalid work query")
                 params = {k: int(v[0]) if k in ("limit","offset") else v[0] for k,v in qs.items()}
+                if "brief" in params:
+                    if params["brief"] not in ("1","0","true","false"):
+                        raise ValueError("invalid brief")
+                    params["brief"] = params["brief"] in ("1","true")
+                    if params["brief"]:
+                        params.setdefault("view","all")
                 data = work.read(**params)
             except (ValueError, KeyError, OSError):
                 return _json(self,400,{"error":"invalid or unavailable work scope, filter or page"})

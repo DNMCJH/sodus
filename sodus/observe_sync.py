@@ -15,17 +15,38 @@ Two knobs, both environment variables:
 
 from __future__ import annotations
 
+from contextlib import closing
 import os
+import sqlite3
 import threading
 import time
 
-from . import observe
+from . import config, observe
 
 DEFAULT_SECONDS = 300.0
 
 
 def enabled() -> bool:
-    return os.environ.get("SODUS_OBSERVE_SYNC", "1") != "0"
+    override = os.environ.get("SODUS_OBSERVE_SYNC")
+    if override is not None:
+        return override == "1"
+    settings = config.load_config()
+    service = settings.get("daemon", {})
+    if not isinstance(service, dict):
+        return False
+    if "observe_dsh" in service:
+        return service["observe_dsh"] is True
+    # Preserve previously populated legacy workspaces. A new home or setup
+    # must not turn on an unrelated session importer just by starting the app.
+    path = config.HOME / "sodus.sqlite3"
+    if not settings or "automation" in settings or not path.is_file():
+        return False
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro", uri=True)) as c:
+            return c.execute("SELECT 1 FROM observation WHERE workspace_id=? AND harness=? LIMIT 1",
+                             (config.workspace_id(), observe.HARNESS)).fetchone() is not None
+    except sqlite3.Error:
+        return False
 
 
 def interval() -> float:
@@ -60,7 +81,7 @@ def _loop(log) -> None:
 def start(log=lambda _msg: None) -> threading.Thread | None:
     """Start the sweep thread; returns None when it is switched off."""
     if not enabled():
-        log("observe sync disabled (SODUS_OBSERVE_SYNC=0)")
+        log("observation import is off for this workspace")
         return None
     log(f"observe sync: every {interval():.0f}s")
     thread = threading.Thread(

@@ -51,12 +51,15 @@ def add(sub) -> None:
     group.add_argument("--cwd")
     group.add_argument("--unassigned", action="store_true", help="local lookup with --query or --session")
     p.add_argument("--query", help="title substring or exact task/run ID")
+    p.add_argument("--brief", action="store_true", help="resolve one current match, including archived work")
     p.add_argument("--session", help="scoped key returned by work")
     p.add_argument("--view", choices=("active", "archived", "deferred", "all"))
     p.add_argument("--limit", type=int, default=10)
     p.add_argument("--offset", type=int, default=0)
     group = p.add_mutually_exclusive_group()
     group.add_argument("--archive", action="store_true")
+    group.add_argument("--elsewhere", action="store_true", help="already delivered elsewhere, without changing verification")
+    group.add_argument("--belongs-to", help="correct ownership, or use auto to follow folders")
     group.add_argument("--restore", action="store_true")
     group.add_argument("--defer-until", help="ISO 8601 date with time zone or Unix timestamp")
     p.add_argument("--reason", default="")
@@ -239,15 +242,22 @@ def _display(value):
 
 
 def work_cmd(args) -> int:
-    if args.archive or args.restore or args.defer_until is not None:
+    if args.archive or args.restore or args.elsewhere or args.belongs_to or args.defer_until is not None:
         from ... import work
         _deny_worker()
-        if not args.task_id or any((args.project, args.cwd, args.unassigned, args.session, args.query, args.view, args.offset)):
+        if not args.task_id or any((args.project, args.cwd, args.unassigned, args.session, args.query, args.view, args.offset, args.brief)):
             raise ValueError("filing requires an exact task ID without filters")
-        action = "archive" if args.archive else "restore" if args.restore else "defer"
-        result = work.change(args.task_id, action, reason=args.reason, next_step=args.next_step,
-                             due_at=_due_at(args.defer_until) if args.defer_until is not None else None,
-                             apply=args.apply)
+        if args.belongs_to:
+            if not args.reason.strip() or args.next_step:
+                raise ValueError("project correction requires a reason and no next step")
+            from ... import project_context
+            result = project_context.link(args.task_id, args.belongs_to, reason=args.reason,
+                                          dry_run=not args.apply, expect=args.apply or None)
+        else:
+            action = "elsewhere" if args.elsewhere else "archive" if args.archive else "restore" if args.restore else "defer"
+            result = work.change(args.task_id, action, reason=args.reason, next_step=args.next_step,
+                                 due_at=_due_at(args.defer_until) if args.defer_until is not None else None,
+                                 apply=args.apply)
         print(json.dumps(result, indent=2, ensure_ascii=False))
         if not args.json and not result["applied"]:
             print("仅预览。核对所有涉及的项目，在原命令末尾加 --apply " + result["preview"])
@@ -259,18 +269,28 @@ def work_cmd(args) -> int:
         from ..client import local_scope
         query["cwd"] = str(Path(args.cwd or Path.cwd()).expanduser().resolve())
         query.update(local_scope(query["cwd"]))
-    query.update(view=args.view or ("all" if args.task_id else "active"), limit=args.limit, offset=args.offset)
+    query.update(view=args.view or ("all" if args.task_id or args.brief else "active"), limit=args.limit, offset=args.offset)
+    if args.brief:
+        if args.unassigned:
+            raise ValueError("choose one directory or project for a brief")
+        query["brief"] = 1
     if args.unassigned:
         from ... import work
         _deny_worker()
         data = work.read(**query, unassigned=True)
     else:
         data = call("GET", "/work?" + urlencode(query))
-    if data.get("work_version") != 1:
-        raise RuntimeError("daemon does not support work lookup")
+    if data.get("work_version") != 1 or (args.brief and "brief" not in data):
+        raise RuntimeError("daemon does not support requested work lookup")
     if args.json:
         print(json.dumps(data, indent=2, ensure_ascii=False))
         return 0
+    if args.brief:
+        match = data["brief"]["match"]
+        if match == "ambiguous":
+            print("有多个可能的结果，请先确认是哪一项。")
+        elif match == "historical":
+            print("这里只找到旧记录，还需要核对当前任务。")
     if not data["items"]:
         print("目录未唯一匹配，请用 sodus context --all 查看项目。" if not args.unassigned and data["match"] in ("unassigned", "shared")
               else "没有匹配的任务。可用 --view all 查看延期和归档记录。")

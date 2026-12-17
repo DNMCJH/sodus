@@ -397,3 +397,96 @@ def test_new_task_follows_multiple_registered_roots_and_workspace_boundary(home,
     assert not search(session="unknown")["items"]
     monkeypatch.setenv("SODUS_WORKSPACE","different")
     assert not search()["items"]
+
+
+def test_finished_elsewhere_drops_reminder_but_not_cost_or_failure(home,capsys):
+    tid, rid = sample(home,status="failed")
+    sample(home,tid=tid,status="failed")
+    db.update_run(rid,usage_json=json.dumps({"cost":1.75,"currency":"CNY"}))
+    before=project_context.read(project="a")
+    assert "repeated_failure" in {v["kind"] for v in before["insights"]}
+    opts = ("work",tid,"--elsewhere","--reason","delivered in other workspace","--json")
+    preview = cli(capsys,*opts)
+    assert not preview["applied"] and preview["delivery"] == "failed"
+    cli(capsys,*opts,"--apply",preview["preview"])
+    assert search(project="a")["items"]==[]
+    archived,=search(project="a",view="archived")["items"]
+    assert archived["feedback"]=="elsewhere" and archived["delivery"]=="failed"
+    assert "other workspace" not in str(archived)
+    after=project_context.read(project="a")
+    assert "repeated_failure" not in {v["kind"] for v in after["insights"]}
+    assert not after["activity"]["recent_tasks"]
+    assert before["activity"]["costs"]==after["activity"]["costs"]
+    assert after["activity"]["feedback"]["elsewhere"]==1
+    db.revise_task(tid,dict(request_id="new",expected_revision=0,correction="new condition"))
+    again,=search(project="a")["items"]
+    assert again["resurfaced"]=="changed" and again["reopened_because"]=="requirements"
+    assert again["delivery"]=="stale"
+    assert project_context.read(project="a")["activity"]["feedback"]["reopened"]==1
+    assert not project_context.read(project="b")["activity"]["feedback"]["reopened"]
+
+
+def test_correction_cannot_be_replayed_over_a_new_revision(home,capsys):
+    tid, rid=sample(home)
+    opts = ("work",tid,"--belongs-to","b","--reason","operator correction","--json")
+    first = cli(capsys,*opts)
+    assert not first["applied"] and first["affected_runs"]==[rid]
+    db.revise_task(tid,dict(request_id="r",expected_revision=0,correction="change"))
+    with pytest.raises(ValueError,match="preview changed"):
+        cli(capsys,*opts,"--apply",first["preview"])
+    current = cli(capsys,*opts)
+    with pytest.raises(ValueError,match="preview changed"):
+        cli(capsys,*opts,"--reason","different","--apply",current["preview"])
+    cli(capsys,*opts,"--apply",current["preview"])
+    assert not search(project="a")["items"]
+    row,=search(project="b")["items"]
+    assert row["task_id"]==tid and row["attribution"]=="task"
+    assert "operator correction" not in str(row)
+    history=db.events_filtered(tid,("work.corrected",))
+    assert history[-1]["payload"]["reason"]=="operator correction"
+    assert db.get_run(rid)["cwd"]==str(home/"a")
+    revert=("work",tid,"--belongs-to","auto","--reason","restore folder match","--json")
+    cli(capsys,*revert,"--apply",cli(capsys,*revert)["preview"])
+    assert search(project="a")["items"][0]["task_id"]==tid
+
+
+def test_recovery_brief_needs_one_current_match_and_does_not_dispatch(home, monkeypatch):
+    from sodus.cli import client
+    tid,rid=sample(home)
+    assess(home,tid,rid)
+    before=task_context.read(tid)
+    calls=[]
+    api=client.call
+    def trace(method,path,*a,**kw):
+        calls.append((method,path.split("?")[0]))
+        return api(method,path,*a,**kw)
+    monkeypatch.setattr(client,"call",trace)
+    data=search(project="a",query="Release notes",brief=True)
+    summary=data["brief"]
+    assert calls==[("GET","/work")]
+    assert summary["match"]=="unique" and summary["next"]=="review_closure"
+    assert summary["verified"] is False and summary["external"]=="accepted"
+    assert summary["inspect"]=={"task_id":tid,"run_id":rid}
+    assert summary["delivery"]==before["delivery"]=="unverified"
+    assert summary["revision"]==before["task"]["revision"] and db.count_runs()==1
+    assert not any(s in str(summary) for s in ("private request","private review","native-secret",str(home)))
+    db.revise_task(tid,dict(request_id="new-requirement",expected_revision=0,correction="retain data"))
+    stale=search(project="a",query="Release notes",brief=True)["brief"]
+    assert stale["next"]=="apply_revisions" and not stale["external"] and not stale["verified"]
+    sample(home)
+    ambiguous=search(project="a",query="Release notes",brief=True,limit=1)["brief"]
+    assert ambiguous=={"match":"ambiguous","next":"choose_task"}
+    assert search(project="a",query="not present",brief=True)["brief"]["match"]=="missing"
+    assert mcp.call_tool("sodus_work",dict(project="a",query="Release",brief=True,offset=1))["isError"]
+    assert db.count_runs()==2
+
+
+def test_recovery_brief_never_picks_last_of_two_projects_or_treats_archived_as_fresh(home,capsys):
+    tid,rid=sample(home)
+    archive=apply(capsys,tid,"--archive")
+    raw=cli(capsys,"work","--project","a","--query","Release","--brief","--json")
+    assert raw["brief"]["next"]=="archived"
+    sample(home,"b",tid=tid)
+    earlier=search(project="a",query=rid,brief=True)["brief"]
+    assert earlier==dict(match="historical",next="inspect_history")
+    assert db.count_runs()==2 and archive["applied"]

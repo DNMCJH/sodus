@@ -78,7 +78,7 @@ def resolve(name):
     return _by_name(_catalog(), name.strip())
 
 
-def link(subject, target, *, dry_run=False, expect=None):
+def link(subject, target, *, dry_run=False, expect=None, reason=""):
     """A CLI-only override. Appending 'auto' reverts to the next source of evidence."""
     if os.environ.get("SODUS_ROLE") == "worker" or os.environ.get("SODUS_DEPTH", "0") != "0":
         raise ValueError("recursion_denied")
@@ -108,7 +108,11 @@ def link(subject, target, *, dry_run=False, expect=None):
             after = _attribution(row, proposed, catalog, cache)
             if before != after:
                 changes[row["id"]] = (before, after)
-        payload = [ws, subject, previous, target, changes]
+        if len(reason) > 1000:
+            raise ValueError("correction reason is too long")
+        revision = c.execute("SELECT revision FROM task WHERE id=? AND workspace_id=?",
+                             (subject,ws)).fetchone() if key == "task" else None
+        payload = [ws, subject, previous, target, changes, reason, revision[0] if revision else None]
         preview = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
         if expect is not None and expect != preview:
             raise ValueError("project-link preview changed; check affected runs again")
@@ -117,15 +121,21 @@ def link(subject, target, *, dry_run=False, expect=None):
                 "INSERT INTO project_link(workspace_id,subject,target,created_at) VALUES(?,?,?,?)",
                 (ws, subject, target, db.now()),
             )
+            if reason:
+                context = dict(previous=previous, target=target, reason=reason,
+                               revision=revision[0] if revision else None)
+                c.execute("INSERT INTO event(run_id,seq,type,payload_json,ts)"
+                          " SELECT ?,COALESCE(MAX(seq),0)+1,'work.corrected',?,? FROM event WHERE run_id=?",
+                          (subject, json.dumps(context), db.now(), subject))
     return dict(subject=subject, previous=previous, target=target, changed=previous != target,
                 applied=previous != target and not dry_run, affected_runs=list(changes), preview=preview)
 
 
-def _facts(start, end, *, connection=None, subject=""):
+def _facts(start, end, *, connection=None, subject="", task_ids=None):
     if connection is None:
         with db.connect() as c:
             c.execute("BEGIN")
-            return _facts(start, end, connection=c, subject=subject)
+            return _facts(start, end, connection=c, subject=subject, task_ids=task_ids)
     ws = config.workspace_id()
     c = connection
     links = {
@@ -134,18 +144,29 @@ def _facts(start, end, *, connection=None, subject=""):
             "SELECT subject,target FROM project_link WHERE workspace_id=? ORDER BY seq", (ws,)
         )
     }
+    if task_ids is not None and not task_ids:
+        return [], links
+    # Keep the work of matching noisy event histories proportional to the title hits.
+    filters, values = [], []
+    if subject:
+        filters.append("(r.task_id=? OR r.id=?)")
+        values.extend([subject, subject])
+    if task_ids is not None and len(task_ids) <= 400:
+        filters.append("r.task_id IN (" + ",".join("?" for _ in task_ids) + ")")
+        values.extend(task_ids)
+    restrict = "".join(" AND " + item for item in filters)
     rows = c.execute(
         "SELECT r.id,r.task_id,r.agent,r.route,r.provider,r.cwd,r.status,r.started_at,r.ended_at,"
         "r.session_ref_json,r.usage_json,r.task_revision,t.revision,t.status AS task_status,"
         "EXISTS(SELECT 1 FROM event e WHERE e.run_id=r.id AND e.type='assessment.recorded') assessed,"
-        "EXISTS(SELECT 1 FROM artifact a WHERE a.workspace_id=r.workspace_id AND a.run_id=r.id"
-        " AND a.kind='file') produced"
+        "r.id IN (SELECT run_id FROM artifact WHERE workspace_id=? AND kind='file' AND run_id IS NOT NULL) produced"
         " FROM run r LEFT JOIN task t ON t.id=r.task_id AND t.workspace_id=r.workspace_id"
         " WHERE r.workspace_id=? AND r.started_at>=? AND r.started_at<=?"
         " AND COALESCE(NULLIF(r.kind,''),'work')='work'"
+        + restrict +
         " AND NOT EXISTS(SELECT 1 FROM event e WHERE e.run_id=r.id AND e.type='review.done')"
-        " AND (? = '' OR r.task_id=? OR r.id=?) ORDER BY r.started_at,r.rowid",
-        (ws, start, end, subject, subject, subject),
+        " ORDER BY r.started_at,r.rowid",
+        (ws, ws, start, end, *values),
     ).fetchall()
     return rows, links
 
@@ -209,7 +230,7 @@ def _session(row):
     )
 
 
-def _handoff(p, stats, now):
+def _handoff(p, stats, now, *, local=False):
     cfg = config.load_config().get("handoff") or {}
     root = p["primary"]
     path = handoff.console_path(root)
@@ -221,14 +242,20 @@ def _handoff(p, stats, now):
     alternate = (root / "handoff").is_dir() or (root / "HANDOFF").is_file()
     stamp = None
     stale = False
+    changed = False
     if exists:
         try:
             with path.open("r", encoding="utf-8-sig") as f:
-                stamp = datetime.fromisoformat(handoff.field(f.read(8192), "snapshot_at"))
+                header = f.read(8192)
+                stamp = datetime.fromisoformat(handoff.field(header, "snapshot_at"))
+            recorded = handoff.field(header, "head")
+            if local and len(recorded) in (40,64) and all(c in "0123456789abcdef" for c in recorded):
+                actual = handoff.git(root,"rev-parse","HEAD")
+                changed = bool(actual and actual != recorded and not handoff._console_only_commit(root, recorded, path))
             if stamp.tzinfo is None:
                 stamp = stamp.replace(tzinfo=timezone.utc)
             stamp = stamp.timestamp()
-            stale = now - stamp > float(cfg.get("max_age_days", 7)) * 86400 or stamp > now + 60
+            stale = changed or now - stamp > float(cfg.get("max_age_days", 7)) * 86400 or stamp > now + 60
         except (ValueError, TypeError, OverflowError, AttributeError, OSError):
             stale = True
             stamp = None
@@ -249,7 +276,7 @@ def _handoff(p, stats, now):
         alternate=alternate,
         stale=stale,
         reason=(
-            "snapshot"
+            ("head_changed" if changed else "snapshot")
             if exists
             else (
                 "existing_material"
@@ -358,6 +385,7 @@ def _activity(rows):
             "SELECT DISTINCT task_id FROM task_filing WHERE workspace_id=?", (config.workspace_id(),)
         )}
     visibility = Counter()
+    hidden = set()
     accepted = []
     outdated = []
     checks = {}
@@ -427,7 +455,13 @@ def _activity(rows):
             state = ctx["filing"]["state"]
             if state in ("archived", "deferred"):
                 visibility[state] += 1
+                if ctx["filing"]["history"][-1]["action"] == "elsewhere":
+                    visibility["elsewhere"] += 1
+                recent_tasks.pop()
+                hidden.update(r["id"] for r in history)
                 continue
+            if ctx["filing"].get("resurfaced"):
+                visibility["reopened"] += 1
             judgment = (ctx["assessments"] or [{}])[-1]
             if judgment and not judgment.get("current"):
                 outdated.append(tid)
@@ -492,11 +526,11 @@ def _activity(rows):
         "按任务读取交付依据，核对是否还有未完成要求。",
     )
     add(
-        "usage_gap", incomplete, "未计量或存在多次尝试，汇总可能低估总投入。", "检查相应执行的逐次回执。"
+        "usage_gap", [rid for rid in incomplete if rid not in hidden], "未计量或存在多次尝试，汇总可能低估总投入。", "检查相应执行的逐次回执。"
     )
     add(
         "price_gap",
-        unknown_cost,
+        [rid for rid in unknown_cost if rid not in hidden],
         "订阅用量或缺少金额都不能推断为零费用。",
         "按提供方核对费用来源和账单。",
     )
@@ -512,6 +546,7 @@ def _activity(rows):
             in_progress=in_progress,
             assessment_records=sum(r["assessed"] for r, _ in rows),
             current_acceptances=len(accepted),
+            feedback={k: visibility[k] for k in ("elsewhere","reopened")},
             archived=visibility["archived"],
             deferred=visibility["deferred"],
             without_evidence=len(missing),
@@ -619,7 +654,7 @@ def read(*, project="", cwd="", days=14, all_projects=False, local_root=None):
         project=_public(catalog[key]),
         activity=activity,
         insights=insights,
-        handoff=_handoff(catalog[key], activity, now),
+        handoff=_handoff(catalog[key], activity, now, local=local_root is not None),
     )
     if local_root is not None:
         result["scope_source"] = result_source
@@ -634,8 +669,8 @@ def read(*, project="", cwd="", days=14, all_projects=False, local_root=None):
             and git["last_commit"] >= now - 30 * 86400
         ):
             advisory.update(action="suggest_create", reason="multiple_git_days")
-        if stamp and git["last_commit"] > stamp:
-            advisory.update(action="check_freshness", reason="newer_commit")
+        if stamp and git["last_commit"] > stamp and advisory["reason"] != "head_changed":
+            advisory.update(action="check_freshness", reason="newer_commit", stale=True)
     evidence = []
     if stamp and (not days or now - 86400 * days <= stamp <= now):
         evidence.append("handoff.snapshot_at")

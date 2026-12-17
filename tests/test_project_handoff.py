@@ -555,3 +555,184 @@ def test_failed_lock_marker_releases_owned_file(project, monkeypatch):
     assert (project / "HANDOFF.md").read_bytes() == before
     assert not (project / "HANDOFF.md.lock").exists()
     assert handoff.decide_draft("next")["id"] == "D-001"
+
+
+def test_local_handoff_fingerprint_detects_same_second_commit(project):
+    from sodus import project_context
+    handoff.init()
+    handoff.sync()
+    initial = project_context.read(local_root=project)
+    assert initial["handoff"]["action"] == "keep"
+    # Commit timestamps can predate a fresh snapshot, for example after rebase.
+    (project/"file").write_text("real change")
+    env = dict(os.environ, GIT_AUTHOR_DATE="2020-01-01T00:00:00+00:00",
+               GIT_COMMITTER_DATE="2020-01-01T00:00:00+00:00")
+    subprocess.run(["git", "add", "file"], cwd=project, check=True)
+    subprocess.run(["git","-c","user.name=test","-c","user.email=test@example.org",
+                    "commit","-m","fix"], cwd=project, check=True, capture_output=True, env=env)
+    info = project_context.read(local_root=project)
+    assert info["handoff"]["reason"] == "head_changed"
+    assert info["handoff"]["action"] == "check_freshness"
+    assert info["handoff"]["stale"]
+    assert "file" not in str(info["git"])
+
+
+def test_decisions_deduplicate_and_follow_scope_through_close(project, mcp_http, tmp_path):
+    b = tmp_path/"second"
+    b.mkdir()
+    for root in (project,b):
+        handoff.init(root)
+        handoff.register_project(root)
+    def read(root, status="open"):
+        value = mcp.call_tool("sodus_handoff_decisions",{"cwd":str(root),"status":status})
+        assert not value["isError"], value
+        return json.loads(value["content"][0]["text"])["decisions"]
+    a = handoff.decide_draft("Use the new export?", options=["A","B"], cwd=project)
+    handoff.decide_draft("Unrelated decision", cwd=b)
+    again = handoff.decide_draft("Use the new export?", options=["A","B"], cwd=project)
+    assert again["id"] == a["id"] and again["duplicate"]
+    assert len(read(project))==1
+    with pytest.raises(ValueError,match="different"):
+        handoff.decide_draft("Use the new export?", options=["B","C"], cwd=project)
+    previous = read(project)[0]
+    handoff.decide_close(a["id"],decision="later",status="deferred",cwd=project,expected=previous["revision"])
+    assert read(project)==[] and len(read(b))==1
+    later, = read(project,"deferred")
+    with pytest.raises(ValueError,match="changed"):
+        handoff.decide_close(a["id"],decision="old reply",cwd=project,expected=previous["revision"])
+    with pytest.raises(ValueError,match="changed"):
+        handoff.decide_close(a["id"],decision="wrong project",cwd=b,expected=later["revision"])
+    handoff.decide_close(a["id"],decision="choose B",reason="backward compatible",cwd=project,
+                         expected=later["revision"])
+    assert not read(project,"all")
+    answer, = read(project,"decided")
+    assert "choose B" in answer["record"] and "backward compatible" in answer["record"]
+    assert "Unrelated" not in str(answer) and not read(b,"decided")
+    assert len(read(b))==1
+
+
+def test_same_size_answer_change_does_not_serve_old_cache(project):
+    handoff.init(project)
+    handoff.decide_draft("choose A", cwd=project)
+    path = project/"HANDOFF.md"
+    first = handoff.list_decisions(cwd=project)["decisions"][0]
+    st = path.stat()
+    path.write_bytes(path.read_bytes().replace(b"choose A",b"choose B"))
+    os.utime(path, ns=(st.st_atime_ns,st.st_mtime_ns))
+    second = handoff.list_decisions(cwd=project)["decisions"][0]
+    assert first["title"] == "choose A" and second["title"]=="choose B"
+
+
+def test_auto_refresh_only_updates_owned_machine_block_and_cannot_overwrite_manual_text(project,monkeypatch):
+    from sodus import handoff_refresh as refresh
+
+    monkeypatch.delenv("SODUS_ROLE", raising=False)
+    monkeypatch.delenv("SODUS_RUN", raising=False)
+    monkeypatch.setattr(handoff,"daemon_info",lambda:{"version":config.VERSION})
+    handoff.init()
+    handoff.append("human paragraph")
+    task = db.create_task("check summary")
+    run = db.create_run(task["id"], "fixture", str(project))
+    db.update_run(run["id"],status="completed")
+    path = project/"HANDOFF.md"
+    original = path.read_bytes()
+    handoff.register_project(project)
+    assert not refresh.after_run(run["id"])
+    assert path.read_bytes() == original
+    handoff.register_project(project,auto_sync=True)
+    thread = refresh.after_run(run["id"])
+    thread.join(12)
+    assert not thread.is_alive()
+    saved = path.read_bytes()
+    assert saved != original
+    assert saved.partition(handoff.START.encode())[0] == original.partition(handoff.START.encode())[0]
+    assert saved.partition(handoff.END.encode())[2] == original.partition(handoff.END.encode())[2]
+    assert b'"recent_runs_count": 1' in saved
+    assert db.events_filtered(run["id"],("handoff.refreshed",))
+
+    path.write_text("entirely manual\n",encoding="utf8")
+    thread = refresh.after_run(run["id"])
+    thread.join(12)
+    assert path.read_bytes().splitlines()==[b"entirely manual"]
+    assert not list(project.glob("HANDOFF.md.bak-*"))
+    assert db.events_filtered(run["id"], ("handoff.refresh_failed",))
+    assert db.get_run(run["id"])["status"]=="completed"
+    handoff.register_project(project,auto_sync=False)
+    assert not refresh.after_run(run["id"])
+
+
+def test_worker_cannot_enable_auto_refresh_or_retarget_it(project,monkeypatch):
+    from sodus import handoff_refresh as refresh
+    handoff.init()
+    with monkeypatch.context() as local:
+        local.setenv("SODUS_ROLE","worker")
+        with pytest.raises(ValueError):
+            handoff.register_project(project, auto_sync=True)
+    handoff.register_project(project, auto_sync=True)
+    other=project/"notes.md"
+    other.write_bytes((project/"HANDOFF.md").read_bytes())
+    before=other.read_bytes()
+    task = db.create_task("no redirection")
+    row = db.create_run(task["id"],"test",str(project))
+    db.update_run(row["id"],status="completed")
+    monkeypatch.setattr(config,"load_config",lambda:dict(handoff=dict(path="notes.md")))
+    thread=refresh.after_run(row["id"])
+    if thread:
+        thread.join(10)
+    assert other.read_bytes()==before
+    assert not db.events_filtered(row["id"], ("handoff.refreshed",))
+
+
+def test_automatic_sync_never_rewrites_evidence_or_an_active_workspace(project, monkeypatch):
+    from sodus import handoff_refresh as refresh
+    handoff.init()
+    handoff.register_project(project,auto_sync=True)
+    path=project/"HANDOFF.md"
+    before=path.read_bytes()
+    task=db.create_task("example")
+    row=db.create_run(task["id"],"test",str(project))
+    db.update_run(row["id"],status="completed")
+    rid=row["id"]
+    other=db.create_run(task["id"],"test",str(project),lock=True)
+    assert not refresh.update(rid)
+    assert path.read_bytes()==before
+    db.release_write(other["id"])
+    db.add_artifact(rid, task["id"], "file", str(path), "fixture")
+    assert not refresh.update(rid)
+    assert path.read_bytes()==before
+
+
+def test_real_worker_completion_refreshes_explicit_project_once(project, monkeypatch, tmp_path):
+    import sys
+    import time
+    from sodus import agents, providers, routes, runner
+
+    for key in ("SODUS_ROLE","SODUS_RUN","SODUS_DEPTH"):
+        monkeypatch.delenv(key, raising=False)
+    config.ensure_dirs()
+    probe = tmp_path/"fixture.py"
+    probe.write_text("import sys\nsys.stdin.read()\nprint('{\"type\":\"result\",\"result\":\"done\"}')\n")
+    monkeypatch.setattr(config, "load_secrets", lambda: {})
+    monkeypatch.setitem(agents.SPECS, "local-test", agents.AgentSpec(
+        "local-test","claude",(sys.executable,"-I",str(probe)),(providers.ANTHROPIC,)))
+    providers.upsert(providers.Provider("local-test",providers.ANTHROPIC))
+    routes.upsert(routes.Route("local-test","local-test",("local-test",)))
+    handoff.init(project)
+    handoff.decide_draft("Which export?",cwd=project)
+    handoff.register_project(project,auto_sync=True)
+    other=tmp_path/"separate"
+    other.mkdir()
+    handoff.init(other)
+    untouched=(other/"HANDOFF.md").read_bytes()
+    task=db.create_task("one local run")
+    owner=runner.Runner()
+    row=owner.start(task["id"],"local-test",cwd=str(project),verify_run=False)
+    assert owner.wait(row["id"],timeout=20)["status"]=="completed"
+    end=time.monotonic()+12
+    while not db.events_filtered(row["id"], ("handoff.refreshed",)) and time.monotonic()<end:
+        time.sleep(.05)
+    assert len(db.events_filtered(row["id"], ("handoff.refreshed",)))==1
+    assert not db.write_holder(project)
+    saved=(project/"HANDOFF.md").read_text(encoding="utf8")
+    assert "Which export?" in saved and '"open_decisions_count": 1' in saved
+    assert untouched==(other/"HANDOFF.md").read_bytes()

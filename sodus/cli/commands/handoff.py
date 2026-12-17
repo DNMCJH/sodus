@@ -41,6 +41,7 @@ def add(sub):
     close = commands.add_parser('decide-close', help='record a decision and archive D-xxx')
     close.add_argument('id', help='decision id, e.g. D-001')
     close.add_argument('--decision', required=True, help='chosen outcome')
+    close.add_argument('--expect', default='', help='require the current project and exact decision revision')
     close.add_argument('--reason', default='', help='rationale or basis')
     close.add_argument('--status', choices=('decided', 'deferred'), default='decided')
     close.add_argument('--unnecessary', action='store_true', help='mark that this did not need to ask you')
@@ -50,7 +51,7 @@ def add(sub):
 
     decisions = commands.add_parser('decisions', help='list pending decisions (current or --all projects)')
     decisions.add_argument('--all', dest='all_projects', action='store_true', help='aggregate across known projects')
-    decisions.add_argument('--status', choices=('open', 'deferred', 'all'), default='open')
+    decisions.add_argument('--status', choices=('open', 'deferred', 'decided', 'all'), default='open')
     decisions.add_argument('--cwd', default=None)
     decisions.add_argument('--json', action='store_true')
     decisions.set_defaults(func=execute, needs_daemon=False)
@@ -61,6 +62,9 @@ def add(sub):
     roots = reg.add_mutually_exclusive_group()
     roots.add_argument('--extra-root', action='append', help='replace attribution roots, repeatable')
     roots.add_argument('--clear-extra-roots', action='store_true')
+    sync = reg.add_mutually_exclusive_group()
+    sync.add_argument("--auto-sync", action="store_true", default=None, help="refresh only the existing machine block after work")
+    sync.add_argument("--no-auto-sync", action="store_false", dest="auto_sync")
     reg.add_argument('--json', action='store_true')
     reg.set_defaults(func=execute, needs_daemon=False)
 
@@ -90,7 +94,7 @@ def execute(args):
             from ... import project_context
             result=project_context.read(local_root=args.cwd or '.',days=args.days)
         elif name == 'register':
-            result = handoff.register_project(args.path, name=args.name,
+            result = handoff.register_project(args.path, name=args.name, auto_sync=args.auto_sync,
                 extra_roots=[] if args.clear_extra_roots else args.extra_root)
         elif name == 'unregister':
             result = handoff.unregister_project(args.path)
@@ -111,7 +115,7 @@ def execute(args):
                 decision=args.decision,
                 reason=args.reason,
                 status=args.status,
-                unnecessary=args.unnecessary,
+                unnecessary=args.unnecessary, expected=args.expect,
                 cwd=args.cwd,
             )
         elif name == 'decisions':
@@ -139,7 +143,8 @@ def execute(args):
         else:
             for item in rows:
                 rec = f" | 推荐：{item['recommend']}" if item.get('recommend') else ''
-                print(f"[{item['project']}] {item['id']} ({item['status']}) {item['title']}{rec}")
+                state = {"open":"待决定","deferred":"稍后再看","decided":"已决定"}[item["status"]]
+                print(f"[{item['project']}] {item['id']} {state} · {item.get('record',item['title'])}{rec}")
     else:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     if name == "install-rules" and result.get("failed"):
