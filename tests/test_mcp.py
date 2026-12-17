@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import io
 import json
+import os
+from pathlib import Path
 import time
 
 import pytest
@@ -344,25 +346,27 @@ def test_worker_denied_before_any_side_effect(monkeypatch, name, role, depth):
     assert result['text'] == 'recursion_denied'
 
 
-@pytest.mark.parametrize('name', ['sodus_ask', 'sodus_ask'])
+@pytest.mark.parametrize('relative', [True, False])
 @pytest.mark.parametrize('depth', [None, '0'])
-def test_ask_http_forwarding(monkeypatch, name, depth):
+def test_ask_http_forwarding(monkeypatch, relative, depth):
     from sodus.cli import client
     monkeypatch.delenv('SODUS_ROLE', raising=False)
     if depth is None:
         monkeypatch.delenv('SODUS_DEPTH', raising=False)
     else:
         monkeypatch.setenv('SODUS_DEPTH', depth)
-    args = dict(request_id='req-1', text='why?', cwd='A:/project', route='codex', follow_up_of='ask-1')
+    absolute = 'A:/project' if os.name == 'nt' else '/tmp/project'
+    args = dict(request_id='req-1', text='why?', cwd='project' if relative else absolute,
+                route='codex', follow_up_of='ask-1')
     expected = dict(id='ask-2', status='queued', poll='/ask/ask-2')
     def forward(method, path, body, *, headers):
         assert (method, path) == ('POST', '/ask')
-        assert body == dict(args, origin='mcp')
+        assert body == dict(args, origin='mcp', cwd=str(Path("project").resolve()) if relative else absolute)
         assert headers == {'X-Sodus-Depth': '0'}
         return expected
     monkeypatch.setattr(client, 'call', forward)
-    assert tool(name, args)['payload'] == expected
-    assert mcp._HANDLERS['sodus_ask'] is mcp._HANDLERS['sodus_ask']
+    assert tool("sodus_ask", args)['payload'] == expected
+    assert mcp._HANDLERS['sodus_ask'] is mcp._ask
 
 
 @pytest.mark.parametrize('name', ['sodus_ask_status', 'sodus_ask_status'])
@@ -463,3 +467,10 @@ def test_handshake_guides_recovery_without_automatic_dispatch(home):
         assert tool in instructions
     assert "历史" in instructions and "授权" in instructions
     assert "route sol" not in instructions
+
+
+@pytest.mark.skipif(os.name=="nt", reason="Windows drive on a POSIX host")
+def test_ask_does_not_reinterpret_another_platforms_project_as_local(monkeypatch):
+    monkeypatch.setattr(mcp,"_http",lambda *a,**kw:pytest.fail("foreign path forwarded"))
+    reply=tool("sodus_ask", {"text":"check","request_id":"foreign","cwd":"A:/project"})
+    assert reply["result"]["isError"] and "different operating system" in reply["text"]

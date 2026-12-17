@@ -226,12 +226,14 @@ def test_configured_multiline_codex_table_is_a_noop(home):
     ("opencode", ".config/opencode/opencode.json", '{"mcp":{"sodus":{"type":"remote","url":"https://example.invalid/private"}}}'),
 ])
 def test_install_does_not_convert_remote_server_into_a_local_process(home, host, relative, text, capsys):
+    text = text.replace("/private", "/sensitive-marker-3981")
     path = home / relative
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(text.encode())
     assert run(host) == 1
     assert path.read_bytes() == text.encode()
-    assert "private" not in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert "example.invalid" not in output and "sensitive-marker-3981" not in output
     assert not list(path.parent.glob("*.bak-*"))
 
 

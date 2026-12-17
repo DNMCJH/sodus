@@ -422,3 +422,24 @@ r.wait(row['id'],timeout=10)
     assert not recover.retry_plan(db.get_run(rid))["retry"]
     assert any(a["path"] == str(root/"effect") for a in db.artifacts_for(rid))
     assert not farm.worker.reap_orphans()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process group signal contract")
+def test_stop_reaches_the_command_launched_by_a_worker(farm):
+    root = farm.dirs[0]
+    helper = root.parent / "grandchild.py"
+    helper.write_text(
+        "from pathlib import Path\nimport time,signal,sys\n"
+        "def end(*a):\n    Path('stopped').touch()\n    sys.exit(0)\n"
+        "signal.signal(signal.SIGTERM,end)\n"
+        "Path('ready').touch()\n"
+        "time.sleep(15)\n")
+    (root.parent / "worker.py").write_text(
+        "import sys,subprocess\nsys.stdin.read()\n"
+        f"subprocess.run([sys.executable,{str(helper)!r}],timeout=20)\n")
+    rid = launch(farm,0)
+    until(lambda:(root/"ready").exists())
+    assert farm.worker.stop(rid)
+    until(lambda:(root/"stopped").exists(), seconds=5)
+    assert farm.worker.wait(rid,timeout=10)["status"] == "failed"
+    assert not db.write_holder(root)

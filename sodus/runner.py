@@ -19,6 +19,7 @@ import os
 import queue
 import re
 import socket
+import signal
 import subprocess
 import threading
 import time
@@ -1007,6 +1008,7 @@ class Runner:
                     encoding="utf-8",
                     errors="replace",
                     bufsize=1,
+                    start_new_session=os.name != "nt",
                     creationflags=creation, **inherited,
                 )
         except OSError as exc:
@@ -1718,8 +1720,11 @@ class Runner:
                     capture_output=True,
                     creationflags=config.NO_WINDOW,
                 )
-            else:
-                proc.terminate()
+            elif proc.poll() is None:
+                if os.getpgid(proc.pid) == proc.pid:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                else:
+                    proc.terminate()
         except OSError:
             pass
 

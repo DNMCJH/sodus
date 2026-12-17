@@ -62,7 +62,8 @@ def test_native_is_opt_in_and_excluded_from_automatic_ranking(local, vendor, mon
                opencode="OPENCODE_CONFIG_DIR")[vendor]
     assert env[key] == str(isolated)
     assert env["SODUS_ROLE"] == "worker"
-    assert not any("private" in v for v in env.values())
+    # macOS places temp directories under /private. Check the planted values.
+    assert all(secret not in value for value in env.values() for secret in ("relay-private", "user-private"))
     assert not set(spec.command) & {"bypassPermissions", "--dangerously-bypass-approvals-and-sandbox", "--auto"}
     assert name not in policy.present_routes()
     assert not list(isolated.iterdir())

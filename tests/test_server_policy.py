@@ -34,11 +34,19 @@ def test_body_cap():
     assert server.body_allowed(-1) is False
 
 
-def test_non_loopback_bind_is_refused(tmp_path, monkeypatch):
-    monkeypatch.setattr(config, "HOME", tmp_path)
-    monkeypatch.delenv("SODUS_ALLOW_REMOTE", raising=False)
-    with pytest.raises(SystemExit):
+@pytest.mark.parametrize("override", [None, "0", "false"])
+def test_non_loopback_bind_is_refused_before_opening_socket(tmp_path, monkeypatch, override):
+    monkeypatch.setattr(config, "HOME", tmp_path / "unused")
+    if override is None:
+        monkeypatch.delenv("SODUS_ALLOW_REMOTE", raising=False)
+    else:
+        monkeypatch.setenv("SODUS_ALLOW_REMOTE", override)
+    def reject(*a, **kw):
+        pytest.fail("attempted socket bind before validating the allowed host")
+    monkeypatch.setattr(server, "_QuietServer", reject)
+    with pytest.raises(SystemExit, match="non-loopback"):
         server.serve(port=1, host="0.0.0.0")
+    assert not config.HOME.exists()
 
 
 # ---- a disconnect is not a crash ---------------------------------------

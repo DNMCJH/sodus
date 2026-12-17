@@ -17,7 +17,7 @@ import sys
 import traceback
 import time
 from urllib.parse import quote, urlencode
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Callable
 
 from . import automation, config
@@ -141,6 +141,12 @@ def _task_revise(args: dict) -> dict:
     return _http("POST", "/tasks/" + quote(tid, safe="") + "/revisions", data)
 
 
+def _local_directory(value):
+    if os.name != "nt" and PureWindowsPath(value).drive:
+        raise ToolError("cwd belongs to a different operating system")
+    return Path(value).expanduser()
+
+
 def _context(args: dict) -> dict:
     project=_string(args,"project",required=False)
     cwd=_string(args,"cwd",required=False)
@@ -157,7 +163,7 @@ def _context(args: dict) -> dict:
     elif project:
         query["project"]=project
     else:
-        query["cwd"]=str(Path(cwd or Path.cwd()).expanduser().resolve())
+        query["cwd"]=str(_local_directory(cwd or Path.cwd()).resolve())
     digest = catalog_digest(TOOLS)
     data = _http("GET", "/context?" + urlencode(query), headers={"X-Sodus-Tool-Catalog": digest})
     if data.get("context_version")!=1 or not data.get("runtime"):
@@ -247,7 +253,7 @@ def _run(args: dict) -> dict:
         fields["note"] = _string(args, "note")
     _no_extra(args)
 
-    cwd = Path(raw_cwd).expanduser() if raw_cwd else Path.cwd()
+    cwd = _local_directory(raw_cwd) if raw_cwd else Path.cwd()
     if not cwd.is_dir():
         raise ToolError(f"cwd 不是已存在的目录：{cwd}")
 
@@ -371,8 +377,8 @@ def _ask(args: dict) -> dict:
             body[key] = _string(args, key, required=False)
     _no_extra(args)
     if "cwd" in body and body["cwd"]:
-        raw = Path(body["cwd"]).expanduser()
-        if not raw.is_absolute():
+        raw = _local_directory(body["cwd"])
+        if not raw.is_absolute() or body["cwd"].startswith("~"):
             body["cwd"] = str(raw.resolve())
     elif "cwd" in body:
         body.pop("cwd", None)

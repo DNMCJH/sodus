@@ -118,8 +118,10 @@ def alive(pid: int) -> bool:
     try:  # pragma: no cover - posix branch
         os.kill(int(pid), 0)
         return True
-    except OSError:
+    except ProcessLookupError:
         return False
+    except OSError:
+        return True  # Permission or probe failure is not proof of process exit.
 
 
 def status(port: int = DEFAULT_PORT) -> dict:
@@ -169,6 +171,7 @@ def start(port: int = DEFAULT_PORT, wait: float = 20.0) -> dict:
             stdout=sink,
             stderr=subprocess.STDOUT,
             creationflags=_DETACH,
+            start_new_session=os.name != "nt",
             close_fds=True,
             cwd=str(config.HOME),
         )

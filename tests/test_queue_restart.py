@@ -20,6 +20,7 @@ def test_restart_after_owner_exit_rechecks_living_worker(tmp_path):
             deadline = time.monotonic()+35
             while not Path("release").exists() and time.monotonic()<deadline:
                 time.sleep(.03)
+            assert Path("release").exists(), "parent failed to release writer before test deadline"
             Path("old-result").write_text("kept")
         else:
             assert Path("old-result").read_text()=="kept"
@@ -48,9 +49,14 @@ def test_restart_after_owner_exit_rechecks_living_worker(tmp_path):
             raise AssertionError("deadline exceeded")
     """)
     def run(snippet):
-        done=subprocess.run([sys.executable,"-B","-X","utf8","-c",setup+textwrap.dedent(snippet)],
-            cwd=tmp_path,env=env,capture_output=True,encoding="utf8",errors="replace",timeout=40)
-        assert done.returncode==0,done.stderr[-1400:]
+        # The owner intentionally exits with a live child. A pipe inherited by a
+        # descendant would make communicate() wait for EOF until that child exits.
+        log = tmp_path / "owner.log"
+        with log.open("wb") as output:
+            done = subprocess.run([sys.executable,"-B","-X","utf8","-c",setup+textwrap.dedent(snippet)],
+                                  cwd=tmp_path, env=env, stdin=subprocess.DEVNULL, stdout=output,
+                                  stderr=subprocess.STDOUT, timeout=40)
+        assert done.returncode == 0, log.read_text(encoding="utf8", errors="replace")[-1400:]
     try:
         run("""
             work.mkdir()
@@ -71,7 +77,7 @@ def test_restart_after_owner_exit_rechecks_living_worker(tmp_path):
                 th.start()
                 from sodus import daemon
                 until(lambda:daemon.health(http.server_port))
-                assert db.write_holder(work)["run_id"]==a
+                assert db.write_holder(work)["run_id"]==a, (db.get_run(a)["status"],db.get_run(b)["status"])
                 assert db.get_run(b)["status"]=="queued"
                 assert len((work/"launches").read_text().splitlines())==1
                 (work/"release").touch()

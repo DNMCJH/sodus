@@ -941,8 +941,14 @@ class _QuietServer(ThreadingHTTPServer):
         _log("request crashed:\n" + traceback.format_exc())
 
 
+def _validate_bind(host):
+    if host not in ("127.0.0.1", "localhost", "::1") and os.environ.get("SODUS_ALLOW_REMOTE") != "1":
+        raise SystemExit("refusing non-loopback bind without SODUS_ALLOW_REMOTE=1")
+
+
 def serve(port: int = 4199, host: str = "127.0.0.1") -> None:
     from .daemon import instance_lock
+    _validate_bind(host)
     config.ensure_dirs()
     with instance_lock():
         with _QuietServer((host, port), Handler) as server:
@@ -950,10 +956,7 @@ def serve(port: int = 4199, host: str = "127.0.0.1") -> None:
 
 
 def _serve_bound(server, port, host):
-    if host not in ("127.0.0.1", "localhost", "::1") and not os.environ.get(
-        "SODUS_ALLOW_REMOTE"
-    ):
-        raise SystemExit("refusing non-loopback bind without SODUS_ALLOW_REMOTE=1")
+    _validate_bind(host)
     config.ensure_dirs()
     profiles.ensure_ready()
     db.connect().close()

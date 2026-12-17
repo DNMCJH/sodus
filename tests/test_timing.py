@@ -126,13 +126,13 @@ def test_mcp_progress_cursor_signals_issue_without_exposing_content_or_retry(job
     tid, root = job
     rid = db.create_run(tid, "test", str(root))["id"]
     db.update_run(rid, status="running")
-    runner.RUNNER._emit(rid, "message", {"text": "private output"})
-    runner.RUNNER._emit(rid, "tool_result", {"ok": False, "text": "private error"})
+    runner.RUNNER._emit(rid, "message", {"text": "sensitive-message-0293"})
+    runner.RUNNER._emit(rid, "tool_result", {"ok": False, "text": "sensitive-error-3128"})
 
     def progress(after):
         reply = mcp.call_tool("sodus_run_status", {"run_id": rid, "after": after, "wait_ms": 0})
         assert not reply["isError"], reply
-        assert "private" not in str(reply)
+        assert "sensitive-" not in str(reply)
         return json.loads(reply["content"][0]["text"])
 
     first = progress(0)

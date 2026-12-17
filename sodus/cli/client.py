@@ -55,6 +55,7 @@ def ensure_daemon(port: int = 4199) -> None:
             stdout=log,
             stderr=log,
             creationflags=flags,
+            start_new_session=os.name != "nt",
             close_fds=True,
         )
     except OSError as exc:
