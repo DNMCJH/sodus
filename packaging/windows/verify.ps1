@@ -21,9 +21,14 @@ $env:CODEX_HOME = Join-Path $lab 'codex'
 $env:SODUS_OBSERVE_SYNC = '0'
 $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
 $app = Join-Path $lab 'Sodus 隔离'
-$install = $quiet + @('/NOICONS',('/DIR="' + $app + '"'))
+$install = $quiet + @(('/DIR="' + $app + '"'))
 Invoke-SodusSetup $installer $install
 $cli = Join-Path $app 'sodus.cmd'
+Push-Location $app
+try {
+    & "$app/sodus-shell.cmd" | Out-Null
+    if ($LASTEXITCODE) { throw 'Start menu command failed' }
+} finally { Pop-Location }
 $version = & $cli --version
 if ($LASTEXITCODE -or $version -notmatch '^sodus ' -or $installer -notlike "*$($version.Split(' ')[1])*") { throw 'Version mismatch' }
 New-Item -ItemType Directory $env:CODEX_HOME | Out-Null

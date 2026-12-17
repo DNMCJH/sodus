@@ -42,7 +42,8 @@ def stage(target: Path) -> str:
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / rel, dest)
     shutil.copyfile(ROOT / "openapi.yaml", runtime / "openapi.yaml")
-    shutil.copyfile(HERE / "sodus.cmd", target / "sodus.cmd")
+    for name in ("sodus.cmd", "sodus-shell.cmd"):
+        shutil.copyfile(HERE / name, target / name)
     subprocess.run([runtime / "python.exe", "-c",
                     "import sodus,yaml,zstandard,sqlite3; from sodus.server import SPEC_PATH; "
                     f"assert sodus.__version__ == {version!r} == yaml.safe_load(SPEC_PATH.read_text('utf8'))['info']['version']"],

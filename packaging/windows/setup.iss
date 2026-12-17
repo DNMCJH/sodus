@@ -21,4 +21,4 @@ WizardStyle=modern
 Source: "{#Payload}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{userprograms}\Sodus\Sodus"; Filename: "{cmd}"; Parameters: "/D /K ""set ""PATH={app};%PATH%"" && sodus --help"""; WorkingDir: "{userprofile}"
+Name: "{userprograms}\Sodus\Sodus"; Filename: "{cmd}"; Parameters: "/D /K sodus-shell.cmd"; WorkingDir: "{app}"
