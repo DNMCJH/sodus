@@ -48,6 +48,18 @@ def _profile_files(spec) -> list:
     return result
 
 
+def session_identity(spec, provider, profile, directory):
+    """Pin non-secret endpoint, home and filesystem identity across native continuations."""
+    from pathlib import Path
+    folder = Path(directory).resolve(strict=True)
+    stat = folder.stat()
+    home = capabilities.effective_home(spec, provider.name, profile)
+    data = [str(folder), stat.st_dev, stat.st_ino, spec.name, spec.command, profile,
+            capabilities.home_id(home), provider.name, provider.protocol, provider.base_url,
+            provider.model, provider.wire_api, provider.key_secret, _profile_files(spec)]
+    return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+
+
 def route_id(name: str) -> str | None:
     """Fingerprint the current routing configuration, excluding credentials."""
     route = routes.resolve(name)
@@ -69,6 +81,29 @@ def route_id(name: str) -> str | None:
                      provider.key_secret, routes.billing_source(key),
                      capabilities.home_id(capabilities.effective_home(spec,key))])
     return hashlib.sha256(json.dumps(data,sort_keys=True).encode()).hexdigest()
+
+
+def compare(request):
+    """Compare the first named route, rules-only auto and a constrained selection."""
+    from .routing import decide
+    args = dict(request)
+    goal = args.pop("compare")
+    if not isinstance(goal, str) or not goal.strip():
+        raise ValueError("compare requires a goal")
+    result = preview(args)
+    first = args["candidates"][0]
+    auto = decide({"goal":goal}, "auto", preview=True)
+    def explain(name):
+        if not name:
+            return dict(route=None, reasons=["no_available_route"])
+        rows = [r for r in result["options"] if r["route"] == name]
+        if not rows:
+            rows = preview({"candidates":[name]})["options"]
+        return next((r for r in rows if not r["reasons"]), rows[0])
+    result["comparison"] = dict(explicit=explain(first), auto=explain(auto["route"]),
+                                auto_basis="rules_only", candidates=result["selected"],
+                                fallback=(auto.get("fallback") or {}).get("reason"))
+    return result
 
 
 def preview(request: dict) -> dict:
@@ -135,7 +170,13 @@ def preview(request: dict) -> dict:
     eligible = [o for o in options if not o["reasons"]]
     # Stable order breaks ties. A subscription without confirmed availability
     # remains a candidate only if explicitly named and permitted by policy.
-    selected = next((o for o in eligible if o["included"]), eligible[0] if eligible else None)
+    routing = config.load_config().get("routing") or {}
+    preferences = routing.get("priority", {}) if isinstance(routing, dict) else {}
+    if not isinstance(preferences, dict) or any(type(v) is not int for v in preferences.values()):
+        raise ValueError("routing.priority requires integer values")
+    selected = max(eligible, key=lambda o: (
+        preferences.get(o["route"], 0), o["included"], o["billing"] != "unknown"
+    ), default=None)
     return dict(dispatch_version=1, selected=selected, options=options)
 
 

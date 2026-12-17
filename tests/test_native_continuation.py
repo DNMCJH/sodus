@@ -164,3 +164,65 @@ def test_native_model_identity_does_not_conflate_unknown_with_another_family(tmp
     (home/"config.toml").write_text('model="gpt-example"\n')
     monkeypatch.setattr(coordinator,"_routes_by_agent_preference",lambda *a:["same"])
     assert coordinator._pick_reviewer("native-codex",4) is None
+
+
+
+def test_missing_profile_cannot_fall_back_to_current_identity(home):
+    tid,rid=seed(home)
+    db.update_run(rid,profile=None)
+    with pytest.raises(ValueError,match="identity"):
+        runner.continuation(dict(task_id=tid,continue_run=rid))
+
+
+def test_same_named_endpoint_and_replaced_directory_invalidate_resume(home):
+    from sodus import dispatch, capabilities
+    directory = home / "work"
+    directory.mkdir()
+    tid,rid=seed(home)
+    spec=agents.get("codex")
+    provider=providers.get("relay-openai")
+    stamp=dispatch.session_identity(spec,provider,"previous",directory)
+    ref=dict(session_id="native-one",provider="codex",cwd=str(directory),identity=stamp,
+             home_id=capabilities.home_id(capabilities.effective_home(spec,provider.name,"previous")))
+    db.update_run(rid,cwd=str(directory),session_ref_json=json.dumps(ref))
+    params=dict(task_id=tid,continue_run=rid)
+    assert runner.continuation(params)["session_id"]=="native-one"
+    from dataclasses import replace
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(providers,"get",lambda name:replace(provider,base_url="https://example.invalid/new"))
+        with pytest.raises(ValueError,match="identity"):
+            runner.continuation(params)
+    directory.rename(home/"original")
+    directory.mkdir()
+    with pytest.raises(ValueError,match="identity"):
+        runner.continuation(params)
+    assert len(db.list_runs(tid))==1
+
+
+
+def test_handoff_selects_one_material_without_implicitly_resuming(home, monkeypatch):
+    tid, rid = seed(home)
+    p=config.HOME/"runs"/rid/"handoff.md"
+    p.parent.mkdir(exist_ok=True)
+    p.write_bytes(b"original evidence")
+    db.add_handoff(tid,rid,str(p),hashlib.sha256(p.read_bytes()).hexdigest())
+    observed = []
+    def fake(self,*args,**kwargs):
+        observed.append((args[7],args[9]))
+    monkeypatch.setattr(runner.Runner,"_execute",fake)
+    other=db.create_task("different")["id"]
+    with pytest.raises(RuntimeError,match="handoff"):
+        client.call("POST","/runs",dict(task_id=other,handoff_run=rid,route="codex",cwd=str(home)))
+    p.write_bytes(b"changed")
+    with pytest.raises(RuntimeError,match="handoff"):
+        client.call("POST","/runs",dict(task_id=tid,handoff_run=rid,route="codex",cwd=str(home)))
+    assert not observed and len(db.list_runs(tid))==1
+    p.write_bytes(b"original evidence")
+    mock=runner.RUNNER
+    monkeypatch.setattr(agents,"missing",lambda *a:[])
+    monkeypatch.setattr(runner.routes,"problems",lambda *a:[])
+    monkeypatch.setattr(runner.budget,"check",lambda **kw:dict(over=False,gated=False))
+    row=client.call("POST","/runs",dict(task_id=tid,handoff_run=rid,route="codex",cwd=str(home)))
+    assert "original evidence" in row["note"]
+    assert db.events_filtered(row["id"], ("handoff.selected",))[0]["payload"]["source"]==rid
+    assert observed == [(False, "")]

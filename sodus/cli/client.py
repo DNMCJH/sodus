@@ -76,7 +76,7 @@ _SERVE_SNIPPET = (
 
 def call(method: str, path: str, body: dict | None = None, retries: int = 2, *, headers: dict | None = None, timeout: float = 30):
     if method == "POST" and path in ("/tasks", "/runs") and isinstance(body, dict):
-        needs = [k for k in ("request_id", "continue_run", "dispatch", "queue") if k in body]
+        needs = [k for k in ("request_id", "continue_run", "dispatch", "queue", "handoff_run") if k in body]
         if path == "/tasks" and "project" in body:
             needs.append("project_context_v1")
         if needs:
@@ -92,6 +92,10 @@ def call(method: str, path: str, body: dict | None = None, retries: int = 2, *, 
             and isinstance(body, dict) and (body.get("route") or body.get("node_routes"))
             and "plan_schedule" not in call("GET", "/health").get("capabilities", [])):
         raise RuntimeError("daemon lacks plan_schedule; cannot guarantee explicit routes")
+    if method == "POST" and path=="/runs" and (
+        os.environ.get("SODUS_ROLE")=="worker" or os.environ.get("SODUS_DEPTH","0")!="0"
+    ):
+        raise RuntimeError("recursion_denied")
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(
         BASE + path,

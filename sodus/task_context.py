@@ -99,6 +99,9 @@ def read(tid: str, run_id: str | None = None, *, full_handoff: bool = False) -> 
     rid = run["id"]
     out["scheduling"] = scheduler.get(rid)
     selected = db.events_filtered(rid, ("dispatch.selected",))
+    sources = db.events_filtered(rid, ("handoff.selected",))
+    if sources:
+        out["handoff_source"] = sources[-1]["payload"]
     if selected:
         out["dispatch"] = selected[-1]["payload"]
     checks = db.verification_checks([rid]).get(rid, [])

@@ -1190,3 +1190,117 @@ def test_review_start_failure_never_leaves_old_approval_or_hung_state(fake_plann
     assert current["status"]=="review_failed" and not current.get("review_json")
     with pytest.raises(ValueError):
         plan.approve(pid,"human")
+
+
+
+def _snapshot_plan(valid, monkeypatch):
+    import hashlib
+    from sodus import budget
+    value, repo = valid
+    monkeypatch.setattr(budget, "check", lambda **kw: dict(over=False, gated=False))
+    config.ensure_dirs()
+    config.config_path().write_text(json.dumps({"harnesses":{"codex":{"native":True}}}))
+    (repo / "read.txt").write_bytes(b"known")
+    (repo / "unrelated").write_bytes(b"private")
+    first = value["nodes"][0]
+    first.update(route_hint="native-codex", file_scope=["read.txt"],
+                 readonly_inputs={"read.txt":hashlib.sha256(b"known").hexdigest()})
+    value["nodes"].append(dict(first, id="n2"))
+    dependent = dict(first, id="n3", deps=["n1","n2"])
+    del dependent["readonly_inputs"]
+    value["nodes"].append(dependent)
+    value["parallel_reads"] = 2
+    return value, repo
+
+
+def test_snapshot_wave_isolated_parallel_then_single_writer(valid, monkeypatch):
+    import threading
+    from sodus import runner
+    value, repo = _snapshot_plan(valid, monkeypatch)
+    pid = plan.import_plan(value, repo)
+    plan._update(pid,status="approved",approved_by="human")
+    barrier = threading.Barrier(2)
+    reads, writes = [], []
+    def start(tid, **kw):
+        target = Path(kw["cwd"])
+        if kw.get("readonly"):
+            reads.append(target)
+            assert target != repo and not (target/"unrelated").exists()
+            assert (target/"read.txt").read_bytes() == b"known"
+            assert kw["verify_run"] is False and kw["queue"] is True
+            barrier.wait(timeout=5)
+        else:
+            assert len(reads)==2 and target == repo
+            writes.append(target)
+        return db.create_run(tid,"stub",str(target),rid=kw["reserved_id"])
+    monkeypatch.setattr(runner.RUNNER,"start",start)
+    monkeypatch.setattr(runner.RUNNER,"wait",lambda *a,**kw:dict(status="completed"))
+    result=plan.execute(pid)
+    assert result["status"]=="done",result.get("errors_json")
+    assert len(set(reads))==2 and writes==[repo]
+    assert not any(p.exists() for p in reads)
+    assert (repo/"read.txt").read_bytes()==b"known"
+
+
+def test_snapshot_refuses_unprotected_harness_or_changed_file(valid, monkeypatch):
+    value, repo=_snapshot_plan(valid,monkeypatch)
+    pid=plan.import_plan(value,repo)
+    with pytest.raises(ValueError,match="read-only"):
+        plan.schedule(pid,route="dsh")
+    (repo/"read.txt").write_bytes(b"changed")
+    with pytest.raises(ValueError,match="snapshot"):
+        plan.schedule(pid)
+    assert not db.list_tasks()
+
+
+def test_snapshot_mutation_blocks_downstream(valid, monkeypatch):
+    from sodus import runner
+    value, repo=_snapshot_plan(valid,monkeypatch)
+    pid=plan.import_plan(value,repo)
+    plan._update(pid,status="approved",approved_by="human")
+    launched=[]
+    def start(tid, **kw):
+        launched.append(tid)
+        assert kw["readonly"]
+        target=Path(kw["cwd"])
+        (target/"changed").write_bytes(b"unexpected")
+        return db.create_run(tid,"stub",str(target),rid=kw["reserved_id"])
+    monkeypatch.setattr(runner.RUNNER,"start",start)
+    monkeypatch.setattr(runner.RUNNER,"wait",lambda *a,**kw:dict(status="completed"))
+    row=plan.execute(pid)
+    assert row["status"]=="failed" and len(launched)==2
+    assert "snapshot" in row["errors_json"] and not (repo/"changed").exists()
+    assert not next(n for n in row["nodes"] if n["node_id"]=="n3")["run_id"]
+    with pytest.raises(ValueError,match="unresolved"):
+        plan.resume(pid)
+
+
+def test_snapshot_cancel_does_not_start_successors_or_lose_slots(valid,monkeypatch):
+    import threading
+    from sodus import runner
+    value,repo=_snapshot_plan(valid,monkeypatch)
+    pid=plan.import_plan(value,repo)
+    plan._update(pid,status="approved",approved_by="human")
+    launched,stops=[],set()
+    event=threading.Event()
+    def start(tid,**kw):
+        launched.append(tid)
+        assert kw["readonly"]
+        r=db.create_run(tid,"stub",str(kw["cwd"]),rid=kw["reserved_id"])
+        if len(launched)==2:
+            event.set()
+        return r
+    def wait(rid,**kw):
+        event.wait(3)
+        return dict(status="failed" if rid in stops else "running")
+    monkeypatch.setattr(runner.RUNNER,"start",start)
+    monkeypatch.setattr(runner.RUNNER,"wait",wait)
+    monkeypatch.setattr(runner.RUNNER,"stop",lambda rid:stops.add(rid))
+    plan.execute(pid,wait=False)
+    assert event.wait(5)
+    plan.cancel(pid)
+    import time
+    end=time.monotonic()+8
+    while plan.get_plan(pid)["status"] not in ("failed","cancelled") and time.monotonic()<end:
+        time.sleep(.025)
+    assert plan.get_plan(pid)["status"]=="cancelled" and len(launched)==2 and len(stops)==2

@@ -21,7 +21,19 @@ from pathlib import Path
 from ... import bench, config, routes
 
 
+def delivery_cmd(args) -> int:
+    import json
+    from ... import delivery
+    print(json.dumps(delivery.report(args.task, args.scope), indent=2, ensure_ascii=False))
+    return 0
+
+
 def add(sub) -> None:
+    p = sub.add_parser("delivery", help="inspect evidence, retry costs and verified outcomes")
+    p.add_argument("task", nargs="+")
+    p.add_argument("--scope", action="append", default=[], help="permitted relative path, repeatable")
+    p.set_defaults(func=delivery_cmd, needs_daemon=False, skip_setup=True)
+
     p = sub.add_parser("bench", help="score a route on the eval/tasks task set")
     p.add_argument("--route", default="opencode-glm", help="route name (default: opencode-glm)")
     p.add_argument("--tasks", default="eval/tasks", help="task directory (default: eval/tasks)")

@@ -357,7 +357,7 @@ class Handler(BaseHTTPRequestHandler):
                 200,
                 {
                     "ok": True,
-                    "capabilities": ["request_id", "task_context_v1", "continue_run", "full_handoff", "harness_capabilities", "task_revisions", "assessments", "dispatch", "plan_schedule", "queue", "plan_review_route", "project_context_v1", "work_v1"],
+                    "capabilities": ["request_id", "task_context_v1", "continue_run", "full_handoff", "harness_capabilities", "task_revisions", "assessments", "dispatch", "plan_schedule", "queue", "plan_review_route", "project_context_v1", "work_v1", "handoff_run"],
                     "version": config.VERSION,
                     "pid": os.getpid(),
                     "profile": config.active_profile(),
@@ -636,10 +636,16 @@ class Handler(BaseHTTPRequestHandler):
         except json.JSONDecodeError:
             return _json(self, 400, {"error": "invalid json"})
 
+        from . import automation
+        try:
+            automation.guard_request(path, body, self.headers.get("X-Sodus-Depth", "0"))
+        except ValueError as exc:
+            return _json(self, 403, {"error": str(exc)})
         if path == "/dispatch/preview":
             from . import dispatch
             try:
-                return _json(self, 200, dispatch.preview(body))
+                fn = dispatch.compare if isinstance(body, dict) and "compare" in body else dispatch.preview
+                return _json(self, 200, fn(body))
             except (ValueError, TypeError) as exc:
                 return _json(self, 400, {"error": str(exc)})
 
@@ -668,6 +674,10 @@ class Handler(BaseHTTPRequestHandler):
                     if action == 'schedule':
                         return _json(self, 200, plan.schedule(pid, **options))
                     return _json(self, 202, plan.execute(pid, wait=False, **options))
+                if action == 'cancel':
+                    if body:
+                        raise ValueError("cancel takes no options")
+                    return _json(self, 202, plan.cancel(pid))
                 if action == 'resume':
                     if body:
                         raise ValueError('resume uses the saved schedule')
@@ -749,12 +759,19 @@ class Handler(BaseHTTPRequestHandler):
                     if replay:
                         return _json(self, 200, replay)
                     reserved["reserved_id"] = rid
+                if "handoff_run" in body:
+                    if not isinstance(body["handoff_run"], str) or not body["handoff_run"].strip():
+                        raise ValueError("invalid handoff_run")
+                    reserved["handoff_run"] = body["handoff_run"]
                 if "queue" in body:
                     reserved["queue"] = body["queue"]
                 selection = None
                 if "dispatch" in body:
                     from . import dispatch
                     body, selection = dispatch.bind(body)
+                    grant = automation.authorize(body.get("cwd"), selection["selected"])
+                    if grant:
+                        selection["grant"] = grant
                     reserved["dispatch_selection"] = selection
                 if "continue_run" in body:
                     body = runner.continuation(body)

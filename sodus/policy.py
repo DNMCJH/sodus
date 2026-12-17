@@ -474,16 +474,16 @@ def assess(task_text: str, context: str = "", review: bool = True) -> dict:
         },
     }
 
+    if not review:
+        result["jev"] = {
+            "available": None,
+            "ok": False,
+            "unavailable": "skipped: operator-selected route or offline preview",
+        }
+        return result
     available, why = decision.available()
     if not available:
         result["jev"] = {"available": False, "ok": False, "unavailable": why}
-        return result
-    if not review:
-        result["jev"] = {
-            "available": True,
-            "ok": False,
-            "unavailable": "skipped: the route was chosen by the operator",
-        }
         return result
 
     state = json.dumps(

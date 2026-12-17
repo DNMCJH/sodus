@@ -20,7 +20,7 @@ from urllib.parse import quote, urlencode
 from pathlib import Path
 from typing import Any, Callable
 
-from . import config
+from . import automation, config
 from .cli import client
 from .mcp_catalog import GUIDANCE, TOOLS, catalog_digest, changed_inputs
 
@@ -112,11 +112,11 @@ def _plan(args: dict) -> dict:
     if action == "status":
         _no_extra(args)
         return _http("GET", path)
-    if action not in ("schedule", "execute", "resume"):
+    if action not in ("schedule", "execute", "resume", "cancel"):
         raise ToolError("invalid plan action")
     _deny_worker()
     options = {}
-    if action != "resume":
+    if action not in ("resume","cancel"):
         if "route" in args:
             options["route"] = _string(args, "route")
         if "node_routes" in args:
@@ -235,6 +235,8 @@ def _run(args: dict) -> dict:
         fields["queue"] = _boolean(args, "queue")
     if "dispatch" in args:
         fields["dispatch"] = args.pop("dispatch")
+    if "handoff_run" in args:
+        fields["handoff_run"] = _string(args, "handoff_run")
     if "continue_run" in args:
         fields["continue_run"] = _string(args, "continue_run")
         fields["session_mode"] = _string(args, "session_mode", required=False, default="resume")
@@ -474,7 +476,10 @@ def call_tool(name: Any, arguments: Any = None) -> dict:
     try:
         if name in {"sodus_ask", "sodus_run", "sodus_task_create", "sodus_task_revise"}:
             _deny_worker()
-        return _text_result(handler(_arguments(arguments)))
+        args = _arguments(arguments)
+        if not automation.allowed(name, args, automation.settings()):
+            raise ToolError("automation forbids this action")
+        return _text_result(handler(args))
     except (ToolError, RuntimeError) as exc:
         return _error_result(str(exc))
     except Exception as exc:  # noqa: BLE001 - one bad tool must not end the server
@@ -500,7 +505,7 @@ def _initialize(params: dict) -> dict:
         _log(f"client {client.get('name')} {client.get('version') or ''}".rstrip())
     return {
         "protocolVersion": version,
-        "capabilities": {"tools": {"listChanged": False}},
+        "capabilities": {"tools": {"listChanged": automation.settings() is not None}},
         "serverInfo": {"name": SERVER_NAME, "version": config.VERSION},
         "instructions": (
             GUIDANCE
@@ -545,7 +550,8 @@ def handle_message(message: Any) -> dict | None:
     elif method == "ping":
         result = {}
     elif method == "tools/list":
-        result = {"tools": TOOLS}
+        policy = automation.settings()
+        result = {"tools": [tool for tool in TOOLS if automation.allowed(tool["name"], {}, policy)]}
     elif method == "tools/call":
         result = _tools_call(params)
     else:
@@ -592,6 +598,10 @@ def serve(stdin=None, stdout=None) -> int:
         sys.stdout = sys.stderr
     _log(f"ready ({config.VERSION}, protocol {PROTOCOL_VERSION})")
 
+    announced = None
+    initialized = False
+    listed = False
+    used, sent_notices = set(), {}
     for raw in reader:
         line = raw.strip()
         if not line:
@@ -608,6 +618,15 @@ def serve(stdin=None, stdout=None) -> int:
             continue
 
         try:
+            method = message.get("method") if isinstance(message, dict) else None
+            if initialized and announced is not None:
+                policy = automation.settings()
+                visible = {t["name"] for t in TOOLS if automation.allowed(t["name"], {}, policy)}
+                if visible != announced:
+                    if not _send(writer, {"jsonrpc":"2.0","method":"notifications/tools/list_changed"}):
+                        break
+                    announced, listed = visible, False
+                    used.clear()
             if isinstance(message, list):
                 # JSON-RPC batching is not part of MCP 2024-11-05, but a list
                 # is cheap to answer correctly instead of failing outright.
@@ -623,6 +642,26 @@ def serve(stdin=None, stdout=None) -> int:
             traceback.print_exc(file=sys.stderr)
             reply = _error(None, -32603, "internal error")
 
+        if (method == "tools/call" and isinstance(reply, dict)
+                and isinstance(message.get("params"), dict)
+                and message["params"].get("name") == "sodus_context"
+                and "result" in reply and not reply["result"].get("isError")):
+            block = reply["result"]["content"][0]
+            data = json.loads(block["text"])
+            data["connection"] = dict(list_sent=listed, used=sorted(used),
+                                      notices=automation.notices(sent_notices, time.time()))
+            block["text"] = json.dumps(data, ensure_ascii=False)
         if reply is not None and not _send(writer, reply):
             break
+        if isinstance(reply, dict) and "result" in reply:
+            result = reply["result"]
+            if method == "initialize":
+                initialized = True
+                if result["capabilities"]["tools"]["listChanged"]:
+                    policy = automation.settings()
+                    announced = {t["name"] for t in TOOLS if automation.allowed(t["name"], {}, policy)}
+            elif method == "tools/list":
+                listed = True
+            elif method == "tools/call" and not result.get("isError"):
+                used.add(message["params"]["name"])
     return 0

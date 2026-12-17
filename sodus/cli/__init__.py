@@ -52,7 +52,7 @@ TOP_LEVEL = (
 )
 
 #: `sodus stats <name>`; also kept as hidden top-level aliases.
-STATS_COMMANDS = ("cost", "usage", "bench", "balance")
+STATS_COMMANDS = ("cost", "usage", "bench", "balance", "delivery")
 
 #: `sodus debug <name>`; also kept as hidden top-level aliases.
 DEBUG_COMMANDS = (
@@ -209,15 +209,15 @@ def build_parser(prog: str | None = None):
     from .commands import handoff
     handoff.add(sub)
 
-    # `sodus stats` shows today; the four reports keep their own flags below it.
+    # `sodus stats` shows today; reports keep their own flags below it.
     stats = sub.add_parser(
         "stats",
-        help="today's spend, tokens, cache hit; cost|usage|bench|balance",
+        help="spend, tokens, cache hits and delivery evidence",
         description="不带子命令 = 今日概览（花费、用量、缓存命中）。",
     )
     stats.set_defaults(func=system.stats_overview, needs_daemon=False)
     stats_sub = stats.add_subparsers(
-        dest="stats_cmd", metavar="<cost|usage|bench|balance>"
+        dest="stats_cmd", metavar="<cost|usage|bench|balance|delivery>"
     )
     for module in (system, bench):
         module.add(_Surface(stats_sub, accept=STATS_COMMANDS))

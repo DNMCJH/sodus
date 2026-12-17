@@ -163,3 +163,40 @@ def test_apply_target_is_bound_to_host_and_operation(guide, tmp_path):
     guide("--host", "codex", "--remove", "--apply", digest, ok=False)
     for name in ("codex", "pi"):
         assert (tmp_path / name / "AGENTS.md").read_bytes() == b"PERSONAL"
+
+
+
+def test_legacy_bounded_migration_never_touches_user_decisions(guide, tmp_path):
+    file = tmp_path / "dsh" / "AGENTS.md"
+    original = ("\ufeffPERSONAL top\r\n<!-- sodus-entry: updated 2026-11-11; remove this whole block to uninstall -->\r\n"
+                "## sodus\r\n- sodus 0.9.0（2026-11-11 从 nodus 全面改名）\r\n"
+                "- 派活（推荐 CLI）：sodus run <task-id> --route sol --cwd here\r\n"
+                "- 约束：PERSONAL 必须确认\r\n" + agents_rules.RULE_TEXT + "\r\n"
+                + agents_rules.START_MARKER + "\r\n" + agents_rules.RULE_TEXT + "\r\n"
+                + agents_rules.END_MARKER + "\r\n## PERSONAL\r\n- sodus 0.9.0\r\n").encode()
+    file.write_bytes(original)
+    args = ["--host","dsh","--legacy"]
+    proposal = guide(*args)["hosts"][0]
+    assert file.read_bytes() == original
+    assert {x["kind"] for x in proposal["changes"]} >= {"version","route_example","duplicate","keep_policy"}
+    guide(*args, "--apply",proposal["preview"])
+    data = file.read_bytes()
+    assert data.count(b"0.9.0")==1 and b"--route sol" not in data
+    assert data.count(agents_rules.RULE_TEXT.encode())==1 and "PERSONAL 必须确认".encode() in data
+    assert not data.replace(b"\r\n", b"").count(b"\n")
+    assert "preview" not in guide(*args)["hosts"][0]
+    undo = guide(*args,"--remove")["hosts"][0]
+    file.write_bytes(data+b"PERSONAL")
+    guide(*args,"--remove","--apply",undo["preview"],ok=False)
+    assert file.read_bytes()==data+b"PERSONAL"
+    file.write_bytes(data)
+    guide(*args,"--remove","--apply",undo["preview"])
+    assert file.read_bytes()==original
+
+
+def test_mixed_legacy_without_recognized_marker_never_rewrites(guide,tmp_path):
+    file = tmp_path / "opencode" / "AGENTS.md"
+    file.write_text("sodus 0.9.0 PERSONAL\nsodus run --route sol")
+    item = guide("--host","opencode","--legacy")["hosts"][0]
+    assert "preview" not in item
+    assert "PERSONAL" in file.read_text()

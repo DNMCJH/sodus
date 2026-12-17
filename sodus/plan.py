@@ -102,6 +102,9 @@ def _validate_plan(plan: dict, cwd: str | os.PathLike = ".", warnings=None) -> l
             and all(text(x) for x in value)
         )
 
+    width = plan.get("parallel_reads",1)
+    if type(width) is not int or not 1 <= width <= 16:
+        err("parallel_reads","parallel_reads","must be an integer between 1 and 16")
     for key in ("non_goals", "risks", "review_points"):
         if not strings(plan.get(key), key != "non_goals"):
             err("schema", key, "must be a string array")
@@ -167,6 +170,12 @@ def _validate_plan(plan: dict, cwd: str | os.PathLike = ".", warnings=None) -> l
             err("duplicate_id", str(x), "node id is duplicated")
     graph = {x: [] for x in ids}
     for n in nodes:
+        if "readonly_inputs" in n:
+            from . import plan_snapshot
+            try:
+                plan_snapshot.validate(root,n)
+            except (ValueError,OSError) as exc:
+                err("snapshot",str(n.get("id")),str(exc))
         for key in ("id", "title", "description", "route_hint"):
             if not text(n.get(key)):
                 err("schema", key, "must be non-empty text")
@@ -586,11 +595,11 @@ def reconcile():
     """Fail orphaned collectors on startup; never resume approved work implicitly."""
     failed = []
     with _connect_meta() as c:
-        rows = c.execute("SELECT id FROM plan WHERE workspace_id=? AND status IN ('planning','executing','materializing')",
+        rows = c.execute("SELECT id FROM plan WHERE workspace_id=? AND status IN ('planning','executing','materializing','cancelling')",
                          (config.workspace_id(),)).fetchall()
         for row in rows:
             errors = json.dumps([dict(kind='planner', message='daemon restarted; orphaned plan collector; completed nodes preserved')])
-            c.execute("UPDATE plan SET status='failed',errors_json=? WHERE id=? AND status IN ('planning','executing','materializing')", (errors, row['id']))
+            c.execute("UPDATE plan SET status='failed',errors_json=? WHERE id=? AND status IN ('planning','executing','materializing','cancelling')", (errors, row['id']))
             c.execute("UPDATE plan_node SET status='failed' WHERE plan_id=? AND status='running'", (row['id'],))
             failed.append(row['id'])
     return failed
@@ -682,7 +691,14 @@ def schedule(plan_id, route=None, node_routes=None):
         spec = agents.get(resolved.agent) if resolved else None
         endpoints = [dict(provider=p, billing=routes.billing_source(p), permitted=routes.permitted(p))
                      for p in (resolved.providers if resolved else ())]
-        items.append(dict(node_id=key, route=chosen, source=source, route_id=dispatch.route_id(chosen),
+        extra = {}
+        if "readonly_inputs" in node:
+            from . import plan_snapshot
+            if chosen != "native-codex" or not spec or not spec.native or spec.vendor != "codex":
+                raise ValueError("read-only plan nodes require native-codex sandbox")
+            plan_snapshot.validate(row["cwd"],node)
+            extra["readonly_inputs"] = node["readonly_inputs"]
+        items.append(dict(node_id=key, route=chosen, source=source, route_id=dispatch.route_id(chosen), **extra,
                           harness=spec.vendor if spec else None,
                           mode=("native" if spec.native else "managed") if spec else None,
                           providers=endpoints, deps=node["deps"], verified_deps=node.get("verified_deps", [])))
@@ -743,13 +759,16 @@ def resume(plan_id, wait=True):
             if (not run or run["task_id"] != node["task_id"] or run["status"] != "completed"
                     or run.get("task_revision") or (run.get("kind") or "work") != "work"):
                 raise ValueError(f"unresolved node {node['node_id']}; inspect run before retry")
+            if node["status"] != "done" and any(n["node_id"] == node["node_id"] and n.get("readonly_inputs") for n in saved["nodes"]):
+                raise ValueError("unresolved snapshot validation")
             completed.append(node["node_id"])
         remaining = {n["node_id"]:n["route"] for n in saved["nodes"] if n["node_id"] not in completed}
         current = schedule(plan_id, node_routes=remaining)
         now = {n["node_id"]: n for n in current["nodes"]}
         for original in saved["nodes"]:
             key = original["node_id"]
-            if key in remaining and any(original[k] != now[key][k] for k in ("mode", "harness", "providers", "route_id")):
+            if key in remaining and any(original.get(k) != now[key].get(k) for k in (
+                    "mode", "harness", "providers", "route_id", "readonly_inputs", "deps", "verified_deps")):
                 raise ValueError(f"dispatch_changed: {key}")
         with db.connect() as c:
             changed = c.execute("UPDATE plan SET status='executing',errors_json='[]' WHERE id=?"
@@ -762,17 +781,29 @@ def resume(plan_id, wait=True):
     return _start_execution(plan_id, saved, wait)
 
 
-def _execute_nodes(plan_id, manifest):
-    from . import dispatch, runner, budget, task_context
-    active = None
+def cancel(plan_id):
+    with db.connect() as c:
+        changed = c.execute("UPDATE plan SET status='cancelling' WHERE id=? AND workspace_id=?"
+                            " AND status='executing'", (plan_id,config.workspace_id())).rowcount
+        if not changed:
+            raise ValueError("only an executing plan can be cancelled")
+    return get_plan(plan_id)
+
+
+def _cancel_requested(plan_id):
+    with db.connect() as c:
+        row = c.execute("SELECT status FROM plan WHERE id=? AND workspace_id=?",
+                        (plan_id,config.workspace_id())).fetchone()
+    return not row or row[0] != "executing"
+
+
+def _execute_one(plan_id, node, stored, root):
+    from . import dispatch, runner, budget, task_context, plan_snapshot
+    active = node["node_id"]
+    execution = (dict(readonly=True, queue=True, verify_run=False) if node.get("readonly_inputs")
+                 else dict(verify_run=True))
     try:
-        row = get_plan(plan_id)
-        _validate_snapshot(row)
-        stored = {n["node_id"]: n for n in row["nodes"]}
-        for node in manifest["nodes"]:
-            if stored[node["node_id"]]["status"] == "done":
-                continue
-            active = node["node_id"]
+        with plan_snapshot.workspace(root, node) as directory:
             for dep in node["deps"]:
                 if stored[dep]["status"] != "done" or not stored[dep]["run_id"]:
                     raise ValueError(f"dependency {dep} is incomplete")
@@ -809,7 +840,7 @@ def _execute_nodes(plan_id, manifest):
                         raise ValueError(f"dependency {dep} handoff missing")
                 extra = {"note": "直接前驱的交付材料，仅作参考，遵守当前节点要求。\n" + "\n".join(inputs)} if inputs else {}
                 run = runner.RUNNER.start(stored[active]["task_id"], route_name=chosen, reserved_id=reserved, **extra,
-                                          cwd=row["cwd"], kind="work", verify_run=True)
+                                          cwd=directory, kind="work", **execution)
             except Exception:
                 # A synchronous preflight refusal is retryable only without a run row.
                 with db.connect() as c:
@@ -819,26 +850,66 @@ def _execute_nodes(plan_id, manifest):
                 raise
             stored[active]["run_id"] = run["id"]
             if db.get_run(run["id"]):
-                db.append_event(run["id"], db.next_seq(run["id"]), "pipeline.managed",
+                db.append_event(run["id"], None, "pipeline.managed",
                                 {"role": "plan_node", "plan_id":plan_id, "node_id":active})
             with db.connect() as c:
                 c.execute("UPDATE plan_node SET run_id=? WHERE plan_id=? AND node_id=?",
                           (run["id"], plan_id, active))
             while True:
+                if _cancel_requested(plan_id):
+                    runner.RUNNER.stop(run["id"])
                 result = runner.RUNNER.wait(run["id"], timeout=1, poll=0.1)
                 if result["status"] not in ("queued", "running"):
                     break
             if result["status"] != "completed":
                 raise ValueError(result.get("error") or "node run " + result["status"])
-            with db.connect() as c:
-                c.execute("UPDATE plan_node SET status='done' WHERE plan_id=? AND node_id=?", (plan_id,active))
-            stored[active]["status"] = "done"
-        _update(plan_id, status="done")
+
+        with db.connect() as c:
+            c.execute("UPDATE plan_node SET status='done' WHERE plan_id=? AND node_id=?", (plan_id,active))
+        stored[active]["status"] = "done"
+    except Exception:
+        with db.connect() as c:
+            c.execute("UPDATE plan_node SET status='failed' WHERE plan_id=? AND node_id=?", (plan_id,active))
+        raise
+
+
+def _execute_nodes(plan_id, manifest):
+    from concurrent.futures import ThreadPoolExecutor
+    active = None
+    try:
+        row = get_plan(plan_id)
+        _validate_snapshot(row)
+        stored = {n["node_id"]: n for n in row["nodes"]}
+        pending = [n for n in manifest["nodes"] if stored[n["node_id"]]["status"] != "done"]
+        width = row["plan_json"].get("parallel_reads", 1)
+        while pending:
+            if _cancel_requested(plan_id):
+                raise ValueError("execution cancelled")
+            wave = [pending.pop(0)]
+            if wave[0].get("readonly_inputs"):
+                while (pending and len(wave) < width and pending[0].get("readonly_inputs")
+                       and all(stored[d]["status"] == "done" for d in pending[0]["deps"])):
+                    wave.append(pending.pop(0))
+            active = wave[0]["node_id"]
+            if len(wave) == 1:
+                _execute_one(plan_id, wave[0], stored, row["cwd"])
+            else:
+                # Each reader owns a private snapshot. Global admission is still the scheduler's job.
+                with ThreadPoolExecutor(max_workers=len(wave)) as pool:
+                    jobs = [(n, pool.submit(_execute_one,plan_id,n,stored,row["cwd"])) for n in wave]
+                    for n,future in jobs:
+                        active = n["node_id"]
+                        future.result()
+        with db.connect() as c:
+            c.execute("UPDATE plan SET status=CASE status WHEN 'cancelling' THEN 'cancelled' ELSE 'done' END"
+                      " WHERE id=? AND workspace_id=? AND status IN ('executing','cancelling')",
+                      (plan_id,config.workspace_id()))
     except Exception as exc:
         with db.connect() as c:
-            if active:
-                c.execute("UPDATE plan_node SET status='failed' WHERE plan_id=? AND node_id=?", (plan_id,active))
-        _update(plan_id, status="failed", errors_json=json.dumps([dict(kind="execution", node_id=active, message=str(exc))]))
+            c.execute("UPDATE plan SET status=CASE status WHEN 'cancelling' THEN 'cancelled' ELSE 'failed' END,"
+                      " errors_json=? WHERE id=? AND workspace_id=? AND status IN ('executing','cancelling')",
+                      (json.dumps([dict(kind="execution",node_id=active,message=str(exc))]),
+                       plan_id,config.workspace_id()))
 
 
 def replan(plan_id, feedback):

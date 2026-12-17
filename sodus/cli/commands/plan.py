@@ -14,12 +14,12 @@ def add(sub):
     p = sub.add_parser("plan", help="validate, import and inspect plans")
     p.set_defaults(func=run, needs_daemon=False)
     actions = p.add_subparsers(dest="plan_action", required=True)
-    for action in ("validate", "import", "show", "list", "new", "review", "approve", "execute", "replan", "schedule", "resume"):
+    for action in ("validate", "import", "show", "list", "new", "review", "approve", "execute", "replan", "schedule", "resume", "cancel"):
         child = actions.add_parser(action)
         if action in ("validate", "import"):
             child.add_argument("file")
             child.add_argument("--cwd", default=".")
-        if action in ("show", "review", "approve", "execute", "replan", "schedule", "resume"):
+        if action in ("show", "review", "approve", "execute", "replan", "schedule", "resume", "cancel"):
             child.add_argument("id")
         if action == "review":
             child.add_argument("--route",help="concrete route for this review")
@@ -70,7 +70,7 @@ def run(args):
             value = service.approve(args.id, "human")
             print(json.dumps(value, ensure_ascii=False, indent=2))
             return 0
-        if args.plan_action in ("schedule", "execute", "resume", "replan"):
+        if args.plan_action in ("schedule", "execute", "resume", "replan", "cancel"):
             client.ensure_daemon()
             payload = {}
             if args.plan_action == "replan":
@@ -87,11 +87,11 @@ def run(args):
                     payload["node_routes"] = mapping
             value = client.call("POST", "/plans/" + args.id + "/" + args.plan_action, payload)
             if args.plan_action in ("execute","resume") and args.wait:
-                while value.get("status") == "executing":
+                while value.get("status") in ("executing", "cancelling"):
                     time.sleep(0.5)
                     value = client.call("GET", "/plans/" + args.id)
             print(json.dumps(value, ensure_ascii=False, indent=2))
-            return int(value.get("status") == "failed")
+            return int(value.get("status") in ("failed","cancelled"))
         if args.plan_action in ("new", "review"):
             client.ensure_daemon()
             if args.plan_action == "new":

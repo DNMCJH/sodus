@@ -46,6 +46,7 @@ def add_install(parser):
     p = sub.add_parser("guidance", help="preview Sodus guidance in local host instruction files")
     p.add_argument("--host", choices=config.HARNESS_VENDORS)
     p.add_argument("--remove", action="store_true", help="preview removal of the managed block")
+    p.add_argument("--legacy", action="store_true", help="preview technical fragments of old guidance; use --remove for restore")
     p.add_argument("--apply", metavar="PREVIEW", help="apply an exact preview for one host")
     p.set_defaults(func=guidance_cmd, needs_daemon=False, skip_setup=True)
 
@@ -53,7 +54,7 @@ def add_install(parser):
 def guidance_cmd(args):
     from ... import agents_rules
     try:
-        result = agents_rules.guidance(args.host, remove=args.remove, apply=args.apply)
+        result = agents_rules.guidance(args.host, remove=args.remove, apply=args.apply, legacy=args.legacy)
     except OSError as exc:
         raise ValueError("failed to update host guidance") from exc
     print(json.dumps(result, ensure_ascii=False, indent=2))

@@ -123,16 +123,16 @@ TOOLS: list[dict] = [
         "description": "查询已有计划、预览节点分配，或明确执行和恢复已获批准的计划。不提供批准操作。",
         "inputSchema": _schema({
             "plan_id": {"type": "string"},
-            "action": {"type": "string", "enum": ["status", "schedule", "execute", "resume"], "default": "status"},
+            "action": {"type": "string", "enum": ["status", "schedule", "execute", "resume", "cancel"], "default": "status"},
             "route": {"type": "string"},
             "node_routes": {"type": "object", "additionalProperties": {"type": "string"}},
         }, ("plan_id",)),
     },
     {
         "name": "sodus_dispatch_preview",
-        "description": "仅预览所列路由。先选已确认包含用量的入口，同类按给定顺序。无模型调用。",
+        "description": "预览指定候选的优先级和计费依据。同优先级优先已确认包含用量的入口。不调用模型。",
         "annotations": {"readOnlyHint": True},
-        "inputSchema": _schema(_DISPATCH, ("candidates",)),
+        "inputSchema": _schema({**_DISPATCH, "compare": {"type":"string","description":"只读比较同一目标的指定、规则自动和具名候选三条路径"}}, ("candidates",)),
     },
     {
         "name": "sodus_task_create",
@@ -178,6 +178,7 @@ TOOLS: list[dict] = [
                 "dispatch": _schema({**_DISPATCH, "expected": {"type": "string",
                     "description": "预览 selected.fingerprint，选择改变时停止"}}, ("candidates",)),
                 "queue": {"type":"boolean", "description":"明确允许持久排队，服务重启时只恢复未派工的请求"},
+                "handoff_run": {"type": "string", "description": "同任务当前修订的一次完整交接。不会切换原生会话"},
                 "continue_run": {"type": "string", "description": "同任务的原工作运行 ID，使用其原生会话与原目录"},
                 "note": {"type": "string", "description": "本轮新增要求"},
                 "session_mode": {"type": "string", "enum": ["resume", "fork"], "description": "仅在 continue_run 指定时可用"},
@@ -209,6 +210,7 @@ TOOLS: list[dict] = [
     },
     {
         "name": "sodus_task_context",
+        "annotations": {"readOnlyHint": True},
         "description": "只读查询任务、当前证据和缺项。省略 run_id 时选最近工作执行，不派工或写报告。",
         "inputSchema": _schema({
             "task_id": {"type": "string", "description": "任务 ID"},
@@ -226,6 +228,7 @@ TOOLS: list[dict] = [
     },
     {
         "name": "sodus_run_status",
+        "annotations": {"readOnlyHint": True},
         "description": (
             "查执行、耗时、成本与验收。传 after 从事件序号增量观察风险，运行中只返回进度，工具报错不等于任务失败。"
             "verify 只有三种：ok（测试绿）、"

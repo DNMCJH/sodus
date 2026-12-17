@@ -153,3 +153,18 @@ def test_observation_does_not_assume_official_billing_for_other_providers(tmp_pa
     result = observe.scan(dry_run=True, root_dir=tmp_path)
     assert result["messages"] == result["unpriced"] == 3
     assert result["cost"] == {}
+
+
+
+def test_known_dsh_estimate_never_waits_for_account_settlement(run_case,monkeypatch):
+    _,attempt=run_case
+    before=meter.Reading(9.50,"cny","balance")
+    waits=[]
+    def account(*a,**kw):
+        waits.append(kw.get("settle",4.0))
+        return before
+    monkeypatch.setattr(meter,"read",account)
+    runner.RUNNER._price(attempt,agents.get("dsh"),providers.load()["deepseek"],{},before)
+    assert waits == [0]
+    assert attempt["usage"]["cost"] == pytest.approx(.08095024)
+    assert attempt["usage"]["settlement"] == "unconfirmed"

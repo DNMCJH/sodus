@@ -184,6 +184,7 @@ def plan(
     executor: str = "",
     force_review: bool = False,       # e.g. --verify flag
     skip_review: bool = False,        # e.g. --no-review flag
+    rules_only: bool = False,
 ) -> CoordinatorPlan:
     """Full coordinator plan: executor, reviewer, effort, review policy.
 
@@ -209,7 +210,7 @@ def plan(
             rationale="empty task text — using defaults",
         )
 
-    assessment = policy.assess(text, context=context, review=not executor and not routes.restricted())
+    assessment = policy.assess(text, context=context, review=not rules_only and not executor and not routes.restricted())
     recommendation = {"route": executor} if executor else policy.recommend(assessment)
 
     difficulty = assessment["difficulty"]

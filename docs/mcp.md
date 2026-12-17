@@ -25,11 +25,11 @@ python -m sodus mcp        # 或装好之后：sodus mcp
 | `sodus_work` | `project`、`cwd` 或 `task_id`，可按 `query`、`session`、`view`、`limit`、`offset` 筛选 | 只读任务索引、会话键、证据入口和下一步 |
 | `sodus_task_create` | `title`、`description` 必填，可选 `acceptance`、`request_id`、`project` | `task_id` + 任务记录 |
 | `sodus_dispatch_preview` | `candidates` 必填，可选 `harness`、`model`、`billing` | 预览匹配结果、实际提供方和拒绝理由，不派工 |
-| `sodus_plan` | `plan_id` 必填，`action` 默认 `status`，可选 `schedule`、`execute`、`resume` | 查状态、预览分配，或明确推进已有且已批准的计划 |
+| `sodus_plan` | `plan_id` 必填，`action` 默认 `status`，可选 `schedule`、`execute`、`resume`、`cancel` | 查状态、预览分配，或明确推进已有且已批准的计划 |
 | `sodus_capabilities` | 可选 `route` 或 `run_id`，两者互斥 | 路由配置预览或指定工作执行的观测证据 |
 | `sodus_task_revise` | `task_id`、`expected_revision`、`correction`、`request_id`，可选 `acceptance` | 追加更正，显式提供验收要求时替换，返回新修订或首次写入回执 |
 | `sodus_task_context` | `task_id` 必填，可选 `run_id`、`full_handoff` | 只读目标、工作执行、检查与证据，返回 `context_version=1` |
-| `sodus_run` | `task_id`、可选 `request_id`、`route`（默认由服务决定）、`cwd`、`wait`（默认 false）、`continue_run`、`session_mode`、`note`、`dispatch`、`queue` | `run_id`、状态；`wait=true` 阻塞到结束 |
+| `sodus_run` | `task_id`、可选 `request_id`、`route`（默认由服务决定）、`cwd`、`wait`（默认 false）、`continue_run`、`handoff_run`、`session_mode`、`note`、`dispatch`、`queue` | `run_id`、状态；`wait=true` 阻塞到结束 |
 | `sodus_queue` | 默认 `action=list`，取消使用 `action=cancel` 和 `run_id` | 活动和等待项、资源限额、排队时长、阻塞原因，或取消结果 |
 | `sodus_run_status` | `run_id`，可选 `after` 与 `wait_ms` | 默认返回交付、耗时和费用。传入游标后可增量观察风险信号 |
 | `sodus_proposals` | 无 | 未处理的提案（分支、stat、文件） |
@@ -97,6 +97,40 @@ sodus mcp guidance --host codex --remove --apply <removal-preview>
 | `missing_file`、`unsafe_path`、`unreadable` | 不建文件，不改符号链接，无法读取的配置保持原样 |
 
 说明与新 MCP 连接共用一段长期有效的指引，权限以用户、宿主和项目规则为准。静态说明的内容更新需要重新预览和应用。既有 `sodus handoff install-rules` 只管理旧的决策检查区，损坏或被改写的标记会报错并拒写。两种命令均禁止工作进程改写指令。
+
+## 授权与连接更新
+
+默认不配置 `automation`，保留已有显式调用方式。只有需要对 MCP 和 HTTP 请求设额外上限时才添加这一项。先在独立状态目录验证再切换。示例使用已登记为本地推理的入口，名称和根目录需要换成实际值。
+
+```json
+{
+  "automation": {
+    "level": 2,
+    "roots": ["D:/example/project"],
+    "routes": ["local-review"],
+    "billing": ["local"]
+  }
+}
+```
+
+| 等级 | 行为 |
+|---|---|
+| L0 | 只保留查询与预览。何时询问仍由宿主规则决定 |
+| L1 | 可记录任务、修订和查询进度，不能派工 |
+| L2 | 仅可在预先指定的目录、路由、计费方式内请求执行和排队。需要非空请求号和预览返回的确切指纹 |
+| L3 | 本版保留级别，执行范围沿用 L2。没有自动循环和无限期运行 |
+
+`roots` 采用解析后路径。订阅还需 `routing.included_available` 确认有已含额度。未知计费、没有绑定预览、范围外路径、额外付费覆盖和递归派工均不能放行。预览、接纳和实际启动之间会复核配置，授权收回时不沿用旧票据。此策略限定调度入口，不能替代操作系统沙箱。持有本机完整权限的操作者可以更改配置或直接运行程序。启用限制后，不开放自动问答、写入记忆及自动执行计划。操作者仍可停止工作。
+
+显式启用等级的桥接在握手中声明清单变更能力，后续请求抵达时检查等级变化。工具增减才发送 `notifications/tools/list_changed`，同一状态不重复发送。老连接不保证刷新，按当前实际可见工具回退。撤销时还原原有 `automation` 配置，必要时重新连接。
+
+可选的 `notices` 配置为本机通知列表，每项有唯一 `id`、`message` 和 UNIX 秒 `expires_at`。只在当前 stdio 连接读取 `sodus_context` 时传递，通知是数据，不能授予权限。连接内同一条内容只发一次，改变内容或重新连接后可再次收到，过期项不返回。不要放入敏感数据。连接返回的 `list_sent` 表示清单曾被写入传输，`used` 只记录该连接成功调用的工具名。它们无法证明外层客户端已刷新、用户已读或模型理解了新规则。未安装新版桥接的宿主仍可能只收到兼容提示。
+
+## 选择接力材料与执行路径
+
+- `continue_run` 续接原生会话，保持任务、账号配置、通道、工作目录和会话编号的边界。新记录附带非密钥端点信息、目录身份和配置摘要。旧回执缺少新指纹时沿用已有证据，缺少必要的配置身份就停止。未读取私人令牌，不能判断同一配置背后所有账号切换。
+- `handoff_run` 只选择交接材料，不改变执行者的会话。仅接受同任务、同修订、已完成且摘要匹配的工作。它可以与 `continue_run` 组合。例如先由一名执行者给完整结果，另一名执行者复核，再把复核材料交回最初会话。读取 `handoff_source` 查看来源。
+- `sodus_dispatch_preview` 带 `compare` 时额外返回三条路径。首个具名入口、只用本地规则的自动建议、受筛选的候选选择分列。比较不会调用额外模型，实际运行时不能把 `compare` 原样传回。未确认余量的订阅不视为剩余额度充足。
 
 ## 等待和提前发现问题
 

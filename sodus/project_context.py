@@ -524,6 +524,7 @@ def _activity(rows):
 
 
 def runtime():
+    from . import automation
     roles = {}
     for role, (name, source) in config.role_defaults().items():
         route = routes.resolve(name) if name else None
@@ -538,6 +539,7 @@ def runtime():
         version=config.VERSION,
         tools=tools,
         tool_catalog=catalog_digest(TOOLS),
+        automation=automation.public(),
         roles=roles,
         native=config.native_vendors(),
         input_kinds=["text"],

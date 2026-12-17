@@ -129,7 +129,81 @@ def _signals(text):
     return flags
 
 
-def guidance(host=None, *, remove=False, apply=None):
+_ENTRY = "<!-- sodus-entry: updated 2026-11-11; remove this whole block to uninstall -->"
+
+
+def _legacy(text):
+    """Recognize only technical fragments, not the entire unbounded legacy section."""
+    lines = text.splitlines(keepends=True)
+    indices = [i for i, line in enumerate(lines) if line.strip().lstrip("\ufeff") == _ENTRY]
+    changes = []
+    if len(indices) != 1 or text.count("<!-- sodus-entry:") != 1:
+        return text, changes
+    first = indices[0] + 1
+    if first >= len(lines) or not re.fullmatch(r"## sodus(?:（本机任务路由器 / 执行器）)?", lines[first].strip()):
+        return text, changes
+    for i in range(first + 1, len(lines)):
+        line = lines[i]
+        if line.lstrip().startswith(("#", "<!-- sodus-guide:", "~~~", "```")):
+            break
+        if line.startswith("- sodus 0.9.0（2026-11-11 从 nodus 全面改名）"):
+            kind = "version"
+            lines[i] = line.replace("0.9.0", "版本见 `sodus --version`", 1)
+        elif line.startswith("- 派活（推荐 CLI）：") and "sodus run <task-id> --route sol --cwd" in line:
+            kind = "route_example"
+            lines[i] = line.replace("sodus run <task-id> --route sol --cwd",
+                                    "sodus run <task-id> --route <confirmed-route> --cwd", 1)
+            lines[i] = lines[i].replace("难任务可 --route opus --allow-expensive", "其他通道需另行核对授权与费用")
+        elif (line.strip() == START_MARKER and i + 2 < len(lines)
+              and lines[i + 1].strip() == RULE_TEXT and lines[i + 2].strip() == END_MARKER
+              and any(x.strip() == RULE_TEXT for x in lines[first:i])):
+            kind = "duplicate"
+            lines[i:i+3] = ["", "", ""]
+        elif line.strip() and line.strip() not in (START_MARKER, END_MARKER):
+            kind = "keep_policy"
+        else:
+            continue
+        changes.append(dict(line=i + 1, kind=kind))
+    return "".join(lines), changes
+
+
+def _legacy_edit(path, name, before, row, remove, apply):
+    _block(before, START_MARKER, END_MARKER, RULE_TEXT, False)
+    _block(before, _GUIDE_START, _GUIDE_END, GUIDANCE, False)
+    backup_dir = config.HOME / "guidance-undo"
+    if remove:
+        backup = backup_dir / (name + "-" + _hash(before) + ".txt")
+        if not backup.is_file() or backup.is_symlink():
+            row["state"] = "no_matching_backup"
+            return
+        after = backup.read_bytes().decode("utf-8")
+        if _legacy(after)[0] != before:
+            raise ValueError("backup_mismatch")
+        row["state"] = "restore"
+    else:
+        after, row["changes"] = _legacy(before)
+        if after == before:
+            row["state"] = "no_safe_change"
+            return
+        backup = backup_dir / (name + "-" + _hash(after) + ".txt")
+        row["state"] = "migrate"
+    digest = _hash("\0".join(("legacy", name, str(path), _hash(before), _hash(after))))
+    if apply is None:
+        row["preview"] = digest
+    elif apply == digest:
+        if not remove:
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            if backup.is_symlink():
+                raise ValueError("unsafe_backup")
+            if not backup.exists():
+                handoff.atomic_write(backup, before, expected_hash="")
+            if backup.read_bytes() != before.encode("utf-8"):
+                raise ValueError("backup_mismatch")
+        _save(path, before, after)
+        row["applied"] = True
+
+
+def guidance(host=None, *, remove=False, apply=None, legacy=False):
     """Read-only by default. No host file contents are returned to callers."""
     if host is not None and host not in config.HARNESS_VENDORS:
         raise ValueError("unknown host")
@@ -154,6 +228,12 @@ def guidance(host=None, *, remove=False, apply=None):
             row["state"] = "unreadable"
             continue
         row["signals"] = _signals(before)
+        if legacy:
+            try:
+                _legacy_edit(path, name, before, row, remove, apply)
+            except (OSError, UnicodeError, ValueError):
+                row["state"] = "unsafe_legacy"
+            continue
         try:
             _block(before, START_MARKER, END_MARKER, RULE_TEXT, False)
             state, after = _block(before, _GUIDE_START, _GUIDE_END, GUIDANCE, remove)
@@ -174,4 +254,4 @@ def guidance(host=None, *, remove=False, apply=None):
             row["applied"] = True
     if apply is not None and not rows[0]["applied"]:
         raise ValueError("guidance preview unavailable or changed; inspect again")
-    return dict(hosts=rows, guidance=None if remove else GUIDANCE)
+    return dict(hosts=rows, guidance=None if remove or legacy else GUIDANCE)

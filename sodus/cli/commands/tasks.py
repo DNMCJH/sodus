@@ -27,7 +27,10 @@ def _dispatch_args(args):
 
 
 def dispatch_preview(args) -> int:
-    result = call("POST", "/dispatch/preview", _dispatch_args(args))
+    fields = _dispatch_args(args)
+    if args.compare:
+        fields["compare"] = args.compare
+    result = call("POST", "/dispatch/preview", fields)
     print(json.dumps(result, indent=2, ensure_ascii=False))
     return 0 if result.get("selected") else 1
 
@@ -70,6 +73,7 @@ def add(sub) -> None:
     p.set_defaults(func=link_project,needs_daemon=False)
     p = sub.add_parser("dispatch", help="preview an ordered set of routes without starting work")
     p.add_argument("candidate", nargs="+", metavar="ROUTE")
+    p.add_argument("--compare", help="compare the first route, rules-only auto and named candidates on this task")
     p.add_argument("--model", help="require a matching explicit CLI model")
     p.add_argument("--input-kind", dest="input_kinds", action="append", help="require native input support, e.g. text")
     _filters(p)
@@ -108,6 +112,7 @@ def add(sub) -> None:
     p.set_defaults(func=queue_cmd)
 
     p = sub.add_parser("run", help="start (or resume) a run for a task")
+    p.add_argument("--handoff-run", help="use this exact evidence without changing the requested session")
     p.add_argument("--queue",action="store_true",help="persist and return a run ID, wait for capacity in the daemon")
     p.add_argument("task", nargs="?")
     p.add_argument("--request-id")
@@ -393,6 +398,8 @@ def run(args) -> int:
         "clarify_first": getattr(args, "clarify", False),
     }
 
+    if getattr(args,"handoff_run",None):
+        body["handoff_run"] = args.handoff_run
     if getattr(args,"queue",False):
         body["queue"] = True
     if args.candidate:

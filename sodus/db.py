@@ -795,7 +795,7 @@ def task_busy(c, tid: str, ws: str) -> bool:
     ).fetchone()
     executing = c.execute(
         "SELECT 1 FROM plan_node n JOIN plan p ON n.plan_id=p.id WHERE n.task_id=?"
-        " AND p.workspace_id=? AND p.status IN ('executing','materializing') LIMIT 1", (tid, ws),
+        " AND p.workspace_id=? AND p.status IN ('executing','materializing','cancelling') LIMIT 1", (tid, ws),
     ).fetchone()
     return bool(busy or pipeline or executing)
 
