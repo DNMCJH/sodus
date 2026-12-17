@@ -256,6 +256,22 @@ paths:
         '401': {description: Unauthorized}
         '403': {description: Recursive worker request denied}
         '404': {description: Plan not found}
+  /plan-inbox:
+    get:
+      summary: Current workspace plan notices without consuming them
+      responses:
+        '200': {description: Active decisions and information}
+        '401': {description: Unauthorized}
+  /plans/{id}/pause:
+    parameters:
+    - {name: id, in: path, required: true, schema: {type: string}}
+    post:
+      summary: Pause after the current node or wave
+      responses:
+        '202': {description: Pause requested}
+        '400': {description: Plan is not executing}
+        '401': {description: Unauthorized}
+        '403': {description: Recursive worker request denied}
   /plans/{id}/cancel:
     parameters:
     - {name: id, in: path, required: true, schema: {type: string}}

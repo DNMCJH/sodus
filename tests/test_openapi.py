@@ -100,6 +100,8 @@ def test_contract_covers_every_route_server_serves(spec):
         ("post", "/plans/{id}/schedule"),
         ("post", "/plans/{id}/resume"),
         ("post", "/plans/{id}/cancel"),
+        ("post", "/plans/{id}/pause"),
+        ("get", "/plan-inbox"),
         ("post", "/dispatch/preview"),
         ("post", "/plans/{id}/replan"),
         ("post", "/plans/{id}/approve"),

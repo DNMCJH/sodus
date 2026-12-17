@@ -1338,3 +1338,138 @@ def test_late_review_cannot_revive_cancelled_plan(valid, monkeypatch):
     assert not plan.get_plan(pid)["review_json"]
     with pytest.raises(ValueError):
         plan.approve(pid, "human")
+
+
+@pytest.fixture
+def bounded_plan(valid, monkeypatch, tmp_path):
+    """Real offline worker, no model credentials, two dependent nodes."""
+    from dataclasses import replace
+    import sys
+    from sodus import agents, runner
+
+    value, repo = valid
+    second = copy.deepcopy(value["nodes"][0])
+    second.update(id="n2", title="second", deps=["n1"])
+    value["nodes"].append(second)
+    for n in value["nodes"]:
+        n["route_hint"] = "native-codex"
+    script = tmp_path / "offline.py"
+    script.write_text(
+        "import json,sys,time,pathlib\n"
+        "if '--version' in sys.argv: print('offline 1'); sys.exit(0)\n"
+        "s=sys.stdin.read()\n"
+        "with open('marks','a') as f: f.write('2' if 'n1 / task-' in s else '1')\n"
+        "if pathlib.Path('hang').exists(): time.sleep(12)\n"
+        "print(json.dumps(dict(type='thread.started',thread_id='offline')))\n"
+        "print(json.dumps(dict(type='item.completed',item=dict(type='agent_message',text='OK'))))\n")
+    get = agents.get
+    def offline(name):
+        if name == "native-codex":
+            return replace(get(name), command=(sys.executable, "-I", "-B", str(script)))
+        return get(name)
+    monkeypatch.setattr(agents, "get", offline)
+    monkeypatch.setattr(config, "load_secrets", lambda *a: {})
+    monkeypatch.setattr(runner, "RUNNER", runner.Runner())
+    monkeypatch.delenv("SODUS_ROLE", raising=False)
+    monkeypatch.delenv("SODUS_DEPTH", raising=False)
+    home = tmp_path / "codex"
+    home.mkdir()
+    config.ensure_dirs()
+    def configure(level=3, billing="local"):
+        config.config_path().write_text(json.dumps(dict(
+            harnesses={"codex":dict(native=True, home=str(home))},
+            routing={"billing":{"native-codex":billing}},
+            automation=dict(level=level, roots=[str(repo)], routes=["native-codex"], billing=[billing]))))
+    def create(**limits):
+        value["run_limits"] = dict({"max_runs":2, "seconds":180, "idle_seconds":60,
+                                    "resume_on_restart":True}, **limits)
+        pid = plan.import_plan(value, repo)
+        plan._update(pid, status="approved", approved_by="human", approved_at=db.now())
+        return pid
+    configure()
+    return create, configure, repo
+
+
+def test_goal_budget_does_not_reset_and_acks_expire(bounded_plan, monkeypatch, mcp_http):
+    from sodus import plan_goal, mcp
+    create, configure, repo = bounded_plan
+    pid = create(max_runs=1)
+    run = plan.execute(pid)
+    assert run["status"] == "failed" and "run limit" in run["errors_json"]
+    assert run["progress"]["completed"] == run["progress"]["started"] == 1
+    assert (repo/"marks").read_text() == "1"
+    first, = plan_goal.inbox()
+    assert first["priority"] == "decision" and pid in first["inspect"]
+    other = json.loads(mcp.call_tool("sodus_plan", {"action":"inbox"})["content"][0]["text"])
+    assert other["items"] == [first]
+    with pytest.raises(ValueError, match="run limit"):
+        plan.resume(pid)
+    assert (repo/"marks").read_text() == "1"
+    assert plan_goal.inbox() == [first]
+    assert plan_goal.inbox(first["id"]) == []
+    assert not plan_goal.inbox()
+    with db.connect() as c:
+        plan_goal.signal(c, pid, "failed")
+    newer, = plan_goal.inbox()
+    assert newer["id"] != first["id"]
+    assert plan_goal.inbox(first["id"]) == [newer]
+    later = db.now()+8*86400
+    monkeypatch.setattr(db, "now", lambda: later)
+    assert not plan_goal.inbox()
+    with pytest.raises(ValueError, match="deadline"):
+        plan.resume(pid)
+
+
+def test_goal_pause_at_boundary_and_recover_only_proven_work(bounded_plan, monkeypatch):
+    from sodus import plan_goal
+    create, configure, repo = bounded_plan
+    pid = create()
+    original = plan._execute_one
+    def boundary(*args):
+        original(*args)
+        plan.pause(pid)
+    with monkeypatch.context() as patch:
+        patch.setattr(plan, "_execute_one", boundary)
+        current = plan.execute(pid)
+    assert current["status"] == "paused" and current["progress"]["completed"] == 1
+    assert (repo / "marks").read_text() == "1"
+    configure(level=2)
+    with pytest.raises(ValueError, match="L3"):
+        plan.resume(pid)
+    configure()
+    # Simulate the daemon disappearing after the user resumed, before claiming n2.
+    with monkeypatch.context() as patch:
+        patch.setattr(plan, "_execute_nodes", lambda *args: None)
+        plan.resume(pid)
+    assert not plan_goal.inbox()
+    interrupted = plan.reconcile()
+    assert interrupted == [pid]
+    assert plan_goal.inbox()[0]["priority"] == "decision"
+    plan.restart_goals(interrupted)
+    final = _await_plan_status(pid, "done")
+    assert (repo / "marks").read_text() == "12"
+    assert final["progress"]["started"] == 2
+    assert final["schedule"]["bounds"] == current["schedule"]["bounds"]
+    notice, = plan_goal.inbox()
+    assert notice["state"] == "done"
+    assert not plan_goal.inbox(notice["id"])
+    assert not plan.reconcile()
+    assert db.count_runs() == 2
+
+
+def test_goal_no_unpriced_or_paid_fallback_and_no_activity_loop(bounded_plan):
+    create, configure, repo = bounded_plan
+    for source in ("api", "unknown", "subscription"):
+        configure(billing=source)
+        with pytest.raises(ValueError):
+            plan.execute(create())
+    assert not (repo/"marks").exists()
+    configure()
+    (repo/"hang").touch()
+    result = plan.execute(create(idle_seconds=2))
+    assert result["status"] == "failed" and "idle limit" in result["errors_json"]
+    assert (repo/"marks").read_text() == "1" and not db.write_holder(repo)
+    assert result["progress"]["waiting"] == {"n2":["n1"]}
+    with pytest.raises(ValueError, match="unresolved"):
+        plan.resume(result["id"])
+    assert db.count_runs() == 1

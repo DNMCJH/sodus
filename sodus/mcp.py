@@ -106,17 +106,20 @@ def _capabilities(args: dict) -> dict:
 
 
 def _plan(args: dict) -> dict:
-    pid = _string(args, "plan_id")
     action = _string(args, "action", required=False, default="status")
+    if action == "inbox":
+        _no_extra(args)
+        return _http("GET", "/plan-inbox")
+    pid = _string(args, "plan_id")
     path = "/plans/" + quote(pid, safe="")
     if action == "status":
         _no_extra(args)
         return _http("GET", path)
-    if action not in ("schedule", "execute", "resume", "cancel"):
+    if action not in ("schedule", "execute", "resume", "cancel", "pause"):
         raise ToolError("invalid plan action")
     _deny_worker()
     options = {}
-    if action not in ("resume","cancel"):
+    if action not in ("resume","cancel","pause"):
         if "route" in args:
             options["route"] = _string(args, "route")
         if "node_routes" in args:

@@ -14,13 +14,15 @@ def add(sub):
     p = sub.add_parser("plan", help="validate, import and inspect plans")
     p.set_defaults(func=run, needs_daemon=False)
     actions = p.add_subparsers(dest="plan_action", required=True)
-    for action in ("validate", "import", "show", "list", "new", "review", "approve", "execute", "replan", "schedule", "resume", "cancel"):
+    for action in ("validate", "import", "show", "list", "new", "review", "approve", "execute", "replan", "schedule", "resume", "cancel", "pause", "inbox"):
         child = actions.add_parser(action)
         if action in ("validate", "import"):
             child.add_argument("file")
             child.add_argument("--cwd", default=".")
-        if action in ("show", "review", "approve", "execute", "replan", "schedule", "resume", "cancel"):
+        if action in ("show", "review", "approve", "execute", "replan", "schedule", "resume", "cancel", "pause"):
             child.add_argument("id")
+        if action == "inbox":
+            child.add_argument("--ack", help="acknowledge this exact notice ID across local clients")
         if action == "review":
             child.add_argument("--route",help="concrete route for this review")
         if action == "approve":
@@ -48,6 +50,10 @@ def add(sub):
 
 def run(args):
     try:
+        if args.plan_action == "inbox":
+            from ... import plan_goal
+            print(json.dumps({"items": plan_goal.inbox(args.ack)}, ensure_ascii=False, indent=2))
+            return 0
         if args.plan_action == "approve":
             if os.environ.get("SODUS_ROLE") == "worker" or os.environ.get("SODUS_RUN") == "1":
                 raise ValueError("approval is not allowed for worker/run processes")
@@ -70,7 +76,7 @@ def run(args):
             value = service.approve(args.id, "human")
             print(json.dumps(value, ensure_ascii=False, indent=2))
             return 0
-        if args.plan_action in ("schedule", "execute", "resume", "replan", "cancel"):
+        if args.plan_action in ("schedule", "execute", "resume", "replan", "cancel", "pause"):
             client.ensure_daemon()
             payload = {}
             if args.plan_action == "replan":
@@ -87,11 +93,11 @@ def run(args):
                     payload["node_routes"] = mapping
             value = client.call("POST", "/plans/" + args.id + "/" + args.plan_action, payload)
             if args.plan_action in ("execute","resume") and args.wait:
-                while value.get("status") in ("executing", "cancelling"):
+                while value.get("status") in ("executing", "cancelling", "pausing"):
                     time.sleep(0.5)
                     value = client.call("GET", "/plans/" + args.id)
             print(json.dumps(value, ensure_ascii=False, indent=2))
-            return int(value.get("status") in ("failed","cancelled"))
+            return int(value.get("status") in ("failed","cancelled","paused"))
         if args.plan_action in ("new", "review"):
             client.ensure_daemon()
             if args.plan_action == "new":

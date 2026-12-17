@@ -7,7 +7,7 @@ import shutil, tempfile
 import hashlib, json, logging, math, os, re, shlex, subprocess
 from pathlib import PureWindowsPath
 from pathlib import Path
-from . import db, config
+from . import db, config, plan_goal
 
 PLAN_CONTRACT = """JSON 契约
 
@@ -102,6 +102,8 @@ def _validate_plan(plan: dict, cwd: str | os.PathLike = ".", warnings=None) -> l
             and all(text(x) for x in value)
         )
 
+    if "run_limits" in plan and not plan_goal.valid(plan["run_limits"]):
+        err("schema", "run_limits", "need positive max_runs, seconds, idle_seconds and boolean resume_on_restart")
     width = plan.get("parallel_reads",1)
     if type(width) is not int or not 1 <= width <= 16:
         err("parallel_reads","parallel_reads","must be an integer between 1 and 16")
@@ -301,6 +303,8 @@ def get_plan(pid):
             dict(x)
             for x in c.execute("SELECT * FROM plan_node WHERE plan_id=?", (pid,))
         ]
+        if out["schedule"] and out["schedule"].get("bounds"):
+            out["progress"] = plan_goal.progress(out)
         return out
 
 
@@ -438,20 +442,25 @@ def _extract_json(rid):
     raise ValueError('last assistant message must contain one JSON object')
 
 
+def _planner_timeout(rid):
+    from . import runner, scheduler
+    runner.RUNNER.stop(rid)
+    # Only the runner owns completion, slot and writer release for admitted work.
+    if not scheduler.get(rid):
+        db.update_run(rid, status="failed", ended_at=db.now(), error="planning deadline exceeded")
+    raise TimeoutError("planning deadline exceeded")
+
+
 def _wait_run(rid, timeout=None):
     from . import runner
     deadline = time.monotonic() + (timeout if timeout is not None else config.plan_timeout())
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            runner.RUNNER.stop(rid)
-            db.update_run(rid, status='failed', ended_at=db.now(), error='planning deadline exceeded')
-            raise TimeoutError('planning deadline exceeded')
+            _planner_timeout(rid)
         run = runner.RUNNER.wait(rid, timeout=min(remaining, 1), poll=min(remaining, 0.1))
         if time.monotonic() >= deadline:
-            runner.RUNNER.stop(rid)
-            db.update_run(rid, status='failed', ended_at=db.now(), error='planning deadline exceeded')
-            raise TimeoutError('planning deadline exceeded')
+            _planner_timeout(rid)
         if run['status'] == 'completed':
             return
         if run['status'] not in ('queued', 'running'):
@@ -550,8 +559,9 @@ def review(plan_id, route=None):
         threading.Thread(target=_finish_review,args=(plan_id,run['id'],selected),daemon=True).start()
     except Exception as exc:
         with _connect_meta() as c:
-            c.execute("UPDATE plan SET status='review_failed',errors_json=? WHERE id=? AND status='reviewing'",
-                      (json.dumps([dict(kind='review',message=str(exc))]), plan_id))
+            if c.execute("UPDATE plan SET status='review_failed',errors_json=? WHERE id=? AND status='reviewing'",
+                         (json.dumps([dict(kind='review',message=str(exc))]), plan_id)).rowcount:
+                plan_goal.signal(c, plan_id, "review_failed")
         raise ValueError(f"review start failed: {exc}") from exc
     return get_plan(plan_id)
 
@@ -575,7 +585,8 @@ def _finish_review(plan_id, run_id, selected=None):
     except Exception as exc:
         logging.getLogger(__name__).exception('plan review failed: %s', plan_id)
         with _connect_meta() as c:
-            _settle_review(c, plan_id, run_id, "review_failed", [dict(kind="review", message=str(exc))])
+            if _settle_review(c, plan_id, run_id, "review_failed", [dict(kind="review", message=str(exc))]):
+                plan_goal.signal(c, plan_id, "review_failed")
 
     finally:
         _cleanup_planner(run_id)
@@ -613,15 +624,30 @@ def reconcile():
     with _connect_meta() as c:
         c.execute("BEGIN IMMEDIATE")
         rows = c.execute("SELECT id,status FROM plan WHERE workspace_id=? AND status IN"
-                         " ('planning','reviewing','executing','materializing','cancelling')",
+                         " ('planning','reviewing','executing','materializing','cancelling','pausing')",
                          (config.workspace_id(),)).fetchall()
         for row in rows:
             state = row["status"]
-            target = {"cancelling":"cancelled", "reviewing":"review_failed"}.get(state, "failed")
+            target = {"cancelling":"cancelled", "reviewing":"review_failed", "pausing":"paused"}.get(state, "failed")
             errors = json.dumps([dict(kind=state, message="daemon restarted; inspect prior execution before continuing")])
             c.execute("UPDATE plan SET status=?,errors_json=? WHERE id=?", (target, errors, row["id"]))
             c.execute("UPDATE plan_node SET status='failed' WHERE plan_id=? AND status='running'", (row["id"],))
+            if state in ("executing", "pausing", "cancelling", "reviewing"):
+                plan_goal.signal(c, row["id"], target)
     return [row["id"] for row in rows]
+
+
+def restart_goals(interrupted):
+    """One reconciliation pass at boot. Never replay a node with an uncertain receipt."""
+    for pid in interrupted:
+        try:
+            row = get_plan(pid)
+            bounds = (row.get("schedule") or {}).get("bounds")
+            if (row["status"] == "failed" and bounds and bounds["resume_on_restart"]
+                    and json.loads(row["errors_json"])[0]["kind"] == "executing"):
+                resume(pid, wait=False)
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Goal %s remains blocked: %s", pid, exc)
 
 
 def _ordered_nodes(row):
@@ -744,6 +770,7 @@ def execute(plan_id, route=None, wait=True, node_routes=None):
         if row["status"] != "approved":
             raise ValueError("execution requires a human-approved plan")
         _validate_snapshot(row)
+        plan_goal.start(row, manifest)
         row = materialize(plan_id)
         with db.connect() as c:
             claimed = c.execute(
@@ -764,7 +791,7 @@ def resume(plan_id, wait=True):
         if not row:
             raise KeyError(plan_id)
         saved = row.get("schedule")
-        if (row["status"] != "failed" or row.get("approved_by") != "human"
+        if (row["status"] not in ("failed", "paused") or row.get("approved_by") != "human"
                 or not saved or saved["plan_hash"] != row["hash"]):
             raise ValueError("resume requires a failed, approved plan with a saved schedule")
         _validate_snapshot(row)
@@ -782,6 +809,16 @@ def resume(plan_id, wait=True):
                 raise ValueError("unresolved snapshot validation")
             completed.append(node["node_id"])
         remaining = {n["node_id"]:n["route"] for n in saved["nodes"] if n["node_id"] not in completed}
+        bounds = saved.get("bounds")
+        if bool(bounds) != ("run_limits" in row["plan_json"]):
+            raise ValueError("goal limits do not match the approved plan")
+        if bounds and (any(bounds.get(k) != v for k, v in row["plan_json"]["run_limits"].items())
+                       or bounds["deadline"] != bounds["started_at"] + bounds["seconds"]):
+            raise ValueError("goal limits changed")
+        for route in set(remaining.values()):
+            plan_goal.check(bounds, row["cwd"], route)
+        if bounds and remaining and len(completed) >= bounds["max_runs"]:
+            raise ValueError("goal run limit reached")
         current = schedule(plan_id, node_routes=remaining)
         now = {n["node_id"]: n for n in current["nodes"]}
         for original in saved["nodes"]:
@@ -791,8 +828,8 @@ def resume(plan_id, wait=True):
                 raise ValueError(f"dispatch_changed: {key}")
         with db.connect() as c:
             changed = c.execute("UPDATE plan SET status='executing',errors_json='[]' WHERE id=?"
-                                " AND workspace_id=? AND status='failed' AND hash=?",
-                                (plan_id, config.workspace_id(), saved["plan_hash"])).rowcount
+                                " AND workspace_id=? AND status=? AND hash=?",
+                                (plan_id, config.workspace_id(), row["status"], saved["plan_hash"])).rowcount
             if not changed:
                 raise ValueError("plan already resumed or changed")
             c.executemany("UPDATE plan_node SET status='done' WHERE plan_id=? AND node_id=?",
@@ -800,29 +837,39 @@ def resume(plan_id, wait=True):
     return _start_execution(plan_id, saved, wait)
 
 
+def pause(plan_id):
+    with db.connect() as c:
+        if not c.execute("UPDATE plan SET status='pausing' WHERE id=? AND workspace_id=?"
+                         " AND status='executing'", (plan_id, config.workspace_id())).rowcount:
+            raise ValueError("only an executing plan can be paused")
+    return get_plan(plan_id)
+
+
 def cancel(plan_id):
     from . import runner
 
     with db.connect() as c:
-        changed = c.execute("UPDATE plan SET status=CASE status WHEN 'reviewing' THEN 'cancelled'"
+        changed = c.execute("UPDATE plan SET status=CASE WHEN status IN ('reviewing','paused') THEN 'cancelled'"
                             " ELSE 'cancelling' END WHERE id=? AND workspace_id=?"
-                            " AND status IN ('executing','reviewing')", (plan_id, config.workspace_id())).rowcount
+                            " AND status IN ('executing','reviewing','pausing','paused')", (plan_id, config.workspace_id())).rowcount
         if not changed:
-            raise ValueError("only an executing or reviewing plan can be cancelled")
+            raise ValueError("plan cannot be cancelled in its current state")
+        if c.execute("SELECT status FROM plan WHERE id=?", (plan_id,)).fetchone()[0] == "cancelled":
+            plan_goal.signal(c, plan_id, "cancelled")
     row = get_plan(plan_id)
     if row["status"] == "cancelled" and row.get("review_run_id"):
         runner.RUNNER.stop(row["review_run_id"])
     return row
 
 
-def _cancel_requested(plan_id):
+def _cancel_requested(plan_id, *, active=False):
     with db.connect() as c:
         row = c.execute("SELECT status FROM plan WHERE id=? AND workspace_id=?",
                         (plan_id,config.workspace_id())).fetchone()
-    return not row or row[0] != "executing"
+    return not row or not (row[0] == "executing" or active and row[0] == "pausing")
 
 
-def _execute_one(plan_id, node, stored, root):
+def _execute_one(plan_id, node, stored, root, bounds=None):
     from . import dispatch, runner, budget, task_context, plan_snapshot
     active = node["node_id"]
     execution = (dict(readonly=True, queue=True, verify_run=False) if node.get("readonly_inputs")
@@ -838,6 +885,9 @@ def _execute_one(plan_id, node, stored, root):
                 if context["delivery"] != "verified":
                     raise ValueError(f"dependency {dep} has not passed acceptance: {context['delivery']}")
             chosen = node["route"]
+            if bounds:
+                _validate_snapshot(get_plan(plan_id))
+            execution.update(plan_goal.check(bounds, root, chosen))
             if dispatch.route_id(chosen) != node["route_id"]:
                 raise ValueError(f"dispatch_changed: {active}")
             info = budget.check(route=chosen)
@@ -846,6 +896,14 @@ def _execute_one(plan_id, node, stored, root):
             # Persist identity before start so a crash cannot leave an invisible writer.
             reserved = db.new_id("run")
             with db.connect() as c:
+                if bounds:
+                    c.execute("BEGIN IMMEDIATE")
+                    count = c.execute("SELECT COUNT(*) FROM plan_node WHERE plan_id=? AND run_id IS NOT NULL",
+                                      (plan_id,)).fetchone()[0]
+                    if count >= bounds["max_runs"]:
+                        raise ValueError("goal run limit reached")
+                    if db.now() >= bounds["deadline"]:
+                        raise ValueError("goal deadline reached")
                 claimed = c.execute("UPDATE plan_node SET run_id=?,status='running' WHERE plan_id=?"
                                     " AND node_id=? AND run_id IS NULL AND EXISTS"
                                     " (SELECT 1 FROM plan WHERE id=? AND status='executing')",
@@ -880,12 +938,17 @@ def _execute_one(plan_id, node, stored, root):
             with db.connect() as c:
                 c.execute("UPDATE plan_node SET run_id=? WHERE plan_id=? AND node_id=?",
                           (run["id"], plan_id, active))
+            started = db.now()
+            reason = None
             while True:
-                if _cancel_requested(plan_id):
+                reason = reason or plan_goal.stop_reason(bounds, run["id"], started)
+                if reason or _cancel_requested(plan_id, active=True):
                     runner.RUNNER.stop(run["id"])
                 result = runner.RUNNER.wait(run["id"], timeout=1, poll=0.1)
                 if result["status"] not in ("queued", "running"):
                     break
+            if reason:
+                raise ValueError(reason)
             if result["status"] != "completed":
                 raise ValueError(result.get("error") or "node run " + result["status"])
 
@@ -909,7 +972,8 @@ def _execute_nodes(plan_id, manifest):
         width = row["plan_json"].get("parallel_reads", 1)
         while pending:
             if _cancel_requested(plan_id):
-                raise ValueError("execution cancelled")
+                _finish_execution(plan_id, "paused", [])
+                return
             wave = [pending.pop(0)]
             if wave[0].get("readonly_inputs"):
                 while (pending and len(wave) < width and pending[0].get("readonly_inputs")
@@ -917,7 +981,7 @@ def _execute_nodes(plan_id, manifest):
                     wave.append(pending.pop(0))
             active = wave[0]["node_id"]
             if len(wave) == 1:
-                _execute_one(plan_id, wave[0], stored, row["cwd"])
+                _execute_one(plan_id, wave[0], stored, row["cwd"], manifest.get("bounds"))
             else:
                 # Each reader owns a private snapshot. Global admission is still the scheduler's job.
                 with ThreadPoolExecutor(max_workers=len(wave)) as pool:
@@ -925,16 +989,24 @@ def _execute_nodes(plan_id, manifest):
                     for n,future in jobs:
                         active = n["node_id"]
                         future.result()
-        with db.connect() as c:
-            c.execute("UPDATE plan SET status=CASE status WHEN 'cancelling' THEN 'cancelled' ELSE 'done' END"
-                      " WHERE id=? AND workspace_id=? AND status IN ('executing','cancelling')",
-                      (plan_id,config.workspace_id()))
+        _finish_execution(plan_id, "done", [])
     except Exception as exc:
-        with db.connect() as c:
-            c.execute("UPDATE plan SET status=CASE status WHEN 'cancelling' THEN 'cancelled' ELSE 'failed' END,"
-                      " errors_json=? WHERE id=? AND workspace_id=? AND status IN ('executing','cancelling')",
-                      (json.dumps([dict(kind="execution",node_id=active,message=str(exc))]),
-                       plan_id,config.workspace_id()))
+        _finish_execution(plan_id, "failed", [dict(kind="execution", node_id=active, message=str(exc))])
+
+
+def _finish_execution(pid, result, errors):
+    with db.connect() as c:
+        c.execute("BEGIN IMMEDIATE")
+        state = c.execute("SELECT status FROM plan WHERE id=? AND workspace_id=?",
+                          (pid, config.workspace_id())).fetchone()
+        if not state or state[0] not in ("executing", "cancelling", "pausing"):
+            return
+        if state[0] == "cancelling":
+            result = "cancelled"
+        elif result == "paused" and state[0] != "pausing":
+            return
+        c.execute("UPDATE plan SET status=?,errors_json=? WHERE id=?", (result, json.dumps(errors), pid))
+        plan_goal.signal(c, pid, result)
 
 
 def replan(plan_id, feedback):

@@ -41,7 +41,7 @@ def public():
         return dict(level=None, mode="legacy")
     return dict(level=policy["level"], mode="restricted", invalid=bool(policy.get("invalid")),
                 grant_configured=all(policy.get(k) for k in ("roots","routes","billing")),
-                continuous=False)
+                continuous=policy["level"] == 3)
 
 
 def allowed(name, args, policy):
@@ -50,7 +50,9 @@ def allowed(name, args, policy):
     if name == "sodus_queue":
         return args.get("action", "list") == "list"
     if name == "sodus_plan":
-        return args.get("action", "status") in ("status", "schedule")
+        action = args.get("action", "status")
+        return action in ("status", "schedule", "inbox") or (
+            policy["level"] == 3 and action in ("execute", "pause", "cancel", "resume"))
     if name in _READ:
         return True
     if name in _RECORD:
@@ -64,9 +66,11 @@ def guard_request(path, body, depth):
     if path == "/runs" and depth != "0":
         raise ValueError("recursion_denied")
     if policy is None or path == "/dispatch/preview" or (
-        path.startswith("/plans/") and path.endswith(("/schedule","/cancel"))
+        path.startswith("/plans/") and path.endswith(("/schedule","/cancel","/pause"))
     ):
         return
+    if policy["level"] == 3 and path.startswith("/plans/") and path.endswith(("/execute", "/resume")):
+        return  # The plan must carry reviewed limits and pass a fresh per-node grant check.
     if policy["level"] >= 1 and (path == "/tasks" or
             (path.startswith("/tasks/") and path.endswith("/revisions"))):
         return

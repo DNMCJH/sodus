@@ -294,6 +294,9 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError, OSError) as exc:
                 return _json(self, 403, {'error': str(exc)})
 
+        if path == "/plan-inbox":
+            from . import plan_goal
+            return _json(self, 200, {"items": plan_goal.inbox()})
         if path.startswith('/plans/') and len(path.split('/')) == 3:
             from . import plan
             row = plan.get_plan(path.split('/')[2])
@@ -674,10 +677,10 @@ class Handler(BaseHTTPRequestHandler):
                     if action == 'schedule':
                         return _json(self, 200, plan.schedule(pid, **options))
                     return _json(self, 202, plan.execute(pid, wait=False, **options))
-                if action == 'cancel':
+                if action in ("pause", "cancel"):
                     if body:
-                        raise ValueError("cancel takes no options")
-                    return _json(self, 202, plan.cancel(pid))
+                        raise ValueError("pause/cancel take no options")
+                    return _json(self, 202, plan.cancel(pid) if action == "cancel" else plan.pause(pid))
                 if action == 'resume':
                     if body:
                         raise ValueError('resume uses the saved schedule')
@@ -963,8 +966,9 @@ def _serve_bound(server, port, host):
     # restart never leaves clients waiting on a corpse.
     reaped = runner.RUNNER.reap_orphans()
     from . import plan
-    plan.reconcile()
+    interrupted = plan.reconcile()
     runner.RUNNER.kick_queue()
+    plan.restart_goals(interrupted)
     stalled = jobs.reap(db.list_pipelines("running"))
     server.daemon_threads = True
     _log(f"sodusd {config.VERSION} listening on {host}:{port} (pid {os.getpid()})")

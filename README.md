@@ -6,7 +6,13 @@
 本地多 agent 任务编排器。不重写 agent loop，把 Claude Code / Codex / DSH / MiniMax 当 worker 驱动，
 自己只管任务、会话、产物、交接和审计。产品原则见 [docs/vision.md](docs/vision.md)。
 
+## Windows 安装
+
+从 [GitHub Releases](https://github.com/DNMCJH/sodus/releases) 选择有 `Sodus-<版本>-windows-x64-setup.exe` 和同名 `.sha256` 文件的版本。没有这些附件的旧版本尚未提供 Windows 安装程序。校验、首次连接和卸载见 [Windows 安装说明](docs/windows.md)。
+
 ## 本地开发版 0.22.0.dev0
+
+新增进程启动保护、回执不确定时停止重发、可暂停的受限长期计划和工作区消息列表。已有个人配置不会自动启用 L3。详见 [长任务与恢复](docs/cli.md#022-长任务与恢复)。
 
 用 `sodus debug dispatch <route> ... --compare "任务"` 对比路由选择，用 `sodus stats delivery <task-id>` 核对交付指纹、验收和重试费用。新版还支持选择具体交接材料、在授权范围内排队和并行执行已批准的只读快照节点。详见 [0.21 调度和交付](docs/cli.md#021-调度和交付)。
 

@@ -40,6 +40,17 @@ Set-Content -LiteralPath "$env:SODUS_HOME/keep" -Value 'keep'
 Invoke-SodusSetup $installer $install
 & $cli mcp install --host codex --check
 if ($LASTEXITCODE) { throw 'Registration lost after reinstall' }
+& $cli up
+if ($LASTEXITCODE) { throw 'Clean daemon startup failed' }
+try {
+    $health = Invoke-RestMethod -Uri 'http://127.0.0.1:4199/health' -NoProxy
+    if ("sodus $($health.version)" -ne $version) { throw 'Wrong daemon version' }
+    & $cli context --all | Out-Null
+    if ($LASTEXITCODE) { throw 'Local API failed' }
+} finally {
+    & $cli down
+    if ($LASTEXITCODE) { throw 'Clean daemon shutdown failed' }
+}
 $probe = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | & $cli mcp
 if ($LASTEXITCODE -or "sodus $(($probe | ConvertFrom-Json).result.serverInfo.version)" -ne $version) { throw 'MCP failed' }
 & $cli mcp install --host codex --uninstall

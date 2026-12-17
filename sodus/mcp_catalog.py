@@ -120,13 +120,13 @@ TOOLS: list[dict] = [
     },
     {
         "name": "sodus_plan",
-        "description": "查询已有计划、预览节点分配，或明确执行和恢复已获批准的计划。不提供批准操作。",
+        "description": "查询已有计划、预览节点分配或推进已获批准的计划。inbox 免填 plan_id，只读当前待处理消息。pause 在节点边界暂停。",
         "inputSchema": _schema({
             "plan_id": {"type": "string"},
-            "action": {"type": "string", "enum": ["status", "schedule", "execute", "resume", "cancel"], "default": "status"},
+            "action": {"type": "string", "enum": ["status", "schedule", "execute", "resume", "cancel", "pause", "inbox"], "default": "status"},
             "route": {"type": "string"},
             "node_routes": {"type": "object", "additionalProperties": {"type": "string"}},
-        }, ("plan_id",)),
+        }),
     },
     {
         "name": "sodus_dispatch_preview",
