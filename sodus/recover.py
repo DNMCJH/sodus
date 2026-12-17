@@ -426,7 +426,7 @@ def retry_plan(
         return stop("not-failed")
     if (run.get("kind") or "work") != "work" or _events(
         run, ("pipeline.managed", "fix.requested", "review.required", "coordinator.review_blocking_failed",
-              "queue.waiting", "queue.cancelled", "queue.interrupted", "run.cancel_requested")
+              "queue.waiting", "queue.cancelled", "queue.interrupted", "run.cancel_requested", "run.receipt_uncertain")
     ):
         return stop("managed-step", "此步骤由原流程管理，不可作为普通执行自动重试。")
     if classify(run) in ("deterministic", "human"):

@@ -5,6 +5,7 @@ transaction can admit it. After admission we never infer that replay is safe.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import os
 import socket
@@ -191,6 +192,53 @@ def use_provider(rid, provider):
         if reason:
             raise Full(f"capacity exhausted: {reason}")
         conn.execute("UPDATE run_schedule SET provider=? WHERE run_id=?",(provider,rid))
+
+
+def _lease(rid):
+    return config.HOME / "runs" / rid / "worker.lease"
+
+
+@contextmanager
+def launch_lease(rid):
+    """The kernel retains a marker across spawn even if the parent dies before saving the PID."""
+    path = _lease(rid)
+    if os.name == "nt":
+        import msvcrt
+        import subprocess
+
+        # Delete-on-last-close follows the inherited handle, including after a crash.
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_TEMPORARY, 0o600)
+        try:
+            os.set_inheritable(fd, True)
+            startup = subprocess.STARTUPINFO()
+            startup.lpAttributeList = {"handle_list": [msvcrt.get_osfhandle(fd)]}
+            yield {"startupinfo": startup, "close_fds": True}
+        finally:
+            os.close(fd)
+    else:
+        import fcntl
+
+        with path.open("a+b") as lease:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            yield {"pass_fds": (lease.fileno(),)}
+
+
+def lease_active(rid):
+    """Called only for a dead owner. Unreadable lease state must retain exclusion."""
+    path = _lease(rid)
+    try:
+        if os.name == "nt":
+            path.stat()
+            return True
+        import fcntl
+
+        with path.open("rb") as lease:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return False
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
 
 
 def child(rid, pid):

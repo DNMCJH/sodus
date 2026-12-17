@@ -6,11 +6,8 @@ narrow:
 
     fall through only when the attempt provably did nothing
 
-"Did nothing" means no tool call was ever parsed out of the stream. A worker
-that got sixty seconds into an edit and then lost its connection is not a
-provider outage — rerunning it on another endpoint would apply the same edits
-twice. That is the one failure mode a fallback chain must never introduce, so
-it is the first condition checked.
+No tool event does not establish that the request was rejected. A lost
+receipt can hide both a write and a charge.
 """
 
 from __future__ import annotations
@@ -46,16 +43,9 @@ IDLE_TIMEOUT = float(os.environ.get("SODUS_IDLE_TIMEOUT", "900"))
 AUTO_VERIFY = os.environ.get("SODUS_AUTO_VERIFY", "1") != "0"
 VERIFY_TIMEOUT = float(os.environ.get("SODUS_VERIFY_TIMEOUT", "600"))
 
-#: Text that marks a failure as belonging to the endpoint rather than the task.
-#: Only consulted when the attempt produced no tool call, so a false positive
-#: costs one retry of something that had not started, never duplicated work.
-UPSTREAM_SIGNALS = re.compile(
-    r"401|403|429|5\d\d|unauthoriz|forbidden|invalid api key|authenticat|"
-    r"rate.?limit|quota|insufficient|overloaded|connection|reset by peer|"
-    r"econnreset|econnrefused|etimedout|timed? out|socket|tls|dns|"
-    r"no output for|api error|upstream",
-    re.IGNORECASE,
-)
+# Only explicit refusals are eligible for a second endpoint.
+REFUSAL = re.compile(r"^(?:HTTP(?:/\d(?:\.\d)?)?\s+)?(?:401|403|429)\b|^invalid api key\b", re.I)
+
 
 class EventBus:
     def __init__(self) -> None:
@@ -197,17 +187,12 @@ def touched_files(cwd: Path, since: float, limit: int = 50) -> list[Path]:
 
 
 def looks_upstream(attempt: dict) -> bool:
-    """Is this failure the endpoint's fault rather than the task's?"""
-    if attempt.get("tool_calls"):
-        return False
-    text = " ".join(list(attempt.get("errors") or []) + list(attempt.get("noise") or []))
-    if text and UPSTREAM_SIGNALS.search(text):
-        return True
-    # A process that produced nothing at all and exited non-zero never got far
-    # enough to act; treating it as an endpoint failure is safe.
-    if attempt.get("exit_code") not in (0, None) and not attempt.get("output_lines"):
-        return True
-    return False
+    """A transport error or empty stream is not a refusal."""
+    errors = attempt.get("errors") or []
+    # Some CLIs report a refusal as both a final message and an error.
+    return bool(errors and not (attempt.get("tool_calls") or attempt.get("noise") or attempt.get("writes"))
+                and all(text in errors for text in attempt.get("texts", []))
+                and all(REFUSAL.match(message.strip()) for message in errors))
 
 
 def should_fall_through(attempt: dict, nxt: str | None) -> bool:
@@ -876,6 +861,10 @@ class Runner:
             chosen = attempt
             db.update_run(rid, provider=provider.name, model=model or "")
             if not attempt["ok"]:
+                if looks_upstream(attempt):
+                    attempt["writes"] = bool(touched_files(workdir, attempt["started_at"], 1))
+                if attempt["exit_code"] is not None and not looks_upstream(attempt) and not attempt.get("cancelled"):
+                    self._emit(rid, "run.receipt_uncertain", {"provider": provider.name, "attempt": index + 1})
                 nxt = self._next(route, index + 1, table, spec, secrets)
                 if not session_id and should_fall_through(attempt, nxt):
                     self._emit(
@@ -1001,19 +990,20 @@ class Runner:
         launched = time.monotonic()
         attempt["launch_clock"] = launched
         try:
-            proc = subprocess.Popen(
-                argv,
-                cwd=str(workdir),
-                env=env,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                bufsize=1,
-                creationflags=creation,
-            )
+            with scheduler.launch_lease(rid) as inherited:
+                proc = subprocess.Popen(
+                    argv,
+                    cwd=str(workdir),
+                    env=env,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                    creationflags=creation, **inherited,
+                )
         except OSError as exc:
             attempt["error"] = f"spawn failed: {exc}"
             attempt["errors"].append(str(exc))
@@ -1051,6 +1041,8 @@ class Runner:
         ref["home_id"] = attempt["home_id"]
         ref["identity"] = attempt["identity"]
         returned = ref.get("session_id")
+        if not attempt["output_lines"] and not attempt["error"]:
+            attempt["error"] = "no response from worker; check side effects before resubmitting"
         if spec.model_required and not attempt["error"]:
             if not returned or not attempt.get("terminal") or not attempt.get("final_message"):
                 attempt["error"] = f"{spec.vendor} missing final response or session receipt"
@@ -1808,7 +1800,7 @@ class Runner:
         orphans = [run for run in scheduler.orphan_candidates() if self._owner_is_gone(run)]
         # If an orphaned child is still alive, its slot and lock stay held.
         # The admission loop revisits this set even with no queued requests.
-        ready = [r for r in orphans if not r["worker_pid"] or not daemon.alive(r["worker_pid"])]
+        ready = [r for r in orphans if not self._worker_alive(r)]
         self._survivors = len(ready) < len(orphans)
         return self._reap(ready, "the process that owned this run is gone")
 
@@ -1829,6 +1821,11 @@ class Runner:
             return False  # our own run; never kill what we own
         return not daemon.alive(int(pid))
 
+    @staticmethod
+    def _worker_alive(run):
+        return ((run.get("worker_pid") and daemon.alive(run["worker_pid"]))
+                or scheduler.lease_active(run["id"]))
+
     def reconcile(self, stale_seconds: int = 900) -> list[dict]:
         """Fail runs whose owner process died while they were still running."""
         stale = {r["id"] for r in db.stale_runs(stale_seconds)}
@@ -1840,7 +1837,7 @@ class Runner:
         out: list[dict] = []
         for run in runs:
             rid = run["id"]
-            if run.get("worker_pid") and daemon.alive(run["worker_pid"]):
+            if self._worker_alive(run):
                 # A process can outlive the daemon that opened its pipes.
                 continue
             current = db.get_run(rid)

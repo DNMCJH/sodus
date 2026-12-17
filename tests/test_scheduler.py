@@ -373,3 +373,52 @@ def test_queued_admission_recovers_finished_writer_debris(farm,monkeypatch):
     db.release_write(rid)
     scheduler.release(rid)
     db.update_run(rid,status="completed",ended_at=time.time())
+
+
+def test_owner_dies_after_spawn_before_worker_pid_commit(farm):
+    """The worker starts via argv. Neither a dead parent nor an empty PID proves exit."""
+    import subprocess
+    from sodus import scheduler, recover
+
+    root = farm.dirs[0]
+    child = root.parent / "unreported.py"
+    child.write_text(
+        "from pathlib import Path\nimport time,os\n"
+        "Path('effect').write_text(str(os.getpid()))\n"
+        "limit=time.time()+20\n"
+        "while not Path('go').exists() and time.time()<limit: time.sleep(.03)\n",
+        encoding="utf8")
+    script = """
+import os,sys
+sys.path.insert(0,sys.argv[1])
+from sodus import config,agents,providers,runner,scheduler
+from pathlib import Path
+config.HOME=Path(sys.argv[2])
+config.load_secrets=lambda *a:{}
+agents.SPECS['left']=agents.AgentSpec('left','claude',(sys.executable,sys.argv[3]),(providers.ANTHROPIC,))
+scheduler.child=lambda rid,pid:os._exit(79)
+r=runner.Runner()
+row=r.start(sys.argv[4], 'left', cwd=sys.argv[5],verify_run=False)
+r.wait(row['id'],timeout=10)
+"""
+    owner = subprocess.run([sys.executable, "-I", "-B", "-c", script, str(Path(runner.__file__).parents[1]),
+                            str(config.HOME), str(child), farm.tid, str(root)],
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=20,
+                           env=dict(os.environ, SODUS_HOME=str(config.HOME)))
+    assert owner.returncode == 79, owner.stderr
+    until(lambda:(root/"effect").exists())
+    rid = db.write_holder(root)["run_id"]
+    try:
+        assert not farm.worker.reap_orphans()
+        assert not farm.worker.reconcile(0)
+        assert db.write_holder(root)["run_id"] == rid
+        assert scheduler.get(rid)["phase"] == "active"
+        assert scheduler.blocker("claude", "one") == "provider:one"
+    finally:
+        (root/"go").touch()
+    assert until(farm.worker.reap_orphans)[0]["id"] == rid
+    assert not db.write_holder(root)
+    assert scheduler.get(rid)["phase"] == "released"
+    assert not recover.retry_plan(db.get_run(rid))["retry"]
+    assert any(a["path"] == str(root/"effect") for a in db.artifacts_for(rid))
+    assert not farm.worker.reap_orphans()

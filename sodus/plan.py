@@ -544,11 +544,22 @@ def review(plan_id, route=None):
         run = _start_planner_run(prompt, row['cwd'], selected, kind='plan_review')
         with _connect_meta() as c:
             c.execute('UPDATE plan_execution SET review_run_id=? WHERE plan_id=?', (run['id'], plan_id))
+        if get_plan(plan_id)["status"] != "reviewing":
+            from . import runner
+            runner.RUNNER.stop(run["id"])
         threading.Thread(target=_finish_review,args=(plan_id,run['id'],selected),daemon=True).start()
     except Exception as exc:
-        _update(plan_id,status='review_failed',errors_json=json.dumps([dict(kind='review',message=str(exc))]))
+        with _connect_meta() as c:
+            c.execute("UPDATE plan SET status='review_failed',errors_json=? WHERE id=? AND status='reviewing'",
+                      (json.dumps([dict(kind='review',message=str(exc))]), plan_id))
         raise ValueError(f"review start failed: {exc}") from exc
     return get_plan(plan_id)
+
+
+def _settle_review(c, pid, rid, status, errors):
+    return c.execute("UPDATE plan SET status=?,errors_json=? WHERE id=? AND status='reviewing'"
+                     " AND EXISTS (SELECT 1 FROM plan_execution WHERE plan_id=? AND review_run_id=?)",
+                     (status, json.dumps(errors), pid, pid, rid)).rowcount
 
 
 def _finish_review(plan_id, run_id, selected=None):
@@ -559,11 +570,12 @@ def _finish_review(plan_id, run_id, selected=None):
             raise ValueError('invalid review verdict/findings')
         result["review_route"] = selected or db.get_run(run_id).get("route")
         with _connect_meta() as c:
-            c.execute('UPDATE plan_execution SET review_json=? WHERE plan_id=?', (json.dumps(result), plan_id))
-            c.execute("UPDATE plan SET status='reviewed',errors_json='[]' WHERE id=?", (plan_id,))
+            if _settle_review(c, plan_id, run_id, "reviewed", []):
+                c.execute("UPDATE plan_execution SET review_json=? WHERE plan_id=?", (json.dumps(result), plan_id))
     except Exception as exc:
         logging.getLogger(__name__).exception('plan review failed: %s', plan_id)
-        _update(plan_id, status='review_failed', errors_json=json.dumps([dict(kind='review', message=str(exc))]))
+        with _connect_meta() as c:
+            _settle_review(c, plan_id, run_id, "review_failed", [dict(kind="review", message=str(exc))])
 
     finally:
         _cleanup_planner(run_id)
@@ -587,22 +599,29 @@ def approve(plan_id, by):
         raise ValueError('AGENTS.md hash required')
     if errors or warnings:
         raise ValueError('approval validation failed: ' + json.dumps(errors + warnings))
-    _update(plan_id, status='approved', approved_by=by, approved_at=db.now())
+    with db.connect() as c:
+        if not c.execute("UPDATE plan SET status='approved', approved_by=?, approved_at=?"
+                         " WHERE id=? AND status='reviewed' AND hash=? AND EXISTS"
+                         " (SELECT 1 FROM plan_execution WHERE plan_id=? AND review_run_id IS ?)",
+                         (by, db.now(), plan_id, row["hash"], plan_id, row["review_run_id"])).rowcount:
+            raise ValueError("review changed before approval")
     return get_plan(plan_id)
 
 
 def reconcile():
-    """Fail orphaned collectors on startup; never resume approved work implicitly."""
-    failed = []
+    """Stop lost collectors at startup. Never promote partial reviews or resume a cancellation."""
     with _connect_meta() as c:
-        rows = c.execute("SELECT id FROM plan WHERE workspace_id=? AND status IN ('planning','executing','materializing','cancelling')",
+        c.execute("BEGIN IMMEDIATE")
+        rows = c.execute("SELECT id,status FROM plan WHERE workspace_id=? AND status IN"
+                         " ('planning','reviewing','executing','materializing','cancelling')",
                          (config.workspace_id(),)).fetchall()
         for row in rows:
-            errors = json.dumps([dict(kind='planner', message='daemon restarted; orphaned plan collector; completed nodes preserved')])
-            c.execute("UPDATE plan SET status='failed',errors_json=? WHERE id=? AND status IN ('planning','executing','materializing','cancelling')", (errors, row['id']))
-            c.execute("UPDATE plan_node SET status='failed' WHERE plan_id=? AND status='running'", (row['id'],))
-            failed.append(row['id'])
-    return failed
+            state = row["status"]
+            target = {"cancelling":"cancelled", "reviewing":"review_failed"}.get(state, "failed")
+            errors = json.dumps([dict(kind=state, message="daemon restarted; inspect prior execution before continuing")])
+            c.execute("UPDATE plan SET status=?,errors_json=? WHERE id=?", (target, errors, row["id"]))
+            c.execute("UPDATE plan_node SET status='failed' WHERE plan_id=? AND status='running'", (row["id"],))
+    return [row["id"] for row in rows]
 
 
 def _ordered_nodes(row):
@@ -782,12 +801,18 @@ def resume(plan_id, wait=True):
 
 
 def cancel(plan_id):
+    from . import runner
+
     with db.connect() as c:
-        changed = c.execute("UPDATE plan SET status='cancelling' WHERE id=? AND workspace_id=?"
-                            " AND status='executing'", (plan_id,config.workspace_id())).rowcount
+        changed = c.execute("UPDATE plan SET status=CASE status WHEN 'reviewing' THEN 'cancelled'"
+                            " ELSE 'cancelling' END WHERE id=? AND workspace_id=?"
+                            " AND status IN ('executing','reviewing')", (plan_id, config.workspace_id())).rowcount
         if not changed:
-            raise ValueError("only an executing plan can be cancelled")
-    return get_plan(plan_id)
+            raise ValueError("only an executing or reviewing plan can be cancelled")
+    row = get_plan(plan_id)
+    if row["status"] == "cancelled" and row.get("review_run_id"):
+        runner.RUNNER.stop(row["review_run_id"])
+    return row
 
 
 def _cancel_requested(plan_id):

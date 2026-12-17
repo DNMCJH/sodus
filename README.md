@@ -6,7 +6,7 @@
 本地多 agent 任务编排器。不重写 agent loop，把 Claude Code / Codex / DSH / MiniMax 当 worker 驱动，
 自己只管任务、会话、产物、交接和审计。产品原则见 [docs/vision.md](docs/vision.md)。
 
-## 本地开发版 0.21.0.dev0
+## 本地开发版 0.22.0.dev0
 
 用 `sodus debug dispatch <route> ... --compare "任务"` 对比路由选择，用 `sodus stats delivery <task-id>` 核对交付指纹、验收和重试费用。新版还支持选择具体交接材料、在授权范围内排队和并行执行已批准的只读快照节点。详见 [0.21 调度和交付](docs/cli.md#021-调度和交付)。
 

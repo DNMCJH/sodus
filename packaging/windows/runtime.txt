@@ -1,0 +1,2 @@
+PyYAML==6.0.5 --hash=sha256:3070a496f8da53a60a49c809704bb9114f12ddada9eac7c5adabf7b41dd62230
+zstandard==0.26.0 --hash=sha256:48e60b83d172f2f47223d906937d8a82e59c03cee79edea749e2cd90cb679f9d

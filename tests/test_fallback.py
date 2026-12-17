@@ -26,6 +26,14 @@ FAKE = textwrap.dedent(
     def emit(obj):
         print(json.dumps(obj), flush=True)
 
+    if "lost" in base:
+        from pathlib import Path
+        with Path("edited").open("a") as f:
+            f.write("one")
+        if "timeout" in base:
+            print("upstream timed out", flush=True)
+        sys.exit(7)
+
     if boom and touched:
         # it acted before the endpoint died: exactly the case that must not
         # be retried, because a second endpoint would replay the edit
@@ -220,3 +228,20 @@ def test_only_confirmed_included_provider_runs_and_history_does_not_change(fake_
     with pytest.raises(RuntimeError, match="billing"):
         runner.RUNNER.start(_task()["id"], "fake", cwd=str(fake_chain.work))
     assert json.loads(db.get_run(rid)["usage_json"])["attempts"][0]["billing"] == "subscription"
+
+
+@pytest.mark.parametrize("host", ["lost", "lost-timeout"])
+def test_no_receipt_after_a_write_never_reissues_work(fake_chain, host):
+    from sodus import recover
+
+    fake_chain.make("first", host)
+    fake_chain.make("second", "good")
+    fake_chain.chain("first", "second")
+    row = runner.RUNNER.start(_task()["id"], "fake", cwd=str(fake_chain.work), verify_run=False)
+    finished = runner.RUNNER.wait(row["id"], timeout=20)
+    assert (fake_chain.work / "edited").read_text() == "one"
+    assert finished["status"] == "failed"
+    assert [a["provider"] for a in json.loads(finished["usage_json"])["attempts"]] == ["first"]
+    assert db.events_filtered(row["id"], ("run.receipt_uncertain",))
+    assert recover.retry_plan(finished)["gate"] == "managed-step"
+    assert not db.write_holder(fake_chain.work)

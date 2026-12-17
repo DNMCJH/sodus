@@ -578,6 +578,10 @@ def test_review_timeout_stops_and_finishes(valid, monkeypatch):
     pid = plan.import_plan(value, repo)
     task = db.create_task('review timeout')
     run = db.create_run(task['id'], 'sol', cwd=str(repo), kind='plan_review')
+    # Match the actual collector's durable claim, including the review generation.
+    plan._update(pid, status="reviewing")
+    with db.connect() as c:
+        c.execute("UPDATE plan_execution SET review_run_id=? WHERE plan_id=?", (run["id"], pid))
     stopped = []
     monkeypatch.setattr(runner.RUNNER, 'stop', lambda rid: stopped.append(rid))
     monkeypatch.setattr(config, 'review_timeout', lambda: 0)
@@ -1304,3 +1308,33 @@ def test_snapshot_cancel_does_not_start_successors_or_lose_slots(valid,monkeypat
     while plan.get_plan(pid)["status"] not in ("failed","cancelled") and time.monotonic()<end:
         time.sleep(.025)
     assert plan.get_plan(pid)["status"]=="cancelled" and len(launched)==2 and len(stops)==2
+
+
+def test_restart_resolves_lost_review_and_preserves_cancellation(valid):
+    value, repo = valid
+    review = plan.import_plan(value, repo)
+    plan._update(review, status="reviewing")
+    stopping = plan.import_plan(value, repo)
+    plan._update(stopping, status="cancelling")
+    assert set(plan.reconcile()) == {review, stopping}
+    assert plan.get_plan(review)["status"] == "review_failed"
+    assert plan.get_plan(stopping)["status"] == "cancelled"
+    assert not plan.reconcile()
+    with pytest.raises(ValueError):
+        plan.approve(review, "human")
+
+
+def test_late_review_cannot_revive_cancelled_plan(valid, monkeypatch):
+    value, repo = valid
+    pid = plan.import_plan(value, repo)
+    plan._update(pid, status="reviewing")
+    with db.connect() as c:
+        c.execute("UPDATE plan_execution SET review_run_id='stale' WHERE plan_id=?", (pid,))
+    monkeypatch.setattr(plan, "_wait_run", lambda *a, **kw: None)
+    monkeypatch.setattr(plan, "_extract_json", lambda rid: {"verdict":"approve","findings":[]})
+    assert plan.cancel(pid)["status"] == "cancelled"
+    plan._finish_review(pid, "stale", "left")
+    assert plan.get_plan(pid)["status"] == "cancelled"
+    assert not plan.get_plan(pid)["review_json"]
+    with pytest.raises(ValueError):
+        plan.approve(pid, "human")
