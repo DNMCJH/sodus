@@ -199,7 +199,8 @@ def build_parser(prog: str | None = None):
         description="Sodus — task acceptance layer for agents",
     )
     parser.add_argument("--version", action="version", version=f"{name} {config.VERSION}")
-    sub = parser.add_subparsers(dest="cmd", metavar="<command>", required=True)
+    # Python 3.11 sizes the help column from the metavar, excluding subcommand names.
+    sub = parser.add_subparsers(dest="cmd", metavar="<sodus-command>", required=True)
 
     # The curated top level: every command is registered here, so old names
     # keep parsing, but only TOP_LEVEL is listed.

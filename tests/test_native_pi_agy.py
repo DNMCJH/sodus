@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import threading
 from dataclasses import replace
 
 import pytest
@@ -180,8 +181,23 @@ def test_subprocess_protocol(local,monkeypatch,tmp_path,vendor,case):
     monkeypatch.setattr(agents,"get",lambda n:fake if n==name else get(n))
     task=db.create_task("test")
     run=runner.Runner()
+    # wait() observes the terminal run before the episode and event writes finish.
+    # Keep this fixture's HOME in place through the last background write.
+    finished = threading.Event()
+    execute = run._execute
+
+    def tracked(*args, **kwargs):
+        try:
+            return execute(*args, **kwargs)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(run, "_execute", tracked)
     row=run.start(task["id"],name,cwd=str(work),session_id=sid,note="sample\nsecond line",verify_run=False)
-    out=run.wait(row["id"],timeout=15,poll=.04)
+    try:
+        out=run.wait(row["id"],timeout=15,poll=.04)
+    finally:
+        assert finished.wait(timeout=10), "native worker did not finish cleanup"
     assert out["status"]==("completed" if case=="ok" else "failed"),out.get("error")
     if case=="missing_auth" and vendor=="agy":
         assert not (work/"wrong-launch").exists()
