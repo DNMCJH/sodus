@@ -349,13 +349,24 @@ class Handler(BaseHTTPRequestHandler):
                 200,
                 {
                     "ok": True,
-                    "capabilities": ["request_id", "task_context_v1", "continue_run", "full_handoff", "harness_capabilities", "task_revisions", "assessments", "dispatch", "plan_schedule", "queue", "plan_review_route", "project_context_v1"],
+                    "capabilities": ["request_id", "task_context_v1", "continue_run", "full_handoff", "harness_capabilities", "task_revisions", "assessments", "dispatch", "plan_schedule", "queue", "plan_review_route", "project_context_v1", "work_v1"],
                     "version": config.VERSION,
                     "pid": os.getpid(),
                     "profile": config.active_profile(),
                     "home": config.home_id(),
                 },
             )
+
+        if path == "/work":
+            from . import work
+            try:
+                if qs.keys() - {"project","cwd","task_id","session","query","view","limit","offset"} or any(len(v) != 1 for v in qs.values()):
+                    raise ValueError("invalid work query")
+                params = {k: int(v[0]) if k in ("limit","offset") else v[0] for k,v in qs.items()}
+                data = work.read(**params)
+            except (ValueError, KeyError, OSError):
+                return _json(self,400,{"error":"invalid or unavailable work scope, filter or page"})
+            return _json(self,200,data)
 
         if path == "/context":
             from . import project_context

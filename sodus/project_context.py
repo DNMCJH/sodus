@@ -77,12 +77,13 @@ def resolve(name):
     return _by_name(_catalog(), name.strip())
 
 
-def link(subject, target):
+def link(subject, target, *, dry_run=False, expect=None):
     """A CLI-only override. Appending 'auto' reverts to the next source of evidence."""
     if os.environ.get("SODUS_ROLE") == "worker" or os.environ.get("SODUS_DEPTH", "0") != "0":
         raise ValueError("recursion_denied")
+    catalog = _catalog()
     if target not in ("shared", "unassigned", "auto"):
-        target = _by_name(_catalog(), target)
+        target = _by_name(catalog, target)
     key = "run" if subject.startswith("run-") else "task"
     if not subject.startswith(key + "-"):
         raise ValueError("expected a run or task ID")
@@ -97,37 +98,54 @@ def link(subject, target):
             (ws, subject),
         ).fetchone()
         previous = old[0] if old else "auto"
-        if previous != target:
+        rows, links = _facts(0, float("inf"), connection=c, subject=subject)
+        proposed = {**links, subject: target}
+        cache = {}
+        changes = {}
+        for row in rows:
+            before = _attribution(row, links, catalog, cache)
+            after = _attribution(row, proposed, catalog, cache)
+            if before != after:
+                changes[row["id"]] = (before, after)
+        payload = [ws, subject, previous, target, changes]
+        preview = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+        if expect is not None and expect != preview:
+            raise ValueError("project-link preview changed; check affected runs again")
+        if previous != target and not dry_run:
             c.execute(
                 "INSERT INTO project_link(workspace_id,subject,target,created_at) VALUES(?,?,?,?)",
                 (ws, subject, target, db.now()),
             )
-    return dict(subject=subject, previous=previous, target=target, changed=previous != target)
+    return dict(subject=subject, previous=previous, target=target, changed=previous != target,
+                applied=previous != target and not dry_run, affected_runs=list(changes), preview=preview)
 
 
-def _facts(start, end):
+def _facts(start, end, *, connection=None, subject=""):
+    if connection is None:
+        with db.connect() as c:
+            c.execute("BEGIN")
+            return _facts(start, end, connection=c, subject=subject)
     ws = config.workspace_id()
-    with db.connect() as c:
-        c.execute("BEGIN")
-        links = {
-            r["subject"]: r["target"]
-            for r in c.execute(
-                "SELECT subject,target FROM project_link WHERE workspace_id=? ORDER BY seq", (ws,)
-            )
-        }
-        rows = c.execute(
-            "SELECT r.id,r.task_id,r.agent,r.route,r.provider,r.cwd,r.status,r.started_at,r.ended_at,"
-            "r.session_ref_json,r.usage_json,r.task_revision,t.revision,t.status AS task_status,"
-            "EXISTS(SELECT 1 FROM event e WHERE e.run_id=r.id AND e.type='assessment.recorded') assessed,"
-            "EXISTS(SELECT 1 FROM artifact a WHERE a.workspace_id=r.workspace_id AND a.run_id=r.id"
-            " AND a.kind='file') produced"
-            " FROM run r LEFT JOIN task t ON t.id=r.task_id AND t.workspace_id=r.workspace_id"
-            " WHERE r.workspace_id=? AND r.started_at>=? AND r.started_at<=?"
-            " AND COALESCE(NULLIF(r.kind,''),'work')='work'"
-            " AND NOT EXISTS(SELECT 1 FROM event e WHERE e.run_id=r.id AND e.type='review.done')"
-            " ORDER BY r.started_at,r.rowid",
-            (ws, start, end),
-        ).fetchall()
+    c = connection
+    links = {
+        r["subject"]: r["target"]
+        for r in c.execute(
+            "SELECT subject,target FROM project_link WHERE workspace_id=? ORDER BY seq", (ws,)
+        )
+    }
+    rows = c.execute(
+        "SELECT r.id,r.task_id,r.agent,r.route,r.provider,r.cwd,r.status,r.started_at,r.ended_at,"
+        "r.session_ref_json,r.usage_json,r.task_revision,t.revision,t.status AS task_status,"
+        "EXISTS(SELECT 1 FROM event e WHERE e.run_id=r.id AND e.type='assessment.recorded') assessed,"
+        "EXISTS(SELECT 1 FROM artifact a WHERE a.workspace_id=r.workspace_id AND a.run_id=r.id"
+        " AND a.kind='file') produced"
+        " FROM run r LEFT JOIN task t ON t.id=r.task_id AND t.workspace_id=r.workspace_id"
+        " WHERE r.workspace_id=? AND r.started_at>=? AND r.started_at<=?"
+        " AND COALESCE(NULLIF(r.kind,''),'work')='work'"
+        " AND NOT EXISTS(SELECT 1 FROM event e WHERE e.run_id=r.id AND e.type='review.done')"
+        " AND (? = '' OR r.task_id=? OR r.id=?) ORDER BY r.started_at,r.rowid",
+        (ws, start, end, subject, subject, subject),
+    ).fetchall()
     return rows, links
 
 
@@ -331,6 +349,14 @@ def catalog_digest(tools):
 
 
 def _activity(rows):
+    from . import task_context
+    with db.connect() as c:
+        filed = {r[0] for r in c.execute(
+            "SELECT DISTINCT task_id FROM task_filing WHERE workspace_id=?", (config.workspace_id(),)
+        )}
+    visibility = Counter()
+    accepted = []
+    outdated = []
     checks = {}
     ids = [r["id"] for r, _ in rows]
     for i in range(0, len(ids), 350):
@@ -392,6 +418,20 @@ def _activity(rows):
                 attribution=source_by_run[latest["id"]],
             )
         )
+        accepted_now = False
+        if latest["revision"] is not None and (tid in filed or latest["assessed"]):
+            ctx = task_context.read(tid, latest["id"])
+            state = ctx["filing"]["state"]
+            if state in ("archived", "deferred"):
+                visibility[state] += 1
+                continue
+            judgment = (ctx["assessments"] or [{}])[-1]
+            if judgment and not judgment.get("current"):
+                outdated.append(tid)
+            if (judgment.get("current") and judgment.get("verdict") == "accepted"
+                    and ctx["delivery"] in ("verified", "unverified")):
+                accepted.append(tid)
+                accepted_now = True
         if latest["revision"] is not None and latest["revision"] > latest["task_revision"]:
             newer.append(tid)
             continue
@@ -402,7 +442,7 @@ def _activity(rows):
                 check_failed.append(tid)
             if not checks.get(latest["id"]) and not latest["assessed"]:
                 missing.append(tid)
-            if latest["task_status"] == "open":
+            if latest["task_status"] == "open" and not accepted_now:
                 mismatched.append(tid)
     findings = []
 
@@ -437,6 +477,12 @@ def _activity(rows):
         "先检查高用量任务的交接和产物，必要时补充外部验收。",
     )
     add(
+        "assessment_outdated",
+        outdated,
+        "验收记录与当前材料或要求不再匹配。",
+        "重新核对提交物和验收依据。不要复用旧结论。",
+    )
+    add(
         "open_after_completion",
         mismatched,
         "进程成功结束不代表用户目标已经达成。",
@@ -462,6 +508,9 @@ def _activity(rows):
             failed=failed,
             in_progress=in_progress,
             assessment_records=sum(r["assessed"] for r, _ in rows),
+            current_acceptances=len(accepted),
+            archived=visibility["archived"],
+            deferred=visibility["deferred"],
             without_evidence=len(missing),
             with_file_record=sum(r["produced"] for r, _ in rows),
             attribution=dict(sources),

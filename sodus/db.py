@@ -303,7 +303,17 @@ def _migrate_v12(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_project_link ON project_link(workspace_id,subject,seq)")
 
 
-_MIGRATIONS = ((2, _migrate_v2), (3, _migrate_v3), (4, _migrate_v4), (5, _migrate_v5), (6, _migrate_v6), (7, _migrate_v7), (8, _migrate_v8), (9, _migrate_v9), (10, _migrate_v10), (11, _migrate_v11), (12, _migrate_v12))
+def _migrate_v13(conn: sqlite3.Connection) -> None:
+    # Filing is an append-only visibility choice, independent of acceptance.
+    conn.execute("""CREATE TABLE IF NOT EXISTS task_filing (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT, workspace_id TEXT NOT NULL,
+        task_id TEXT NOT NULL, run_id TEXT, revision INTEGER NOT NULL,
+        subject TEXT NOT NULL, action TEXT NOT NULL, reason TEXT NOT NULL,
+        next_step TEXT NOT NULL, due_at REAL, created_at REAL NOT NULL)""")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_task_filing ON task_filing(workspace_id,task_id,seq)")
+
+
+_MIGRATIONS = ((2, _migrate_v2), (3, _migrate_v3), (4, _migrate_v4), (5, _migrate_v5), (6, _migrate_v6), (7, _migrate_v7), (8, _migrate_v8), (9, _migrate_v9), (10, _migrate_v10), (11, _migrate_v11), (12, _migrate_v12), (13, _migrate_v13))
 
 
 SCHEMA_VERSION = max(version for version, _ in _MIGRATIONS)
@@ -746,6 +756,24 @@ def task_revisions(task: dict) -> list[dict]:
     return [dict(row) for row in rows]
 
 
+def task_busy(c, tid: str, ws: str) -> bool:
+    busy = c.execute(
+        "SELECT 1 FROM run r LEFT JOIN write_lock w ON w.run_id=r.id AND w.released_at IS NULL"
+        " WHERE r.task_id=? AND r.workspace_id=? AND"
+        " (r.status IN ('queued','running','stalled') OR w.run_id IS NOT NULL) LIMIT 1",
+        (tid, ws),
+    ).fetchone()
+    pipeline = c.execute(
+        "SELECT 1 FROM pipeline WHERE workspace_id=? AND status IN ('queued','running')"
+        " AND instr(params_json,?)>0 LIMIT 1", (ws, tid),
+    ).fetchone()
+    executing = c.execute(
+        "SELECT 1 FROM plan_node n JOIN plan p ON n.plan_id=p.id WHERE n.task_id=?"
+        " AND p.workspace_id=? AND p.status IN ('executing','materializing') LIMIT 1", (tid, ws),
+    ).fetchone()
+    return bool(busy or pipeline or executing)
+
+
 def revise_task(tid: str, body: dict) -> tuple[dict, bool]:
     if not isinstance(body, dict) or body.keys() - {"correction", "expected_revision", "request_id", "acceptance"}:
         raise ValueError("invalid revision fields")
@@ -767,21 +795,7 @@ def revise_task(tid: str, body: dict) -> tuple[dict, bool]:
                 raise KeyError(tid)
             if task["revision"] != expected:
                 raise RequestConflict("task_revision_changed")
-            busy = c.execute(
-                "SELECT 1 FROM run r LEFT JOIN write_lock w ON w.run_id=r.id AND w.released_at IS NULL"
-                " WHERE r.task_id=? AND r.workspace_id=? AND"
-                " (r.status IN ('queued','running','stalled') OR w.run_id IS NOT NULL) LIMIT 1",
-                (tid, ws),
-            ).fetchone()
-            pipeline = c.execute(
-                "SELECT 1 FROM pipeline WHERE workspace_id=? AND status IN ('queued','running')"
-                " AND instr(params_json,?)>0 LIMIT 1", (ws, tid),
-            ).fetchone()
-            executing = c.execute(
-                "SELECT 1 FROM plan_node n JOIN plan p ON n.plan_id=p.id WHERE n.task_id=?"
-                " AND p.workspace_id=? AND p.status IN ('executing','materializing') LIMIT 1", (tid, ws),
-            ).fetchone()
-            if busy or pipeline or executing:
+            if task_busy(c, tid, ws):
                 raise RequestConflict("task_busy")
             acceptance = body.get("acceptance", task["acceptance"])
             c.execute("INSERT INTO task_revision(id,workspace_id,task_id,revision,correction,"

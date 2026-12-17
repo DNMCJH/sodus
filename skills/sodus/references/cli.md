@@ -2,6 +2,8 @@
 
 先用 `sodus --version` 核对实际版本。接手项目先用 `sodus context`，查看已登记项目用 `sodus context --all`。只读判断交接需求用 `sodus handoff advise --cwd . --json`。用 `sodus debug capabilities [--route NAME | --run-id ID]` 检查配置与回执。`sodus show <task-id>` 只读接力，可选 `--run-id` 和 `--full-handoff`。任务更正使用 `sodus_task_revise` 并提供当前 `task.revision` 与请求号。显式传 `continue_run` 才尝试续接原生会话。`native-pi` 与 `native-agy` 需要预先选择型号，`model_not_selected` 时不要尝试未授权的替代通道。`input_kinds` 目前仅支持文本。MCP 对应 `sodus_task_context`。创建和派工可传 `--request-id` 去重。明确延后派工时给 `sodus_run` 传 `queue=true` 与请求号，`sodus_queue` 用来列出队列或仅取消未启动项。用 `sodus_dispatch_preview` 预览具名候选，通过 `sodus_run.dispatch` 固定预览结果。`sodus_plan` 默认查状态，可预览 `schedule`、执行 `execute` 与恢复 `resume`。节点指定的 `node_routes` 优先于整体 `route`，整体选择优先于 `route_hint`。省略路由使用 daemon 的默认配置。
 
+用 `sodus work --project <name> --query <title> --json` 找回任务，以 `--session <key>` 查看同一项目的会话，`--view all` 可查归档和延期。用 `sodus debug project-link <task-id> <project> --dry-run` 查影响，再用 `--expect <preview>` 绑定预览。归档、延期和恢复需核对最新执行、作用范围与理由，不修改验收状态。
+
 ## 全局
 
 ```text
@@ -129,7 +131,7 @@ scope：`private`（只属一个 agent）、`project`（当前 workspace）、`p
 `Authorization: Bearer <token>`，token 在 `%USERPROFILE%\.sodus\token`。
 
 ```text
-GET  /health               {"ok": true, "version": "0.18.0.dev0", "profile": "default", "home": "…"}
+GET  /health               {"ok": true, "version": "0.19.0.dev0", "profile": "default", "home": "…"}
 GET  /openapi.yaml         OpenAPI 3.1 契约
 GET  /context              近期工作、角色与交接建议，可选 days、project、cwd 或 all
 GET  /state                轻量只读状态快照（在跑的、等人的、今日花费、ask 与记忆候选计数）

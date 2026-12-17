@@ -48,7 +48,9 @@ sodus handoff advise --cwd . --json
 ```powershell
 sodus handoff register ./app --name example --extra-root ./library --extra-root ./notes
 $id = sodus task "检查兼容性" --project example --request-id check-01
-sodus debug project-link $id example
+$preview = sodus debug project-link $id example --dry-run | ConvertFrom-Json
+$preview.affected_runs
+sodus debug project-link $id example --expect $preview.preview
 sodus debug project-link run-… shared
 sodus debug project-link run-… auto
 ```
@@ -58,6 +60,42 @@ sodus debug project-link run-… auto
 - 当前归属依次采用执行纠正、任务纠正和路径匹配。最深匹配优先，同一深度多个项目归入 shared。未匹配时归入 unassigned。每条执行只入账一次。纠正仅追加映射，原执行和费用不变。`auto` 撤销本层覆盖。映射和目录规则会影响重新查询历史时的分类。
 - 本地 `handoff advise` 也能预览未登记项目。它检查目录中的交接线索和最多 100 条本地 Git 提交日期，不注册项目，不读取提交正文。出现 `inspect_existing` 时先查原有交接位置。无交接且近期在多个日期持续工作时才建议创建。有旧快照时先核对时间和后续提交。一次高用量不构成建档理由。
 - `insights` 每项有依据、反例与下一步。按给出的 ID 用 `sodus show` 核对。执行成功不表示已验收，缺少记录也不代表用户疏忽。文件信号按单次执行内出现过的类别去重，一次工作可以同时涉及代码和测试。用量是记录值，未定价单列，货币和依据分别汇总。
+
+## 找回与收尾
+
+```powershell
+sodus work --project example --query "兼容"
+sodus work --project example --session session-… --view all
+sodus work --unassigned --query "兼容"
+sodus work task-… --json
+sodus show task-… --run-id run-… --full-handoff
+```
+
+- 默认查当前目录唯一匹配的项目，按最近的匹配执行排序，包含显式指定项目但尚未启动的任务。每页 10 项，用 `--limit` 调整到 1 至 50 项，用 `--offset` 跳过已有结果。翻页期间有新活动时建议从头刷新。
+- 每张卡指向一项任务。查看执行次数、分组后的会话、证据数量和下一步。`--query` 支持显式标题片段、完整任务或执行 ID。由目标自动生成的标题隐去且不参与搜索。会话键按工作区、Harness 提供方、原生 home 或提供方及会话 ID 计算，仅用于检索。续接仍需同一任务的 `continue_run`。
+- `historical=true` 表示该筛选内的最后一次执行之后还有其他工作。用卡片中的 `inspect` 追溯这一次，再单独查最新任务。不要根据历史片段重试或覆盖后来进度。精确查询任务 ID 时默认显示所有状态。
+- `--unassigned` 限本机使用，需要标题或 ID 查询、或已知会话键。只返回未归属工作，隐藏标题、路径和自由文本。先按 ID 核对，确认临时目录里的任务确实归该项目，再按上节预览。使用 `--expect` 时受影响的执行或归属发生变化会拒绝写入。撤销时将同一对象的目标设为原回执的 `previous`，再次预览。老脚本不传这两个选项仍直接生效。
+- 交付状态、外部判断与列表可见性分别呈现。`review_closure` 提醒核对收尾。外部判断有效仍可能缺机器检查。用 `debug assess` 补充已有验收依据，用 `debug revise` 追加新要求，均不由归档替代。
+
+### 归档、延期和恢复
+
+```powershell
+$id = 'task-…'
+$action = @('work', $id, '--archive', '--reason', '已核对输出，保留记录', '--json')
+$preview = sodus @action | ConvertFrom-Json
+$preview
+# 核对涉及的项目、修订和执行后应用同一份预览
+sodus @action --apply $preview.preview
+sodus work --project example --view archived
+sodus work $id --restore --reason "继续跟进"
+# 对另一项活跃任务预览延期
+sodus work task-… --defer-until 2028-01-05T09:00+08:00 --reason "等待样本" --next-step "检查新样本"
+```
+
+- 每次操作只针对一个确切任务，影响该任务的当前进度。恢复和延期同样需要在原命令后加 `--apply` 和对应的预览值。变更理由会保留在本机，并在精确任务查询的 `filing.history` 中可见，请勿写入敏感内容。工作进程不能执行这些操作。
+- 归档和延期只影响日常列表与项目待办提醒，原始执行、机器检查、费用和任务状态不变。`--view all` 显示全部，`--view deferred` 查看延期项。延期到期后下次查询会自动显示，不会触发模型、定时提醒或派工。
+- 新执行、修订、已记录的检查或判断变化、可验证的材料失效等会使旧决定失去效力。正在排队、执行、持有写锁或由活动计划管理的任务禁止归档。归档操作使用 SQLite v13 新增的追加表，升级前停止旧服务并备份。
+- 只覆盖当前工作区已有的 Sodus 记录。没有登记过的文件、宿主内直接进行的聊天和外部验收文件原件不会被自动收集。检查指纹符合记录不证明外部材料仍可找到。
 
 ## 交接与重放
 

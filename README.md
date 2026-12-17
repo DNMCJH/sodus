@@ -6,13 +6,15 @@
 本地多 agent 任务编排器。不重写 agent loop，把 Claude Code / Codex / DSH / MiniMax 当 worker 驱动，
 自己只管任务、会话、产物、交接和审计。产品原则见 [docs/vision.md](docs/vision.md)。
 
-## 本地开发版 0.18.0.dev0
+## 本地开发版 0.19.0.dev0
+
+用 `sodus work --project example` 从项目找回任务、会话和下一步。用 `--query` 筛选标题，按输出的 `sodus show` 命令核对证据。只想让已经处理过的工作退出日常列表时，用 `sodus work <task-id> --archive --reason "已在外部核对"` 预览，再按回执操作。归档可恢复，遇到新执行或证据变化会重新显示。详见[找回与收尾](docs/cli.md#找回与收尾)。
 
 用 `sodus context` 或 MCP 的 `sodus_context` 接手项目。默认查看最近 14 天的 Sodus 工作、执行与验收记录缺口、用量和交接建议。用 `sodus context --all` 检查归属覆盖范围。仅需评估是否需要交接时，运行 `sodus handoff advise --cwd . --json`，不会自动建交接文件。详情见 [项目上下文与归属](docs/cli.md#项目上下文与归属)。
 
 计划评审已移除固定的 sol 中转路由。优先使用显式指定的评审入口，再依次读取 `routing.plan_review`、显式配置的 `routing.planner` 或 `routing.default`。未配置时需要选择具体入口。新会话可以使用同一模型家族，不能由此证明异源复核。
 
-任务可以用 `sodus run <task-id> --queue --request-id <id> --route <route> --cwd .` 交给后台排队。用 `sodus debug queue` 查看阻塞原因和资源占用，`sodus debug queue --cancel <run-id>` 只取消未开始的任务。可以按总量、Harness、提供方或共享账号组限制并发。默认保持直接启动语义。升级前先停止旧服务并备份数据库，本版使用 SQLite v11。详见 [排队与恢复](docs/cli.md#排队与恢复)。
+任务可以用 `sodus run <task-id> --queue --request-id <id> --route <route> --cwd .` 交给后台排队。用 `sodus debug queue` 查看阻塞原因和资源占用，`sodus debug queue --cancel <run-id>` 只取消未开始的任务。可以按总量、Harness、提供方或共享账号组限制并发。默认保持直接启动语义。升级前先停止旧服务并备份数据库，本版使用 SQLite v13。详见 [排队与恢复](docs/cli.md#排队与恢复)。
 
 新增 Pi 与 Antigravity CLI 两种原生入口。用 `sodus mcp install --host pi,agy` 可以让它们访问 Sodus。反向派工需单独选定型号，未选时 `native-pi` 和 `native-agy` 不接单。详见 [Pi 与 Antigravity](docs/cli.md#pi-与-antigravity)。
 

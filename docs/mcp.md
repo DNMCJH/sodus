@@ -22,6 +22,7 @@ python -m sodus mcp        # 或装好之后：sodus mcp
 | `sodus_ask` | `request_id`、`text`（必填），`cwd`、`route`、`follow_up_of`（可选） | `POST /ask` 的 JSON（新建 202，幂等重试 200） |
 | `sodus_ask_status` | `id` | `GET /ask/{id}` 的 JSON；过期 410 错误原文 |
 | `sodus_context` | `cwd`、`project` 和 `all=true` 三选一，可选 `days` | 当前能力、角色、近期工作和证据缺口，或汇总登记范围 |
+| `sodus_work` | `project`、`cwd` 或 `task_id`，可按 `query`、`session`、`view`、`limit`、`offset` 筛选 | 只读任务索引、会话键、证据入口和下一步 |
 | `sodus_task_create` | `title`、`description` 必填，可选 `acceptance`、`request_id`、`project` | `task_id` + 任务记录 |
 | `sodus_dispatch_preview` | `candidates` 必填，可选 `harness`、`model`、`billing` | 预览匹配结果、实际提供方和拒绝理由，不派工 |
 | `sodus_plan` | `plan_id` 必填，`action` 默认 `status`，可选 `schedule`、`execute`、`resume` | 查状态、预览分配，或明确推进已有且已批准的计划 |
@@ -40,7 +41,7 @@ python -m sodus mcp        # 或装好之后：sodus mcp
 | `sodus_handoff_check` | `cwd`（可选） | 只读校验：ok/errors 与元数据 |
 | `sodus_handoff_decisions` | `cwd`、`all`、`status` | 已知项目的待决事项 |
 
-当前共 20 个工具名。handoff 工具仅通过带 token 的 daemon HTTP GET
+当前共 21 个工具名。handoff 工具仅通过带 token 的 daemon HTTP GET
 读取当前项目或 task/run 已知项目，不提供 init/append/sync 写工具；更新由人显式运行
 本地 `sodus handoff` CLI。check 的校验失败表现为 `ok: false`，越界/鉴权失败为工具错误。
 
@@ -53,6 +54,8 @@ python -m sodus mcp        # 或装好之后：sodus mcp
 ## 接手项目
 
 先用 `sodus_context` 找到项目和最近执行，再用 `sodus_task_context` 验证具体任务。一个项目可以有多个目录，一段原生会话也可以触及不同项目。按执行归属，不把整个会话的金额复制到每个项目。未明确归属的条目留给用户或本地 CLI 纠正。项目查询不读取原生聊天或展示提示词原文。
+
+用 `sodus_work` 查标题片段或精确任务、执行 ID，按返回的 `sessions[].key` 找回同一项目的相关执行。默认仅显示活跃任务，指定 `task_id` 默认包含归档和延期记录。将 `inspect` 交给 `sodus_task_context`。若为 `historical`，还需只传任务 ID 查看最新状态。外部接受、机器交付、归档相互独立。项目纠正、归档、恢复和延期仅在本机 CLI 提供。
 
 `runtime` 给出后台工具、版本、默认角色与待命入口。`client.tool_catalog` 与 `runtime.tool_catalog` 比较桥接进程和后台的输入契约。不同会提示 `refresh_recommended`。该字段无法证明外层宿主已刷新自己的工具列表。旧客户端找不到入口时可用 `sodus context` 或重载当前 MCP 连接。项目归属写入与创建请求在同一事务内完成，旧后台不能忽略 `project` 参数执行。
 

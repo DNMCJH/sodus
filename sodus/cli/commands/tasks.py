@@ -41,8 +41,31 @@ def add(sub) -> None:
     p.add_argument("--days",type=int,default=14,help="rolling days, 0 for all recorded runs")
     p.set_defaults(func=context)
 
+    p = sub.add_parser("work", help="find tasks and sessions, preview or undo filing")
+    p.add_argument("task_id", nargs="?")
+    group = p.add_mutually_exclusive_group()
+    group.add_argument("--project")
+    group.add_argument("--cwd")
+    group.add_argument("--unassigned", action="store_true", help="local lookup with --query or --session")
+    p.add_argument("--query", help="title substring or exact task/run ID")
+    p.add_argument("--session", help="scoped key returned by work")
+    p.add_argument("--view", choices=("active", "archived", "deferred", "all"))
+    p.add_argument("--limit", type=int, default=10)
+    p.add_argument("--offset", type=int, default=0)
+    group = p.add_mutually_exclusive_group()
+    group.add_argument("--archive", action="store_true")
+    group.add_argument("--restore", action="store_true")
+    group.add_argument("--defer-until", help="ISO 8601 date with time zone or Unix timestamp")
+    p.add_argument("--reason", default="")
+    p.add_argument("--next-step", default="")
+    p.add_argument("--apply", default="", help="apply the exact preview digest")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=work_cmd)
+
     p = sub.add_parser("project-link",help="correct the attribution of one task or run")
     p.add_argument("subject",help="task ID or run ID")
+    p.add_argument("--dry-run", action="store_true", help="preview affected runs only")
+    p.add_argument("--expect", help="refuse changes since this preview digest")
     p.add_argument("target",help="project ID, unique name, shared, unassigned or auto")
     p.set_defaults(func=link_project,needs_daemon=False)
     p = sub.add_parser("dispatch", help="preview an ordered set of routes without starting work")
@@ -196,10 +219,87 @@ def context(args) -> int:
     return 0
 
 
+def _due_at(raw):
+    from datetime import datetime
+    if raw.isdigit():
+        return float(raw)
+    stamp = datetime.fromisoformat(raw)
+    if stamp.tzinfo is None:
+        raise ValueError("include a time zone, e.g. 2028-01-05T09:00+08:00")
+    return stamp.timestamp()
+
+
+def _display(value):
+    return "".join(c if c.isprintable() else " " for c in str(value))
+
+
+def work_cmd(args) -> int:
+    if args.archive or args.restore or args.defer_until is not None:
+        from ... import work
+        _deny_worker()
+        if not args.task_id or any((args.project, args.cwd, args.unassigned, args.session, args.query, args.view, args.offset)):
+            raise ValueError("filing requires an exact task ID without filters")
+        action = "archive" if args.archive else "restore" if args.restore else "defer"
+        result = work.change(args.task_id, action, reason=args.reason, next_step=args.next_step,
+                             due_at=_due_at(args.defer_until) if args.defer_until is not None else None,
+                             apply=args.apply)
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        if not args.json and not result["applied"]:
+            print("仅预览。核对所有涉及的项目，在原命令末尾加 --apply " + result["preview"])
+        return 0
+    if args.apply or args.reason or args.next_step or (args.task_id and (args.project or args.cwd or args.unassigned)):
+        raise ValueError("choose an exact task or one project; filing requires an action")
+    query = {k: getattr(args, k) for k in ("project", "session", "task_id", "query") if getattr(args, k)}
+    if not args.task_id and not args.project and not args.unassigned:
+        query["cwd"] = str(Path(args.cwd or Path.cwd()).expanduser().resolve())
+    query.update(view=args.view or ("all" if args.task_id else "active"), limit=args.limit, offset=args.offset)
+    if args.unassigned:
+        from ... import work
+        _deny_worker()
+        data = work.read(**query, unassigned=True)
+    else:
+        data = call("GET", "/work?" + urlencode(query))
+    if data.get("work_version") != 1:
+        raise RuntimeError("daemon does not support work lookup")
+    if args.json:
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+        return 0
+    if not data["items"]:
+        print("目录未唯一匹配，请用 sodus context --all 查看项目。" if not args.unassigned and data["match"] in ("unassigned", "shared")
+              else "没有匹配的任务。可用 --view all 查看延期和归档记录。")
+    labels = {
+        "inspect_history": "仅供追溯，先核对任务最新进度", "review_closure": "核对收尾",
+        "archived": "已归档", "deferred": "已延期", "resume_deferred": "延期到期，核对下一步",
+        "inspect_run": "查看执行状态", "recheck_materials": "复查文件与检查结果",
+        "apply_revisions": "对照最新要求", "inspect_test_changes": "复核测试改动",
+        "inspect_checks": "查看失败的检查", "inspect_review": "核对审查意见",
+        "inspect_assessment": "核对外部判断", "inspect_requirements": "核对验收条件",
+    }
+    for row in data["items"]:
+        assessment = row["assessment"]
+        verdict = ""
+        if assessment:
+            verdict = f" · {assessment['source']} {assessment['verdict']}" + ("" if assessment["current"] else "（已过期）")
+        print(_display(f"{row['task_id']}  {row['title']}  [{row['state']}] {row['delivery']}{verdict}"))
+        evidence = row["evidence"]
+        label = labels.get(row["next"], row["next"])
+        print(_display(f"  {row['runs']} 次执行 · {evidence['files']} 个文件 · {evidence['checks']} 项检查 · {label} {row['next_step']}"))
+        if row["state"] == "deferred":
+            from datetime import datetime
+            print("  延期至 " + datetime.fromtimestamp(row["due_at"]).astimezone().isoformat())
+        for item in row["sessions"]:
+            print(_display(f"  {item['harness']}  {item['key']}  {item['runs']} 次"))
+        suffix = " --run-id " + row["run_id"] if row["run_id"] else ""
+        print(f"  sodus show {row['task_id']}{suffix}")
+    if data["next_offset"] is not None:
+        print(f"下一页加 --offset {data['next_offset']}")
+    return 0
+
+
 def link_project(args) -> int:
     from ... import project_context
     _deny_worker()
-    print(json.dumps(project_context.link(args.subject,args.target),indent=2,ensure_ascii=False))
+    print(json.dumps(project_context.link(args.subject, args.target, dry_run=args.dry_run, expect=args.expect),indent=2,ensure_ascii=False))
     return 0
 
 

@@ -86,6 +86,7 @@ def test_contract_covers_every_route_server_serves(spec):
         ("get", "/agents"),
         ("get", "/capabilities"),
         ("get", "/context"),
+        ("get", "/work"),
         ("get", "/providers"),
         ("get", "/routes"),
         ("get", "/profiles"),

@@ -124,7 +124,7 @@ def test_v5_migration(valid):
                 c.execute(
                     "SELECT value FROM meta WHERE key='schema_version'"
                 ).fetchone()[0]
-                == "12"
+                == "13"
             )
             assert (
                 c.execute("SELECT title FROM task WHERE id='old'").fetchone()[0]
@@ -858,7 +858,7 @@ def test_v7_to_v8_preserves_nodes(valid):
         assert row['nodes'][0]['run_id'] is None
         assert row['plan_json'] == value
         with db.connect() as c:
-            assert c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] == '12'
+            assert c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] == '13'
 
 
 @pytest.mark.parametrize('action,extra,payload', [

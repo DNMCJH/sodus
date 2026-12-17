@@ -230,7 +230,7 @@ def migrate_home(args) -> int:
 def add(sub) -> None:
     p = sub.add_parser(
         "migrate-home",
-        help="copy ~/.nodus to ~/.sodus (dry-run by default; --apply writes)",
+        help="copy ~/.nodus to ~/.sodus (dry run unless --apply)",
         description=(
             "把旧实现名 nodus 的状态目录复制到 sodus。默认只打印计划；--apply 才落地，"
             "数据库改名为 sodus.sqlite3，并校验 task/run/artifact 行数与 sqlite integrity_check。"

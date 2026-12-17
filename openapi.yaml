@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Sodus HTTP API
-  version: 0.18.0.dev0
+  version: 0.19.0.dev0
   summary: Sodus daemon 的 HTTP + SSE 接口
   description: '产品名 Sodus。
 
@@ -556,6 +556,36 @@ paths:
           $ref: '#/components/responses/NotFound'
         '500':
           $ref: '#/components/responses/InternalError'
+  /work:
+    get:
+      operationId: findWork
+      summary: Find task evidence in one project or by task ID without reading native chats
+      parameters:
+      - {name: project, in: query, schema: {type: string}}
+      - {name: cwd, in: query, schema: {type: string}}
+      - {name: task_id, in: query, schema: {type: string}}
+      - {name: query, in: query, schema: {type: string}, description: Title substring or exact task or run ID}
+      - {name: session, in: query, schema: {type: string}, description: Workspace-scoped session key returned by this endpoint}
+      - {name: view, in: query, schema: {type: string, enum: [active, archived, deferred, all], default: active}}
+      - {name: offset, in: query, schema: {type: integer, minimum: 0, default: 0}}
+      - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 50, default: 10}}
+      responses:
+        '200':
+          description: Choose exactly one of project, cwd or task_id. Historical matches do not represent the current head.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [work_version, project, match, view, items, next_offset]
+                properties:
+                  work_version: {const: 1}
+                  project: {type: [object, 'null']}
+                  match: {type: string}
+                  view: {type: string}
+                  items: {type: array, items: {type: object}}
+                  next_offset: {type: [integer, 'null']}
+        '400':
+          description: Invalid or unavailable scope or filter
   /context:
     get:
       operationId: getProjectContext
@@ -1874,7 +1904,7 @@ components:
       properties:
         version:
           type: string
-          const: 0.18.0.dev0
+          const: 0.19.0.dev0
         workspace_id:
           type: string
         now:

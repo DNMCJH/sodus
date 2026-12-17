@@ -78,7 +78,7 @@ def test_help_flags_do_not_need_a_daemon():
 def test_top_level_help_lists_exactly_the_curated_names(capsys):
     text = _help(capsys, ["--help"])
     assert _listed_in_help(text) == list(TOP_LEVEL)
-    assert len(TOP_LEVEL) == 24
+    assert len(TOP_LEVEL) == 25 and "work" in TOP_LEVEL
     assert "context" in TOP_LEVEL
     assert len(text.splitlines()) <= 35
     for namespace in ("lineage", "reconcile", "triage"):

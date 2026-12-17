@@ -59,6 +59,19 @@ _DISPATCH = {
 
 TOOLS: list[dict] = [
     {
+        "name": "sodus_work",
+        "description": "按项目、标题、会话键或任务 ID 找回工作与证据入口。只读，historical 是旧执行，不按旧进度派工。",
+        "annotations": {"readOnlyHint": True},
+        "inputSchema": _schema({
+            "project": {"type":"string"}, "cwd":{"type":"string"}, "task_id":{"type":"string"},
+            "query": {"type":"string","description":"标题片段或完整任务、执行 ID"},
+            "session": {"type":"string","description":"本工具返回的会话键"},
+            "view": {"type":"string","enum":["active","archived","deferred","all"]},
+            "limit": {"type":"integer","minimum":1,"maximum":50},
+            "offset": {"type":"integer","minimum":0},
+        }),
+    },
+    {
         "name": "sodus_context",
         "description": "先查看当前项目、版本与能力、近期投入、遗漏的验证线索、交接建议。只读，不派工，不读取原生聊天记录。",
         "annotations":{"readOnlyHint":True},
@@ -414,6 +427,27 @@ def _context(args: dict) -> dict:
     return data
 
 
+def _work(args: dict) -> dict:
+    query = {}
+    for k in ("project", "cwd", "task_id", "session", "query", "view"):
+        if k in args:
+            query[k] = _string(args, k)
+    for k in ("limit", "offset"):
+        if k in args:
+            if type(args[k]) is not int:
+                raise ToolError("invalid work page")
+            query[k] = args.pop(k)
+    _no_extra(args)
+    if not any(k in query for k in ("project", "task_id", "cwd")):
+        query["cwd"] = str(Path.cwd().resolve())
+    if "task_id" in query:
+        query.setdefault("view", "all")
+    data = _http("GET", "/work?" + urlencode(query))
+    if data.get("work_version") != 1:
+        raise ToolError("daemon lacks work lookup")
+    return data
+
+
 def _task_context(args: dict) -> dict:
     tid = _string(args, "task_id")
     rid = _string(args, "run_id", required=False)
@@ -588,6 +622,7 @@ _HANDLERS: dict[str, Callable[[dict], dict]] = {
     "sodus_task_create": _task_create,
     "sodus_task_context": _task_context,
     "sodus_context": _context,
+    "sodus_work": _work,
     "sodus_task_revise": _task_revise,
     "sodus_capabilities": _capabilities,
     "sodus_plan": _plan,

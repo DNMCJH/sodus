@@ -24,6 +24,7 @@ TOP_LEVEL = (
     # work: create, dispatch, follow, inspect
     "task",
     "context",
+    "work",
     "plan",
     "handoff",
     "run",
