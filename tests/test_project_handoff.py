@@ -453,3 +453,48 @@ def test_projects_registry_scopes_decisions_and_cli_register(project, capsys):
     assert args.func(args) == 0
     assert handoff.list_decisions(all_projects=True)['count'] == 2
 
+
+def test_sync_uses_the_same_work_attribution_without_granting_extra_access(project):
+    from sodus import project_context
+
+    handoff.init()
+    extra = project.parent / "notes"
+    scratch = project.parent / "sandbox"
+    for root in (extra, scratch):
+        root.mkdir()
+    handoff.register_project(project, name="app", extra_roots=[extra])
+    first = db.create_task("one")["id"]
+    second = db.create_task("two")["id"]
+    for root, tid in [(project, first), (extra, first), (scratch, second)]:
+        row = db.create_run(tid, "codex", str(root))
+        db.update_run(row["id"], status="completed")
+    project_context.link(second, "app")
+    excluded = db.create_run(first, "dsh", str(project))
+    project_context.link(excluded["id"], "shared")
+    review = db.create_run(first, "codex", str(project))
+    db.update_run(review["id"], kind="review")
+    db.append_event(review["id"], 1, "verify.red", {})
+    auto = handoff.sync()["content"].partition(handoff.START)[2].partition(handoff.END)[0]
+    summary = json.loads(auto.split("```json", 1)[1].split("```", 1)[0])
+    assert summary["recent_runs_count"] == project_context.read(project="app", days=0)["activity"]["runs"] == 3
+    assert summary["tasks_summary"] == {"open": 2}
+    assert summary["latest_verify"] is None
+    assert "sandbox" not in auto and "notes" not in auto
+    assert extra not in handoff.known_roots(rows=[])
+    project_context.link(second, "auto")
+    summary = handoff.sync()["content"].partition(handoff.START)[2].partition(handoff.END)[0]
+    assert json.loads(summary.split("```json", 1)[1].split("```", 1)[0])["recent_runs_count"] == 2
+
+
+def test_sync_only_counts_explicitly_attributed_work_in_the_destination(project):
+    from sodus import project_context
+
+    handoff.init()
+    destination = project.parent / "destination"
+    destination.mkdir()
+    handoff.register_project(destination, name="destination")
+    tid = db.create_task("moved")["id"]
+    row = db.create_run(tid, "codex", str(project))
+    project_context.link(row["id"], "destination")
+    auto = handoff.sync()["content"].partition(handoff.START)[2].partition(handoff.END)[0]
+    assert json.loads(auto.split("```json", 1)[1].split("```", 1)[0])["recent_runs_count"] == 0

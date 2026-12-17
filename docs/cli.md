@@ -268,7 +268,9 @@ sodus handoff list [--json]
 `init` 默认拒绝覆盖；`append` 在已有二级标题节追加日期 bullet 并刷新
 `snapshot_at`。写文件采用临时文件 + replace。`sync` 仅替换
 `<!-- sodus:auto:start -->` 与 `<!-- sodus:auto:end -->` 之间的机器段，
-包含 HEAD/tag/分支、daemon 版本/pid、项目 task/run/plan 摘要及预算族上限；
+包含 HEAD、标签、分支、后台版本与 PID、项目工作记录及预算族上限。
+SQLite v12 起，主目录的执行统计与 `context --days 0` 使用同一套归属规则。追加目录和隔离执行可计入，工作执行以外的审查不计入。同一任务只计一次。`tasks_summary` 记录原始任务状态，查看归档和延期请用 `work`。未登记的目录只汇总按目录匹配该根且没有明确归属的工作。同步不会新增读取权限。
+
 首次对无标记的已有文件执行 `sodus handoff sync`，会先在同目录备份为
 `HANDOFF.md.bak-*`，再在“实时状态”标题后插入标记；缺少该节时追加到末尾并在 stderr 提示。
 不完整、逆序或重复标记仍拒绝执行。原子替换保留人工段、原有换行（包括 CRLF）和 snapshot。

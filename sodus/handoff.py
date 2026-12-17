@@ -971,6 +971,44 @@ def _project_facts(root: Path, relevant: list[dict], content: str) -> dict:
     }
 
 
+def _sync_records(root: Path) -> list[dict]:
+    """Honor corrections in summaries without widening the console read whitelist."""
+    from . import project_context
+
+    path = config.HOME / 'sodus.sqlite3'
+    if not path.is_file():
+        return []
+    roots = {}
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN")
+            if not conn.execute("PRAGMA table_info(project_link)").fetchone():
+                # Pre-v12 stores can be inspected without migrating them.
+                return [r for r in records() if _stored_root(r.get('cwd'), cache=roots) == root]
+            rows, links = project_context._facts(0, time.time(), connection=conn)
+    except sqlite3.Error as exc:
+        raise ValueError("cannot read project attribution; handoff unchanged") from exc
+
+    catalog = project_context._catalog()
+    primary = {key for key, p in catalog.items() if p['primary'] == root}
+    if len(primary) > 1:
+        raise ValueError("ambiguous project root; handoff unchanged")
+    result, tasks, cache = [], {}, {}
+    for row in rows:
+        owner, source = project_context._attribution(row, links, catalog, cache)
+        if primary:
+            if owner not in primary:
+                continue
+        elif (owner != 'unassigned' or source != 'directory'
+              or _stored_root(row['cwd'], cache=roots) != root):
+            continue
+        result.append(dict(row, _table='run'))
+        if row['task_status'] is not None:
+            tasks[row['task_id']] = dict(_table='task', status=row['task_status'])
+    return result + list(tasks.values())
+
+
 def sync(cwd=None):
     root = project_root(cwd)
     path = console_path(root)
@@ -994,13 +1032,7 @@ def sync(cwd=None):
                 print('handoff: 实时状态 section missing; appended auto block at EOF', file=sys.stderr)
         if content.count(START) != 1 or content.count(END) != 1 or content.index(START) > content.index(END):
             raise ValueError('exactly one ordered auto marker pair required')
-        cache: dict[str, Path | None] = {}
-        relevant = []
-        for row in records():
-            if _stored_root(row.get('cwd'), cache=cache) == root:
-                relevant.append(row)
-        relevant.sort(key=lambda r: r.get('started_at') or r.get('created_at') or 0)
-        machine = _project_facts(root, relevant, content)
+        machine = _project_facts(root, _sync_records(root), content)
         block = (
             '\nhead: ' + machine['head'] + '\n```json\n'
             + json.dumps(machine, ensure_ascii=False, indent=2)
