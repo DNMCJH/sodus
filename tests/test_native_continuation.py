@@ -214,7 +214,10 @@ def test_handoff_selects_one_material_without_implicitly_resuming(home, monkeypa
     def fake(self, *args, **kwargs):
         observed.append((args[7], args[9]))
         received.set()
-    monkeypatch.setattr(runner.Runner,"_execute",fake)
+    # A previous instance-level patch can leave a bound method shadowing the class.
+    # Own a fresh runner so this test never reaches an installed CLI.
+    monkeypatch.setattr(runner, "RUNNER", runner.Runner())
+    monkeypatch.setattr(runner.Runner, "_execute", fake)
     other=db.create_task("different")["id"]
     with pytest.raises(RuntimeError,match="handoff"):
         client.call("POST","/runs",dict(task_id=other,handoff_run=rid,route="codex",cwd=str(home)))
