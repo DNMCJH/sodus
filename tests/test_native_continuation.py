@@ -201,14 +201,19 @@ def test_same_named_endpoint_and_replaced_directory_invalidate_resume(home):
 
 
 def test_handoff_selects_one_material_without_implicitly_resuming(home, monkeypatch):
+    import threading
+
     tid, rid = seed(home)
     p=config.HOME/"runs"/rid/"handoff.md"
     p.parent.mkdir(exist_ok=True)
     p.write_bytes(b"original evidence")
     db.add_handoff(tid,rid,str(p),hashlib.sha256(p.read_bytes()).hexdigest())
     observed = []
-    def fake(self,*args,**kwargs):
-        observed.append((args[7],args[9]))
+    received = threading.Event()
+
+    def fake(self, *args, **kwargs):
+        observed.append((args[7], args[9]))
+        received.set()
     monkeypatch.setattr(runner.Runner,"_execute",fake)
     other=db.create_task("different")["id"]
     with pytest.raises(RuntimeError,match="handoff"):
@@ -218,11 +223,11 @@ def test_handoff_selects_one_material_without_implicitly_resuming(home, monkeypa
         client.call("POST","/runs",dict(task_id=tid,handoff_run=rid,route="codex",cwd=str(home)))
     assert not observed and len(db.list_runs(tid))==1
     p.write_bytes(b"original evidence")
-    mock=runner.RUNNER
     monkeypatch.setattr(agents,"missing",lambda *a:[])
     monkeypatch.setattr(runner.routes,"problems",lambda *a:[])
     monkeypatch.setattr(runner.budget,"check",lambda **kw:dict(over=False,gated=False))
     row=client.call("POST","/runs",dict(task_id=tid,handoff_run=rid,route="codex",cwd=str(home)))
     assert "original evidence" in row["note"]
     assert db.events_filtered(row["id"], ("handoff.selected",))[0]["payload"]["source"]==rid
+    assert received.wait(5), "worker never received the handoff"
     assert observed == [(False, "")]
