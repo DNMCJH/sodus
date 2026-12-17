@@ -44,6 +44,7 @@ def stage(target: Path) -> str:
     shutil.copyfile(ROOT / "openapi.yaml", runtime / "openapi.yaml")
     for folder, source, assets in (
         ("web", ROOT/"web", ["index.html","app.js","app.css"]),
+        ("web/icons", ROOT/"web/icons", ["codex.svg","claude.svg","dsh.svg","opencode.svg","pi.svg","agy.svg","NOTICE.txt"]),
         ("branding", ROOT/"docs/branding/sodus", ["sodus-mark.svg","sodus-mark-reverse.svg","sodus-favicon.ico"]),
     ):
         destination = runtime / "share" / "sodus" / folder

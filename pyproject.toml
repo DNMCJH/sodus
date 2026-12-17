@@ -27,6 +27,7 @@ addopts = "-q"
 [tool.setuptools.data-files]
 "share/sodus" = ["openapi.yaml"]
 "share/sodus/web" = ["web/index.html", "web/app.js", "web/app.css"]
+"share/sodus/web/icons" = ["web/icons/*.svg", "web/icons/NOTICE.txt"]
 "share/sodus/branding" = [
     "docs/branding/sodus/sodus-mark.svg", "docs/branding/sodus/sodus-mark-reverse.svg",
     "docs/branding/sodus/sodus-favicon.ico",

@@ -3,7 +3,12 @@ const $ = (selector, base = document) => base.querySelector(selector);
 const main = $("#main"), dialog = $("dialog"), surface = $("#surface");
 const labels = {work:"我的工作", decisions:"待决定", tools:"连接工具"};
 const paths = {
-  work:"M3 6h18v14H3z M3 10h18 M8 10v10",
+  circle:"M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0",
+  dashed:"M9.2 3.45a9 9 0 0 1 5.6 0M17 4.5a9 9 0 0 1 3.5 4.3M21 11.5a9 9 0 0 1-1.6 5.6M17.55 19.1a9 9 0 0 1-5.5 1.9M9.5 20.65a9 9 0 0 1-4.9-3.45M3.35 14.5a9 9 0 0 1 .1-5.6M4.6 6.85a9 9 0 0 1 2.25-2.25",
+  half:"M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0M12 6v12a6 6 0 0 0 0-12",
+  question:"M20 12a8 8 0 1 1-16 0 8 8 0 0 1 16 0M9.6 9.6a2.4 2.4 0 1 1 3.2 2.2l-.8.8V13M12 16v.1",
+  alert:"M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0M12 7.5v5M12 16v.1",
+  work:"M4 7h16M4 12h8M4 17h7m4-2 2 2 4-5",
   decisions:"M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-8l-5 3v-3H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2 M8 10l3 3 5-5",
   tools:"M10 13a4.5 4.5 0 0 0 6.7.5l3-3a4.5 4.5 0 0 0-6.4-6.4L11.5 6 M14 11a4.5 4.5 0 0 0-6.7-.5l-3 3a4.5 4.5 0 0 0 6.4 6.4l1.8-1.8",
   folder:"M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z M3 11h18",
@@ -40,7 +45,7 @@ let model, project=null, page=null, filter="", query="", offset=0, rows=[], load
 const projectData = () => model.projects.find(p=>p.id===project);
 const online = () => model.service==="on";
 const configured = h=>h.connection==="configured";
-const initials={codex:icon("code"),claude:"C",dsh:"D",opencode:"O",pi:"π",agy:"A"};
+
 async function api(action, payload={}) {
   let res;
   try {
@@ -57,7 +62,7 @@ function toast(text) {
   clearTimeout(timer);
   el.hidden=false;
   el.textContent=text;
-  timer=setTimeout(()=>el.hidden=true,4100);
+  timer=setTimeout(()=>el.hidden=true,2400);
 }
 function openDialog(title, html, state={}) {
   popup=state;
@@ -95,48 +100,54 @@ function rail() {
   const serviceNames = {on:"本机服务运行中",off:"服务未启动",old:"服务待更新",other:"服务目录不匹配"};
   $("#service").innerHTML='<div class="serviceInfo"><span class="dot '+(online()?"ok":"warn")+'"></span>'+serviceNames[model.service]+
     (model.service==="off"?button("启动","start","link"):"")+'</div><small>Sodus '+escapeText(model.version)+'</small>';
-  $("#breadcrumb").textContent=page==="tools"?labels[page]:(projectData()?projectData().name+"  /  ":"")+labels[page];
+  const selected=page!=="tools"&&projectData();
+  $("#breadcrumb").innerHTML=icon(page)+'<span>'+labels[page]+'</span>'+
+      (selected?icon("arrow")+'<span class="ellipsis">'+escapeText(selected.name)+'</span>':'');
 }
 function renderTools() {
   const hosts=model.hosts, connected=hosts.filter(configured);
-  const filtered=hosts.filter(h=>h.detected||configured(h));
-  const available=filtered.length>0;
-  if (!filter || !available) filter=available?"here":"all";
-  const visible=filter==="here"?filtered:hosts;
-  const title=connected.length?"连接工具":"先连接一个常用工具";
-  const description=connected.length?"检查已有连接，或让另一个工具也能接手你的工作。":"保留原来的账号和模型。连接时只修改你选中的工具设置。";
-  let html=intro(title,description);
-  html+='<div class="toolbar">'+(filtered.length&&filtered.length<hosts.length ?
-    segment({here:"已发现 "+filtered.length,all:"全部工具 "+hosts.length},filter):
-    '<span class="small">'+(available?"已发现 "+filtered.length+" 个工具":"还没有检测到可直接连接的工具")+'</span>')+
+  const found=hosts.filter(h=>h.detected||configured(h));
+  const split=found.length>0&&found.length<hosts.length;
+  if(!filter || !split) filter=split?"here":"all";
+  const visible=filter==="here"?found:hosts;
+  const title=connected.length?"已连接 "+connected.length+" 个工具":"从常用的工具开始";
+  const introText=connected.length?"连接设置会保留在这台电脑上。换个工具，也可以接着之前的工作。":"选择一个工具，沿用现有账号。你可以随时撤销连接。";
+  let html=intro(title,introText);
+  html+='<div class="toolbar">'+(split?segment({here:"本机已发现",all:"全部工具"},filter):
+    '<span class="section-caption">'+(found.length?"这台电脑上的工具":"支持的工具")+'</span>')+
     (model.undo?button("撤销上次更改","undo","link","undo"):"")+'</div>';
-  html+='<div class="list">'+visible.map(h=>{
-    const linked=configured(h), index=hosts.indexOf(h), canLink=h.connection==="missing"&&h.detected;
-    const tone=linked?"ok":h.connection!=="missing"?"warn":"muted";
-    const state=linked?"已配置":h.connection==="missing"?(h.detected?"可连接":"未检测到命令行工具"):h.status;
-    return '<div class="row"><span class="avatar '+h.id+'">'+initials[h.id]+'</span><div class="rowBody"><strong>'+
-      escapeText(h.name)+'</strong><p class="'+tone+'">'+escapeText(state)+'</p></div>'+
-      button(linked?"检查连接":canLink?"连接":"查看说明",(canLink?"connect-":"check-")+index,canLink&&connected.length===0&&h===visible[0]?"primary":"secondary")+'</div>';
+  html+='<div class="list tools">'+visible.map(h=>{
+    const linked=configured(h), canLink=h.connection==="missing"&&h.detected;
+    const cmd=(canLink?"connect-":"check-")+hosts.indexOf(h);
+    const label=linked?"检查连接":canLink?"连接":"查看说明";
+    const description=linked?"已配置":canLink?"":!h.detected?"未找到命令行工具":h.status;
+    return '<button class="row host-row" data-do="'+cmd+'"><img class="tool-logo '+h.id+
+      '" src="/icons/'+h.id+'.svg" alt=""><span class="rowBody"><strong>'+escapeText(h.name)+'</strong>'+
+      (description?'<span class="caption '+(linked?'ok':'')+'">'+escapeText(description)+'</span>':'')+
+      '</span><span class="connect-action">'+label+icon(canLink?"plus":"arrow")+'</span></button>';
   }).join("")+'</div>';
   const role=model.roles;
   if (role.executor.route||role.planner.route||role.plan_review.route) {
     const same = role.executor.known && role.executor.route===role.planner.route && role.planner.route===role.plan_review.route;
-    html+='<div class="section"><h3>任务分工</h3>';
-    if (same) html+=callout("规划、执行和复核默认都用"+role.executor.label,"三步按需进行。需要不同模型复核时，请另外指定。","work");
+    html+='<section class="section"><h3>任务分工</h3>';
+    if(same) html+='<p>规划、执行和复核默认都用'+escapeText(role.executor.label)+'。</p>';
     else html+=pairs([["制订计划",role.planner.label],["执行任务",role.executor.label],["复核结果",role.plan_review.label]]);
-    html+=details(pairs(Object.entries(role).map(([name,r])=>[name,(r.route||"未指定")+" · "+r.source])))+'</div>';
+    html+=details(pairs(Object.entries(role).map(([name,r])=>[name,(r.route||"未指定")+" · "+r.source])))+'</section>';
   } else {
-    html+=callout("连接不会调用付费模型",connected.length?"在项目里新开会话，请它记录一件待办，再换个会话问“上次要做什么？”。":"先让工具读写工作记录。后台派工、模型权限和额度需要另外配置。");
+    html+='<p class="footnote">'+icon("lock")+'<span>'+(connected.length?
+      "在工具里新开会话，就可以试着记录或找回任务。":"连接时不调用模型，也不会授权后台执行。")+'</span></p>';
   }
   main.innerHTML=html;
 }
 function homePage() {
   const choose=model.projects.length>0;
-  main.innerHTML=intro(labels[page],choose?"选择一个项目查看。":"项目记录保留在本机。")+
-    (choose?'<div class="list">'+model.projects.map((p,i)=>'<div class="row"><span class="avatar">'+icon("folder")+
-      '</span><div class="rowBody"><strong>'+escapeText(p.label||p.name)+'</strong><p>'+p.root_count+' 个工作目录</p></div>'+
-      button("打开","project-"+i)+'</div>').join("")+'</div>':
-    empty("folder","添加第一个项目","选择已有文件夹，在这里找回进度和待决定事项。",button("添加项目","add","primary","plus")));
+  main.innerHTML=choose?intro("项目","选择一个项目，继续上次的工作。",button("添加项目","add","primary","plus"))+
+    '<div class="list">'+model.projects.map((p,i)=>'<button class="row project-row" data-do="project-'+i+'">'+icon("folder")+
+      '<span class="rowBody"><strong>'+escapeText(p.name)+'</strong><span class="caption">'+escapeText(p.label||p.root_count+' 个工作目录')+
+      '</span></span>'+icon("arrow")+'</button>').join("")+'</div>':
+    empty(page==="decisions"?"decisions":"folder",page==="decisions"?"还没有待决定的事项":"从一个项目开始",
+      page==="decisions"?"添加项目后，就能在这里处理交接文件中的问题。":"选择你正在使用的文件夹，找回工作记录。原来的文件会留在原处。",
+      button("添加项目","add","primary","plus"));
 }
 function answerText(item) {
   if (item.record) {
@@ -148,22 +159,25 @@ function answerText(item) {
   return item.why;
 }
 function rowMarkup(row,i) {
-  let title,desc,symbol="list",tone="",cmd;
-  if (page==="decisions") {
-    title=row.title;
-    desc=answerText(row);
-    symbol=row.status==="decided"?"check":"decisions";
-    cmd=button(row.status==="decided"?"查看":"处理","decide-"+i);
+  const isDecision=page==="decisions";
+  let title,desc,symbol,tone="",stamp;
+  if(isDecision) {
+    title=row.title;desc=answerText(row);
+    symbol=({decided:"check",deferred:"clock"})[row.status]||"question";
+    tone=row.status==="decided"?"ok":"";
+    stamp=row.status==="open"?"答复":row.status==="deferred"?"继续处理":"";
   } else {
     title=row.title;
-    tone=row.delivery==="verified"?"ok":row.delivery==="failed"?"error":row.delivery==="stale"?"warn":"";
-    symbol=({verified:"check",running:"clock",queued:"clock",stale:"refresh"})[row.delivery]||"list";
+    tone=({verified:"ok",failed:"error",stale:"warn",running:"working",needs_review:"warn"})[row.delivery]||"";
+    symbol=({verified:"check",running:"half",queued:"clock",stale:"refresh",failed:"alert",unverified:"dashed",needs_review:"half"})[row.delivery]||"circle";
     desc=row.state+" · "+row.next;
-    if(row.delivery==="open"&&row.filing==="active")desc="已记录，尚未执行";
-    cmd=button("查看","inspect-"+i);
+    if(row.delivery==="open"&&row.filing==="active")desc="待开始";
+    if(row.delivery==="unverified"&&row.state==="尚未通过自动验收"&&row.filing==="active")desc="待验收 · "+row.next;
+    stamp=row.stamp?new Date(row.stamp*1000).toLocaleDateString("zh-CN",{month:"short",day:"numeric"}):"";
   }
-  return '<div class="row"><span class="avatar '+tone+'">'+icon(symbol)+'</span><div class="rowBody"><strong>'+
-    escapeText(title)+'</strong><p>'+escapeText(desc)+'</p></div>'+cmd+'</div>';
+  return '<button class="row '+(isDecision?"question-row":"task-row")+'" data-do="'+(isDecision?"decide-":"inspect-")+i+'">'+
+    '<span class="status-icon '+tone+'">'+icon(symbol)+'</span><span class="rowBody"><strong>'+escapeText(title)+
+    '</strong><span class="caption">'+escapeText(desc)+'</span></span><span class="row-stamp">'+escapeText(stamp)+'</span>'+icon("arrow")+'</button>';
 }
 async function render() {
   const mark=++loadId;
@@ -173,8 +187,8 @@ async function render() {
   const decisions=page==="decisions";
   if(!filter) filter=decisions?"open":"active";
   const tabs=decisions?{open:"待决定",deferred:"已延期",decided:"已回答"}:{active:"当前",deferred:"已延期",archived:"已归档"};
-  const heading=decisions?"项目决定":"我的工作";
-  const sub=decisions?"查看需要你选择的事项，或回看已经做过的决定。":"进度、验收和下次接手要做的事。";
+  const heading=decisions?"需要你决定":projectData().name;
+  const sub=decisions?"项目里的问题和答复，会同步到交接文件。":"";
   main.innerHTML=intro(heading,sub,decisions?"":button("记录任务","record","primary","plus"))+
     '<div class="toolbar">'+segment(tabs,filter)+(decisions?"":'<input type="search" placeholder="搜索任务标题" aria-label="搜索任务标题">')+'</div>'+
     '<div id="items" class="loading">正在读取…</div>';
@@ -186,7 +200,7 @@ async function render() {
     const box=$("#items");
     box.className="";
     const none=decisions?(filter==="open"?"没有待决定的事项":"没有这类项目记录"):(query?"没有匹配的标题":filter==="active"?"还没有进行中的任务":"没有这类任务");
-    const tip=decisions?"项目交接文件中的决定会显示在这里。":query?"可以缩短关键词，或检查选中的项目。":"可以在原来的工具里记录工作。这里不会自动运行任务。";
+    const tip=decisions?"新问题会出现在这里。":query?"可以缩短关键词，或检查选中的项目。":"在这里或已连接的工具中记录任务，随时回来继续。";
     box.innerHTML=(rows.length?'<div class="list">'+rows.map(rowMarkup).join("")+'</div>':empty(decisions?"check":"work",none,tip))+
       ((!decisions&&(offset||response.more))?group((offset?button("上一页","prev"):"")+(response.more?button("下一页","next"):"")):"");
   } catch (error) {
@@ -197,7 +211,10 @@ async function refresh() {
   const value=await api("summary");
   model=value;
   if(!projectData()) project=null;
-  if(!page) page=(model.projects.length&&model.hosts.some(configured))?"work":"tools";
+  if(!page) {
+    page=(model.projects.length&&model.hosts.some(configured))?"work":"tools";
+    if(page==="work" && model.projects.length===1)project=model.projects[0].id;
+  }
   await render();
 }
 function confirmBox(title, explanation, lines, label, request) {
@@ -263,6 +280,8 @@ function recordTask() {
 async function doAction(cmd) {
   const [key,arg]=cmd.split("-");
   if(key==="page"||key==="project") {
+    $("#toast").hidden=true;
+    $("#workspace").scrollTop=0;
     toggleMenu(false);
     if(key==="project"){
       project=model.projects[Number(arg)].id;
@@ -273,8 +292,8 @@ async function doAction(cmd) {
     main.focus({preventScroll:true});
     return;
   }
-  if(key==="filter") {filter=arg;offset=0;return render()}
-  if(key==="prev"||key==="next") {offset=Math.max(0,offset+(key==="prev"?-24:24));await render();window.scrollTo(0,0);return}
+  if(key==="filter") {$("#toast").hidden=true;filter=arg;offset=0;return render()}
+  if(key==="prev"||key==="next") {offset=Math.max(0,offset+(key==="prev"?-24:24));await render();$("#workspace").scrollTop=0;return}
   switch(key) {
     case "add":
       toggleMenu(false);
@@ -373,7 +392,7 @@ async function doAction(cmd) {
       break;
     }
     case "close": dialog.close();break;
-    case "theme": theme(document.documentElement.dataset.mode==="dark"?"light":"dark");break;
+    case "theme": $("#toast").hidden=true;theme(document.documentElement.dataset.mode==="dark"?"light":"dark");break;
     case "refresh": await refresh();toast("已刷新");break;
     case "menu": toggleMenu(true);break;
     case "scrim": toggleMenu(false);break;

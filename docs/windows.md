@@ -14,9 +14,15 @@ if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne
     (Get-Content -LiteralPath "$file.sha256" -Raw).Split(' ')[0]) { throw '校验失败' }
 ```
 
-## 先连接一个工具
+## 打开工作台
 
-从开始菜单打开 Sodus。在窗口中运行以下命令。示例用 Codex，使用 DSH 时把 `codex` 换成 `dsh`。
+开始菜单中的 **Sodus** 打开本机工作台，**Sodus CLI** 打开命令行。已安装命令行的用户也可以运行 `sodus setup --open`。Windows 优先使用系统已有的 Edge 或 Chrome 独立窗口，其他环境可以在默认浏览器中打开。页面资源都来自本机，不需要注册 Sodus 账号。关闭窗口后，窗口服务会在停止收到心跳约两分半后退出。已启动的任务后台独立运行。
+
+选择「连接工具」，核对预览并确认。连接后可以检查设置，也可以撤销最近一次更改。选择「添加项目」后先核对文件夹，已连接的工具将能查询该项目的记录。打开「我的工作」记录待办，在「待决定」查看、延期或回答交接文件中的问题。仅保存待办不会发起模型调用。
+
+## 在命令行中连接工具
+
+从开始菜单打开 Sodus CLI，在窗口中运行以下命令。示例用 Codex，使用 DSH 时把 `codex` 换成 `dsh`。
 
 ```powershell
 sodus setup --host codex

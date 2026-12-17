@@ -32,6 +32,7 @@ _STATIC = {
     "/logo.svg": (_BRAND/"sodus-mark.svg", "image/svg+xml"),
     "/dark.svg": (_BRAND/"sodus-mark-reverse.svg", "image/svg+xml"),
     "/favicon.ico": (_BRAND/"sodus-favicon.ico", "image/x-icon"),
+    **{f"/icons/{key}.svg": (_WEB/"icons"/f"{key}.svg","image/svg+xml") for key in onboarding.LABELS},
 }
 
 
