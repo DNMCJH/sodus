@@ -1,4 +1,4 @@
-"""Operator-only, on-demand local window. No Sodus bearer token or general HTTP proxy in the page."""
+"""Operator-only workbench. The browser never receives the daemon credential."""
 from __future__ import annotations
 
 import hashlib

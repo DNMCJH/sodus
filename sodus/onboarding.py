@@ -213,7 +213,7 @@ def run(args):
     if args.open:
         if any([args.json,args.check,args.apply,args.workspace,args.billing,args.included,args.background]):
             raise ValueError("--open does not accept configuration changes")
-        from .desk import launch
+        from .workbench import launch
         return launch()
     if args.check:
         if not args.host or any([args.apply,args.billing,args.workspace,args.included,args.background]):

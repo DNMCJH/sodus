@@ -5,7 +5,7 @@ import threading
 
 import pytest
 
-from sodus import config, desk
+from sodus import config, workbench as desk
 
 
 def test_window_keeps_assets_local_and_rejects_untrusted_actions(tmp_path,monkeypatch):
