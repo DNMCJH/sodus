@@ -41,7 +41,9 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 import re
+import socket
 import threading
 import time
 
@@ -440,6 +442,12 @@ def retry_plan(
     task = task if task is not None else _task(run)
     if not task:
         return stop("task-gone", "任务记录已经不在库里，旧 run 只能当历史看。")
+    if task.get("status") not in ("open", "failed"):
+        return stop("managed-step", "任务已关闭或正在等待其他处理，旧失败不会再次派工。")
+    if task.get("revision", 0) != run.get("task_revision", 0):
+        return stop("missing-context", "原任务要求已更新，请按最新修订重新安排。")
+    if run.get("owner_host") and run["owner_host"] != socket.gethostname():
+        return stop("missing-context", "原执行来自其他主机，不能在本机自动恢复。")
 
     # Cheap bookkeeping first: a failure the chain has moved past must not pay
     # for signature or budget queries.
@@ -452,10 +460,14 @@ def retry_plan(
     if _has_retry_child(run):
         return stop(
             "already-retried",
-            "这条失败已经派出过一条重试，系统不会为同一次失败开两张单。",
+            "此失败已有重试或待核对的派工记录，系统不会重复执行。",
         )
     if _task_has_live_run(run):
         return stop("task-running", "这个任务已经有新的一条在跑，等它结束再看。")
+    with db.connect() as conn:
+        latest = _latest_work(conn, run["task_id"])
+    if not latest or latest["id"] != run["id"]:
+        return stop("already-retried", "同一任务已有更新的执行，旧失败不再重试。")
     ended = _ended(run)
     if not ended:
         return stop("no-end-time", "这条 run 没有结束时间，无法判断它是不是刚失败。")
@@ -464,6 +476,10 @@ def retry_plan(
             "too-old",
             f"失败已经超过 {MAX_AGE / 3600:.0f} 小时，算历史记录，不在自动恢复窗口内。",
         )
+    if not _same_target(run):
+        return stop("missing-context", "原会话、目录或执行通道已变化，无法确认原目标。")
+    if not _retry_allowed(run["provider"]):
+        return stop("managed-step", "当前权限不允许后台重试，请按最新授权重新派工。")
 
     plan["progress"] = progress(run)
     plan["signature"] = sig = signature(run)
@@ -693,13 +709,13 @@ def _has_retry_child(run: dict) -> bool:
     rid = str(run.get("id") or "")
     if not rid:
         return False
-    conn = db.connect()
-    try:
+    with db.connect() as conn:
         row = conn.execute(
-            "SELECT 1 FROM run WHERE parent_run_id=? LIMIT 1", (rid,)
+            "SELECT 1 FROM run WHERE parent_run_id=? AND workspace_id=?"
+            " UNION ALL SELECT 1 FROM operation_request WHERE workspace_id=?"
+            " AND action='run' AND request_id=? LIMIT 1",
+            (rid, config.workspace_id(), config.workspace_id(), f"auto-retry:{rid}"),
         ).fetchone()
-    finally:
-        conn.close()
     return row is not None
 
 
@@ -707,15 +723,70 @@ def _task_has_live_run(run: dict) -> bool:
     tid = str(run.get("task_id") or "")
     if not tid:
         return False
-    conn = db.connect()
-    try:
+    with db.connect() as conn:
         row = conn.execute(
-            "SELECT 1 FROM run WHERE task_id=? AND status IN ('queued','running') LIMIT 1",
-            (tid,),
+            "SELECT 1 FROM run WHERE task_id=? AND workspace_id=?"
+            " AND status IN ('queued','running','stalled') LIMIT 1",
+            (tid, config.workspace_id()),
         ).fetchone()
-    finally:
-        conn.close()
     return row is not None
+
+
+def _latest_work(conn, task_id: str, exclude: str = ""):
+    """A separate manual run need not point to the earlier failed attempt."""
+    return conn.execute(
+        "SELECT r.id,r.status,r.task_revision,t.status AS task_status FROM run r"
+        " JOIN task t ON t.id=r.task_id AND t.workspace_id=r.workspace_id"
+        " WHERE r.workspace_id=? AND r.task_id=? AND r.id<>?"
+        " AND COALESCE(NULLIF(r.kind,''),'work')='work' ORDER BY r.rowid DESC LIMIT 1",
+        (config.workspace_id(), task_id, exclude),
+    ).fetchone()
+
+
+def guard_retry_claim(conn, row):
+    """Repeat the stale-work check inside the transaction inserting a retry."""
+    parent_id = row["parent_run_id"]
+    claim = conn.execute(
+        "SELECT 1 FROM operation_request WHERE workspace_id=? AND action='run'"
+        " AND request_id=? AND target_id=?",
+        (row["workspace_id"], f"auto-retry:{parent_id}", row["id"]),
+    ).fetchone()
+    if not claim:
+        return  # Manual continuations can intentionally supersede a revision.
+    parent = _latest_work(conn, row["task_id"], exclude=row["id"])
+    if (not parent or parent["id"] != parent_id or parent["status"] != "failed"
+            or parent["task_status"] not in ("open", "failed")
+            or parent["task_revision"] != row["task_revision"]):
+        raise db.RequestConflict("retry task changed")
+
+
+def _retry_allowed(provider: str) -> bool:
+    from . import automation
+    return automation.settings() is None and routes.background_allowed(provider)
+
+
+def _same_target(run: dict) -> bool:
+    """Never forward a failed run's session or prompt to a replacement endpoint."""
+    from . import agents, dispatch, providers
+
+    route = routes.resolve(run.get("route") or run["agent"])
+    if not route or route.agent != run["agent"] or run.get("provider") not in route.providers:
+        return False
+    try:
+        ref = json.loads(run.get("session_ref_json") or "{}")
+        folder = Path(run["cwd"])
+        if not folder.is_dir() or folder.resolve() != folder:
+            return False
+        if not isinstance(ref, dict) or ref.get("continuation") == "unconfirmed":
+            return False
+        if ref.get("identity"):
+            spec, endpoint = agents.get(route.agent), providers.get(run["provider"])
+            if not spec or not endpoint:
+                return False
+            return dispatch.session_identity(spec, endpoint, run.get("profile"), folder) == ref["identity"]
+        return True
+    except (OSError, TypeError, ValueError, RuntimeError):
+        return False
 
 
 def _over_budget(run: dict, task: dict | None = None) -> bool:
@@ -744,13 +815,11 @@ def _over_budget(run: dict, task: dict | None = None) -> bool:
         return True
     max_runs = shape.get("max_runs")
     if isinstance(max_runs, (int, float)) and max_runs > 0:
-        conn = db.connect()
-        try:
+        with db.connect() as conn:
             row = conn.execute(
-                "SELECT COUNT(*) AS n FROM run WHERE task_id=?", (tid,)
+                "SELECT COUNT(*) AS n FROM run WHERE task_id=? AND workspace_id=?",
+                (tid, config.workspace_id()),
             ).fetchone()
-        finally:
-            conn.close()
         if row and int(row["n"]) >= int(max_runs):
             return True
     max_cost = shape.get("max_cost")
@@ -808,28 +877,34 @@ def _note(run: dict, plan: dict, attempt: int, limit: int) -> str:
     )
 
 
-def _start_retry(run: dict, plan: dict, attempt: int, limit: int) -> dict:
+def _start_retry(run: dict, plan: dict, attempt: int, limit: int) -> dict | None:
     """Create the child run and hand it to the normal runner.
 
-    The endpoint that actually served the failed attempt is pinned when the
-    route still contains it: a resumed session lives in that endpoint's config
-    home, so falling back to the primary would look up a session that is not
-    there. A changed route falls back to its own defaults rather than guessing.
+    A resumed session lives in the original endpoint's config home. Its target
+    must still be the same when dispatch starts, even after a successful preview.
     """
     from . import runner  # local import: runner imports this module's siblings
 
     route_name = str(run.get("route") or run.get("agent") or "")
     route = routes.resolve_for_run(route_name)
     provider = str(run.get("provider") or "")
-    pin = provider if provider in route.providers else ""
-    from . import automation
-    if automation.settings() is not None or not all(
-        routes.background_allowed(name) for name in ((pin,) if pin else route.providers)
-    ):
+    if provider not in route.providers or not _same_target(run):
+        raise ValueError("retry target changed")
+    if not _retry_allowed(provider):
         raise ValueError("background retry denied; create a fresh authorized dispatch")
-    model = str(run.get("model") or "") if pin else ""
+    model = str(run.get("model") or "")
     session = _session_id(run) if plan.get("mode") == "resume" else ""
+    # Two recovery loops can both have passed retry_plan before either launches.
+    # Reserve the child before crossing the process boundary, as for HTTP runs.
+    with db.connect() as conn:
+        rid, first = db.claim_request(conn, "run", {
+            "request_id": f"auto-retry:{run['id']}",
+            "task_id": run["task_id"], "parent_run_id": run["id"],
+        })
+        if not first:
+            return None
     return runner.RUNNER.start(
+        reserved_id=rid,
         task_id=str(run["task_id"]),
         route_name=route.name,
         cwd=str(run.get("cwd") or ""),
@@ -840,7 +915,7 @@ def _start_retry(run: dict, plan: dict, attempt: int, limit: int) -> dict:
         session_id=session,
         session_mode="resume" if session else "fresh",
         profile=str(run.get("profile") or ""),
-        provider=pin,
+        provider=provider,
     )
 
 
@@ -908,6 +983,13 @@ def auto_retry(
                     "error": f"{type(exc).__name__}: {exc}",
                 }
             )
+            continue
+        if child is None:
+            out["skipped"].append(dict(
+                run_id=run["id"], task_id=tid, task_title=title,
+                reason="already-retried", why="已有其他恢复进程取得派工记录。",
+                **{"class": classify(run)}, cause=cause(run), estimate=plan["estimate"],
+            ))
             continue
         try:
             db.append_event(
@@ -1076,13 +1158,11 @@ def _facts(task_ids: list[str]) -> dict[str, dict]:
     if not ids:
         return {}
     marks = ",".join("?" * len(ids))
-    conn = db.connect()
-    try:
+    with db.connect() as conn:
         rows = conn.execute(
-            f"SELECT id, title, goal FROM task WHERE id IN ({marks})", tuple(ids)
+            f"SELECT id, title, goal FROM task WHERE workspace_id=? AND id IN ({marks})",
+            (config.workspace_id(), *ids),
         ).fetchall()
-    finally:
-        conn.close()
     out: dict[str, dict] = {}
     for row in rows:
         title = str(row["title"] or "").strip() or _first_line(row["goal"])

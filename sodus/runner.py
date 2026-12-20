@@ -591,7 +591,7 @@ class Runner:
         if task["revision"] != run["task_revision"]:
             raise ValueError("task_revision_changed")
         cwd = Path(run["cwd"])
-        if not cwd.is_dir() or cwd.resolve() != cwd:
+        if not cwd.is_dir() or cwd.resolve() != cwd or not scheduler.matches_directory(cwd, ticket):
             raise ValueError("working directory changed")
         route = routes.resolve_for_run(run["route"])
         provider = run["provider"]

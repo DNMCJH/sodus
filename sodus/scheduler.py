@@ -8,6 +8,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import json
 import os
+from pathlib import Path
 import socket
 import time
 
@@ -93,8 +94,28 @@ def _release_finished(conn):
         (db.now(), ws))
 
 
+def _directory_id(cwd):
+    stat = Path(cwd).stat()
+    if not stat.st_ino:
+        raise ValueError("cannot verify queued directory identity")
+    return [stat.st_dev, stat.st_ino]
+
+
+def matches_directory(cwd, ticket):
+    """A queued path may have been reused for another directory since submission."""
+    try:
+        return ticket.get("directory_id") == _directory_id(cwd)
+    except (OSError, ValueError):
+        return False
+
+
 def register(conn, rid, data):
     """Called in the transaction that creates the execution and optional lock."""
+    row = conn.execute("SELECT id,workspace_id,task_id,parent_run_id,task_revision,cwd FROM run"
+                       " WHERE id=? AND workspace_id=?", (rid,config.workspace_id())).fetchone()
+    if row["parent_run_id"]:
+        from . import recover
+        recover.guard_retry_claim(conn, row)
     ticket = data.get("ticket")
     waiting = ticket is not None
     vendor, provider = data["harness"], data["provider"]
@@ -105,10 +126,11 @@ def register(conn, rid, data):
         if reason:
             raise Full(f"capacity exhausted: {reason}; submit with queue=true to wait")
     now = db.now()
-    if waiting and "submitted_clock" in ticket:
-        # A monotonic clock cannot be carried across boots. Only persist elapsed work.
-        ticket = dict(ticket)
-        ticket["intake_s"] = time.monotonic() - ticket.pop("submitted_clock")
+    if waiting:
+        ticket = dict(ticket, directory_id=_directory_id(row["cwd"]))
+        if "submitted_clock" in ticket:
+            # A monotonic clock cannot be carried across boots. Only persist elapsed work.
+            ticket["intake_s"] = time.monotonic() - ticket.pop("submitted_clock")
     conn.execute("INSERT INTO run_schedule(run_id,workspace_id,harness,provider,phase,"
                  "queued_at,admitted_at,ticket_json) VALUES (?,?,?,?,?,?,?,?)",
                  (rid,config.workspace_id(),vendor,provider,"preparing" if waiting else "active",
@@ -181,9 +203,16 @@ def claim():
             conn.execute("UPDATE run_schedule SET phase='active',admitted_at=? WHERE run_id=?",(now,rid))
             conn.execute("UPDATE run SET owner_pid=?,owner_host=?,started_at=? WHERE id=?",
                          (os.getpid(),socket.gethostname(),now,rid))
-            ticket = json.loads(row["ticket_json"])
-            if "intake_s" in ticket:
-                ticket["submitted_clock"] = time.monotonic() - ticket["intake_s"] - (now - row["queued_at"])
+            # An unreadable ticket must fail individually in _launch_waiter.
+            # Rolling this transaction back would put it first in line forever.
+            try:
+                ticket = json.loads(row["ticket_json"])
+                if not isinstance(ticket, dict):
+                    ticket = {}
+                if "intake_s" in ticket:
+                    ticket["submitted_clock"] = time.monotonic() - ticket["intake_s"] - (now - row["queued_at"])
+            except (TypeError, ValueError, OverflowError, RecursionError):
+                ticket = {}
             return rid, ticket
     return None
 
@@ -192,8 +221,9 @@ def use_provider(rid, provider):
     """Recheck an actual fallback against the destination's capacity."""
     with db.connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        row = conn.execute("SELECT harness,provider FROM run_schedule WHERE run_id=? AND phase='active'",
-                           (rid,)).fetchone()
+        row = conn.execute("SELECT harness,provider FROM run_schedule WHERE run_id=?"
+                           " AND workspace_id=? AND phase='active'",
+                           (rid,config.workspace_id())).fetchone()
         if not row or row["provider"] == provider:
             return
         reason = _blocker(conn,rid,row["harness"],provider,limits())
@@ -251,14 +281,16 @@ def lease_active(rid):
 
 def child(rid, pid):
     with db.connect() as conn:
-        conn.execute("UPDATE run_schedule SET worker_pid=? WHERE run_id=? AND phase='active'",(pid,rid))
+        conn.execute("UPDATE run_schedule SET worker_pid=? WHERE run_id=? AND workspace_id=? AND phase='active'",
+                     (pid,rid,config.workspace_id()))
 
 
 def release(rid):
     # Release before dependent reviews need a slot, including a global limit of one.
     with db.connect() as conn:
         conn.execute("UPDATE run_schedule SET phase='released',released_at=?,worker_pid=NULL"
-                     " WHERE run_id=? AND phase IN ('active','preparing')",(db.now(),rid))
+                     " WHERE run_id=? AND workspace_id=? AND phase IN ('active','preparing')",
+                     (db.now(),rid,config.workspace_id()))
 
 
 def cancel(rid):
