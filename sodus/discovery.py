@@ -72,9 +72,12 @@ def _sources():
     return out
 
 
-def _identity(source):
-    key = (providers._probe_url(source), source.key_secret, source.protocol) if isinstance(
-        source, providers.Provider) else str(source)
+def _identity(source, secrets=None):
+    if isinstance(source, providers.Provider):
+        key = (providers._probe_url(source), source.key_secret, source.protocol,
+               providers.credential_stamp(source, secrets))
+    else:
+        key = str(source)
     return hashlib.sha256(json.dumps(key).encode()).hexdigest()[:24]
 
 
@@ -185,9 +188,18 @@ def _cached(sources):
     except (OSError, ValueError, RecursionError):
         return {}
     rows = {}
+    secrets = None
     for name, source in sources.items():
         row = data.get(name)
-        if (isinstance(row, dict) and row.get("identity") == _identity(source)
+        if not isinstance(row, dict):
+            continue
+        try:
+            if isinstance(source, providers.Provider) and source.key_secret and secrets is None:
+                secrets = config.load_secrets()
+            identity = _identity(source, secrets)
+        except (OSError, TypeError, ValueError):
+            continue
+        if (row.get("identity") == identity
                 and row.get("kind") in ("configuration", "host_cache", "endpoint", "catalog")
                 and isinstance(row.get("models"), dict)
                 and all(_id(k) for k in row["models"])
@@ -220,10 +232,20 @@ def refresh(*, force=False):
             if (remote and old and not force
                     and 0 <= now-old["checked"] < (3600 if old.get("error") else DAY)):
                 continue
+            # Use the credential sent with this request even if the operator
+            # changes accounts before the response arrives.
+            try:
+                secrets = config.load_secrets() if remote and source.key_secret else {}
+                if remote and providers.secret_value(source, secrets):
+                    config.token()  # Bootstrap only on an opted-in refresh, never on view.
+                identity = _identity(source, secrets)
+            except (OSError, TypeError, ValueError):
+                continue
+            if old.get("identity") != identity:
+                old = {}
             previous = old.get("models", {})
             try:
                 if remote:
-                    secrets = config.load_secrets()
                     if providers.missing(source, secrets):
                         raise PermissionError("missing credential")
                     key = providers.secret_value(source, secrets)
@@ -243,7 +265,7 @@ def refresh(*, force=False):
             except (OSError, ValueError, TypeError, RecursionError, yaml.YAMLError, OverflowError) as exc:
                 error = f"HTTP {exc.code}" if isinstance(exc, urllib.error.HTTPError) else type(exc).__name__
                 row = dict(old, updated=old.get("updated", 0), models=previous, error=error)
-            saved[name] = dict(row, checked=now, identity=_identity(source), kind=kind)
+            saved[name] = dict(row, checked=now, identity=identity, kind=kind)
             changed = True
         if changed:
             raw = json.dumps(saved, ensure_ascii=False, sort_keys=True)

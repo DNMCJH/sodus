@@ -19,6 +19,7 @@ speaks the same protocol as the agent it drives.
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import tomllib
@@ -353,6 +354,26 @@ def secret_value(provider: Provider, secrets: dict[str, str]) -> str:
     if not provider.key_secret:
         return ""
     return secrets.get(provider.key_secret) or ""
+
+
+def credential_stamp(provider, secrets=None):
+    """Bind to one managed credential, not to the whole secrets file.
+
+    Do not create a daemon token during an offline preview. Once a service
+    is available, offline approvals must be refreshed before use.
+    """
+    if not provider.key_secret:
+        return None
+    value = secret_value(provider, config.load_secrets() if secrets is None else secrets)
+    if not value:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("invalid provider credential")
+    try:
+        local = (config.HOME / "token").read_bytes().strip()
+    except FileNotFoundError:
+        return "offline"
+    return hmac.digest(local, b"sodus:account:v1\0" + value.encode(), "sha256").hex()
 
 
 # ---- materialisation ---------------------------------------------------

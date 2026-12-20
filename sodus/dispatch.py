@@ -2,10 +2,10 @@
 from __future__ import annotations
 
 import hashlib
-import hmac
 import json
 
 from . import agents, budget, capabilities, config, profiles, providers, routes, scheduler
+from .providers import credential_stamp
 
 
 def _names(value, field):
@@ -47,24 +47,6 @@ def _profile_files(spec) -> list:
         except OSError as exc:
             raise ValueError("cannot inspect harness configuration") from exc
     return result
-
-
-def credential_stamp(provider, secrets=None):
-    """Bind to one managed credential, not to the whole secrets file.
-
-    Do not create a daemon token during an offline preview. Once a service
-    is available, offline approvals must be refreshed before use.
-    """
-    if not provider.key_secret:
-        return None
-    value = providers.secret_value(provider, config.load_secrets() if secrets is None else secrets)
-    if not value:
-        return None
-    try:
-        local = (config.HOME / "token").read_bytes().strip()
-    except FileNotFoundError:
-        return "offline"
-    return hmac.digest(local, b"sodus:account:v1\0" + value.encode(), "sha256").hex()
 
 
 def session_identity(spec, provider, profile, directory, *, secrets=None):

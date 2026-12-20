@@ -90,6 +90,78 @@ def test_explicit_endpoint_only_keeps_previous_on_403_and_no_switch(home, monkey
     assert calls==["test","test"]
 
 
+def test_same_endpoint_and_slot_do_not_transfer_models_to_another_account(home, monkeypatch):
+    from sodus import discovery
+    providers.upsert(providers.Provider("relay", "openai", "https://models.invalid/v1", "ACCOUNT"))
+    config.config_path().write_text(json.dumps({"model_discovery": {"providers": ["relay"]}}))
+    secrets = {"ACCOUNT": "first-credential"}
+    monkeypatch.setattr(config, "load_secrets", lambda: secrets.copy())
+    calls = []
+
+    def fetch(p, key):
+        calls.append(key)
+        if key == "second-credential":
+            raise PermissionError("rejected")
+        return [{"id": "first-model" if key == "first-credential" else "other-model"}]
+
+    monkeypatch.setattr(discovery, "fetch", fetch)
+    assert "first-model" in discovery.refresh()["provider:relay"]["models"]
+    secrets["OTHER"] = "unrelated"
+    discovery.refresh()
+    assert calls == ["first-credential"]
+    secrets["ACCOUNT"] = "second-credential"
+    assert "provider:relay" not in discovery.view()
+    failed = discovery.refresh()["provider:relay"]
+    assert failed["error"] and not failed["models"]
+    secrets["ACCOUNT"] = "third-credential"
+    fresh = discovery.refresh()["provider:relay"]
+    assert list(fresh["models"]) == ["other-model"] and not fresh["missing"]
+    assert calls == ["first-credential", "second-credential", "third-credential"]
+    assert all(value not in discovery._path().read_text("utf8") for value in calls)
+    secrets.clear()
+    assert "provider:relay" not in discovery.view()
+    assert discovery.refresh()["provider:relay"]["error"] == "PermissionError"
+    assert len(calls) == 3
+
+
+def test_rotation_during_catalog_request_cannot_relabel_its_response(home, monkeypatch):
+    from sodus import discovery
+    providers.upsert(providers.Provider("relay", "catalog", "https://models.invalid", "ACCOUNT"))
+    config.config_path().write_text(json.dumps({"model_discovery": {"providers": ["relay"]}}))
+    secrets = {"ACCOUNT": "first-credential"}
+    monkeypatch.setattr(config, "load_secrets", lambda: secrets.copy())
+
+    def rotate(p, key):
+        secrets["ACCOUNT"] = "replacement-credential"
+        return [{"id": "previous"}]
+
+    monkeypatch.setattr(discovery, "fetch", rotate)
+    assert "provider:relay" not in discovery.refresh()
+    assert "provider:relay" not in discovery.summary()
+    monkeypatch.setattr(discovery, "fetch", lambda p, k: [{"id": "replacement"}])
+    assert list(discovery.refresh()["provider:relay"]["models"]) == ["replacement"]
+
+
+def test_unreadable_account_does_not_break_local_lookup_or_reuse_a_response(home, monkeypatch):
+    from sodus import discovery
+    providers.upsert(providers.Provider("relay", "catalog", "https://models.invalid", "ACCOUNT"))
+    settings = {"harnesses": ["codex"], "providers": ["relay"]}
+    config.config_path().write_text(json.dumps({"model_discovery": settings}))
+    (home / "codex/models_cache.json").write_text('{"models":[{"slug":"host-model"}]}')
+    monkeypatch.setattr(config, "load_secrets", lambda: {"ACCOUNT": "previous-credential"})
+    monkeypatch.setattr(discovery, "fetch", lambda p, k: [{"id": "previous-model"}])
+    assert "previous-model" in discovery.refresh()["provider:relay"]["models"]
+
+    def unreadable():
+        raise PermissionError("credentials unavailable")
+
+    monkeypatch.setattr(config, "load_secrets", unreadable)
+    monkeypatch.setattr(discovery, "fetch", lambda *a: pytest.fail("unexpected request"))
+    assert list(discovery.view()) == ["codex"]
+    assert "host-model" in discovery.refresh()["codex"]["models"]
+    assert "previous-model" not in str(discovery.summary())
+
+
 def test_provider_lists_use_get_and_never_forward_tokens_on_redirect(home):
     import threading
     import urllib.error
