@@ -14,7 +14,9 @@ def task_brief(task: dict) -> str:
     return "\n".join(parts)
 
 
-def decide(task: dict, requested: str, force_review: bool = False, skip_review: bool = False, *, clarify_first: bool = False, preview: bool = False) -> dict:
+def decide(task: dict, requested: str, force_review: bool = False, skip_review: bool = False, *,
+           clarify_first: bool = False, preview: bool = False,
+           machine_check: bool = False, model_override: bool = False) -> dict:
     """Pick the route to run, and remember who picked it.
 
     For ``auto`` the task text goes through coordinator.plan(); the
@@ -58,6 +60,8 @@ def decide(task: dict, requested: str, force_review: bool = False, skip_review: 
             rules_only = preview or (auto and protects_native_default())
             coord_plan = coordinator.plan(task_brief(task), force_review=force_review,
                                           skip_review=skip_review, executor="" if auto else requested,
+                                          **({"machine_check": True} if machine_check else {}),
+                                          **({"model_override": True} if model_override else {}),
                                           **({"rules_only": True} if rules_only else {}))
             decision["assessment"] = coord_plan.assessment
             decision["recommendation"] = {
@@ -65,6 +69,7 @@ def decide(task: dict, requested: str, force_review: bool = False, skip_review: 
                 "rationale": coord_plan.rationale,
                 "confidence": coord_plan.confidence,
                 "effort": coord_plan.effort,
+                "scoring": coord_plan.scoring,
             }
             decision["coordinator_plan"] = coord_plan.to_json()
 
@@ -112,7 +117,8 @@ def decide(task: dict, requested: str, force_review: bool = False, skip_review: 
         decision["error"] = f"{type(exc).__name__}: {exc}"
         if auto and protects_native_default():
             if preview:
-                return dict(route=None, fallback={"reason":"automatic_selection_blocked"})
+                return dict(route=None, assessment=decision["assessment"],
+                            fallback={"reason":"automatic_selection_blocked"})
             raise ValueError("no authorized automatic route") from exc
         if force_review or (decision.get("coordinator_plan") or {}).get("review_kind") == "blocking":
             raise RuntimeError(f"review planning failed: {exc}") from exc

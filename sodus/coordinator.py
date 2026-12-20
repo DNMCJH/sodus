@@ -185,6 +185,8 @@ def plan(
     force_review: bool = False,       # e.g. --verify flag
     skip_review: bool = False,        # e.g. --no-review flag
     rules_only: bool = False,
+    machine_check: bool = False,
+    model_override: bool = False,
 ) -> CoordinatorPlan:
     """Full coordinator plan: executor, reviewer, effort, review policy.
 
@@ -211,6 +213,10 @@ def plan(
         )
 
     assessment = policy.assess(text, context=context, review=not rules_only and not executor and not routes.restricted())
+    if machine_check and assessment.get("verification") == "unknown" and assessment["kind"] in ("ops", "code"):
+        assessment["verification"] = "machine"
+    if model_override:
+        assessment["model_override"] = True
     recommendation = {"route": executor} if executor else policy.recommend(assessment)
 
     difficulty = assessment["difficulty"]

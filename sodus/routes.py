@@ -235,6 +235,14 @@ def background_allowed(provider: str) -> bool:
     return scope in ("background", "unconfirmed")
 
 
+def automatic_candidates() -> dict[str, Route]:
+    """Apply the runner's background rule before scoring, including fallbacks."""
+    table = load()
+    endpoints = {p for r in table.values() for p in r.providers}
+    allowed = {p for p in endpoints if background_allowed(p)}
+    return {name: r for name, r in table.items() if allowed.issuperset(r.providers)}
+
+
 def permitted(provider: str) -> bool:
     policy = config.load_config().get("routing") or {}
     if not isinstance(policy, dict):

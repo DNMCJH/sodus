@@ -14,7 +14,18 @@ import textwrap
 
 import pytest
 
-from sodus import agents, config, db, providers, routes, runner
+from sodus import adapters, agents, config, db, providers, routes, runner
+
+
+def test_opencode_provider_denial_keeps_status_without_echoing_response():
+    line = json.dumps({"type": "error", "error": {
+        "type": "provider.auth", "message": "denied for token sensitive",
+        "status": 403, "response": {"body": "sensitive"},
+    }})
+    [event] = adapters.parse_opencode(line)
+    assert event["type"] == "error"
+    assert "403" in event["message"] and "sensitive" not in event["message"]
+
 
 FAKE = textwrap.dedent(
     """

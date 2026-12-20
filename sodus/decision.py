@@ -180,7 +180,7 @@ def route_task(task: dict, agents: list[str]) -> dict:
     routes added in routes.json (opus/fable/sol/terra/...) are selectable. The
     criteria carry capability, price and requirements, not just a name.
     """
-    table = routes.load()
+    table = routes.automatic_candidates()
     ready = set(agents or [])
     candidates = {
         name: route for name, route in table.items()

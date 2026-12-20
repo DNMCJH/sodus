@@ -353,6 +353,10 @@ def parse_opencode(line: str) -> list[dict]:
         return [{"type": "thinking", "text": text}] if text else []
     if t == "error":
         error = obj.get("error") if isinstance(obj.get("error"), dict) else {}
+        if error.get("type") == "provider.auth" and error.get("status") in (401, 403):
+            # OpenCode 2 may include credentials in the upstream error body.
+            status = error["status"]
+            return [{"type": "error", "message": f"OpenCode HTTP {status}: 服务商拒绝访问，请检查密钥与模型分组权限"}]
         data = error.get("data") if isinstance(error.get("data"), dict) else {}
         message = data.get("message") or error.get("name") or "opencode error"
         return [{"type": "error", "message": str(message)}]

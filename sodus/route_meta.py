@@ -335,6 +335,21 @@ def active_promotion(name: str, route=None, today: date | None = None) -> dict |
 
 def meta_for(name: str, route=None) -> RouteMeta:
     """Exact known metadata, alias metadata, or an inferred profile."""
+    model = str(getattr(route, "model", "") or "")
+    if model.rsplit("/", 1)[-1].lower() == "gemini-helium":
+        # Capabilities on the text route are narrower than Google's native API.
+        return _meta(
+            name, "Gemini Helium · 代码与文档",
+            ("局部修复", "终端操作", "长文档分析", "可独立验收的并行任务"),
+            ("低推理档更易猜测", "事实结论需核对原文或测试"),
+            {"code": 0.9, "analysis": 0.8, "ops": 0.85, "retrieval": 0.8, "writing": 0.8},
+            1, 4, "原生 1M，实际取决于接入通道", True, False, None,
+            "官方每百万输入/输出 token 为 $1.50/$7.50，中转按实际账单",
+            "适合范围清晰、有测试或原始资料的任务",
+            ("须确认通道支持 gemini-helium 和工具调用",),
+            ("附复现步骤和验收命令，引用资料时标出出处",),
+            source="model specification and public benchmarks, 2026-12-18",
+        )
     if name in _BUILTIN:
         return _BUILTIN[name]
     if name in _ALIAS:
@@ -351,7 +366,6 @@ def meta_for(name: str, route=None) -> RouteMeta:
             requirements=base.requirements + (f"effort: {m.group(2)}",),
         )
     agent = str(getattr(route, "agent", "") or "")
-    model = str(getattr(route, "model", "") or "")
     low = model.lower()
     for needle, key in (("fable", "fable"), ("opus", "opus"), ("sol", "sol"),
                         ("terra", "terra"), ("sonnet", "sonnet"),

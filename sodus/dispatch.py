@@ -103,6 +103,13 @@ def compare(request):
     result["comparison"] = dict(explicit=explain(first), auto=explain(auto["route"]),
                                 auto_basis="rules_only", candidates=result["selected"],
                                 fallback=(auto.get("fallback") or {}).get("reason"))
+    scoring = (auto.get("recommendation") or {}).get("scoring") or {}
+    result["comparison"]["verification"] = (auto.get("assessment") or {}).get("verification", "unknown")
+    if scoring:
+        selected = next((row for row in scoring["candidates"] if row["route"] == auto["route"]), {})
+        result["comparison"]["verification"] = scoring["verification"]
+        result["comparison"]["knowledge"] = selected.get("knowledge")
+        result["comparison"]["knowledge_delta"] = selected.get("knowledge_delta", 0.0)
     return result
 
 

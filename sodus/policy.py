@@ -33,7 +33,7 @@ import statistics
 import time
 from pathlib import Path
 
-from . import config, db, decision, ledger, route_meta, routes
+from . import config, db, decision, factuality, ledger, route_meta, routes
 
 SCHEMA_VERSION = 2
 
@@ -55,7 +55,7 @@ def present_routes() -> list[str]:
     The tuple above stays as the built-in compatibility set; allocation must
     not be limited to it, or a route the operator added can never be chosen.
     """
-    table = routes.load()
+    table = routes.automatic_candidates()
     names = [
         name for name, route in table.items()
         if not routes.problems(route)
@@ -63,7 +63,7 @@ def present_routes() -> list[str]:
     ]
     return names or [
         name for name, route in table.items() if not routes.problems(route)
-    ] or list(ROUTE_NAMES)
+    ]
 
 
 def _caps(route: str) -> dict:
@@ -451,6 +451,7 @@ def assess(task_text: str, context: str = "", review: bool = True) -> dict:
 
     rules = _rules(text, context)
     result: dict = {
+        "verification": "sources" if factuality.needs_sources(text) or rules["kind"] == "retrieval" else "unknown",
         "difficulty": rules["difficulty"],
         "kind": rules["kind"],
         "needs": list(rules["needs"]),
@@ -872,7 +873,7 @@ def _run_history(route: str, limit: int = HISTORY_WINDOW) -> dict:
             rows = [
                 dict(row)
                 for row in conn.execute(
-                    "SELECT id, status, started_at, ended_at, usage_json FROM run"
+                    "SELECT id, status, started_at, ended_at, usage_json, model FROM run"
                     " WHERE workspace_id=? AND status IN ('completed','failed')"
                     " AND COALESCE(NULLIF(kind, ''), 'work')='work'"
                     " AND (route=? OR ((route IS NULL OR route='') AND agent=?))"
@@ -880,6 +881,9 @@ def _run_history(route: str, limit: int = HISTORY_WINDOW) -> dict:
                     (config.workspace_id(), route, route, window),
                 ).fetchall()
             ]
+        current = routes.resolve(route)
+        if current and current.model:
+            rows = [r for r in rows if r["model"] == current.model]
         marks = db.verify_states([row["id"] for row in rows]) if rows else {}
     except Exception as exc:  # noqa: BLE001 - evidence must never break dispatch
         out["note"] = f"本地历史读取失败，按无数据处理：{type(exc).__name__}: {exc}"
@@ -1290,6 +1294,8 @@ def _score_candidates(
                 "prompt_hints": list(meta.prompt_hints),
                 "score": cap,
                 "capability_fit": cap,
+                "knowledge": measure.get("knowledge"),
+                "knowledge_delta": measure.get("knowledge_delta", 0.0),
                 "measured_solve_bonus": 0.0,
                 "cost_penalty": 0.0,
                 "time_penalty": 0.0,
@@ -1372,7 +1378,7 @@ def _score_candidates(
             bonus = solve_weight * float(rate) * discount
         row["measured_solve_bonus"] = round(bonus, 3)
         row["score"] = round(
-            row["capability_fit"] + bonus - row["cost_penalty"] - row["time_penalty"], 3
+            row["capability_fit"] + bonus + row["knowledge_delta"] - row["cost_penalty"] - row["time_penalty"], 3
         )
 
     rows.sort(
@@ -1495,6 +1501,8 @@ def _score_candidates(
 def _compare(winner: dict, rival: dict) -> str:
     """One sentence comparing the winner with the next-best route."""
     clauses: list[str] = []
+    if winner.get("knowledge_delta") != rival.get("knowledge_delta"):
+        clauses.append(f"事实评测调整 {winner['knowledge_delta']:+.3f} vs {rival['knowledge_delta']:+.3f}")
     if abs(winner["capability_fit"] - rival["capability_fit"]) >= 0.05:
         clauses.append(
             f"能力声明 {winner['capability_fit']:.2f} vs {rival['capability_fit']:.2f}"
@@ -1608,7 +1616,7 @@ def _choose(
     scoring = {
         "version": 1,
         "formula": (
-            "score = capability_fit + measured_solve_bonus - cost_penalty - time_penalty"
+            "score = capability_fit + measured_solve_bonus + knowledge_delta - cost_penalty - time_penalty"
         ),
         "weights": {
             "solve_by_difficulty": dict(_SOLVE_WEIGHT),
@@ -1721,13 +1729,23 @@ def recommend(assessment: dict) -> dict:
     # One query per route, not one per mention: `unmeasured` alone would ask
     # for every route and then the alternatives would ask again.
     measures, table = _live_measures(need, present)
+    verification = assessment.get("verification", "unknown")
+    # A passing project test says nothing about a citation's factual correctness.
+    if verification == "sources":
+        for measure in measures.values():
+            if measure.get("measured_by") == "history":
+                measure.update(solve_rate=None, solved=None, attempts=None,
+                               note="历史项目测试未验证事实准确率")
+    if not assessment.get("model_override"):
+        factuality.adjust(measures, verification, lambda name: _recommended_effort(name, difficulty))
     primary, fit, scoring = _choose(difficulty, kind, measures)
+    scoring["verification"] = verification
     if primary not in present:
         primary = present[0]
 
     evidence = table[primary]
     profile = route_meta.public(primary, routes.resolve(primary))
-    effort = _recommended_effort(primary, difficulty)
+    effort = getattr(routes.resolve(primary), "effort", None) or _recommended_effort(primary, difficulty)
     need_text = ", ".join(needs) if needs else "无特殊能力"
     rationale = (
         f"难度 {difficulty}/5，类型 {kind}，需要 {need_text}。{fit}。"
@@ -1740,6 +1758,17 @@ def recommend(assessment: dict) -> dict:
         rationale += " 这条路由在本仓库没有实测数据，属于弱证据推荐，值得先测。"
 
     scored = {row["route"]: row for row in scoring.get("candidates") or []}
+    if verification == "sources":
+        item = scored[primary]
+        k = item["knowledge"]
+        if k:
+            source = "本地事实评测" if k["source"] == "local" else "AA-Omniscience"
+            rationale += (f" {source}准确率 {k['accuracy']:.1%}，条件幻觉率 {k['hallucination']:.1%}，"
+                          f"评分调整 {item['knowledge_delta']:+.3f}。")
+        else:
+            rationale += " 缺少同型号、同推理档的有效评测，事实结论需核对来源。"
+    elif verification == "machine":
+        rationale += " 已识别可用测试，实际验收以运行结果为准。"
     alternative_names = [
         route for route in present
         if route != primary and (route in table)

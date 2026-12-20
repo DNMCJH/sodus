@@ -125,12 +125,8 @@ def _specs() -> dict[str, AgentSpec]:
                 name=name,
                 vendor="opencode",
                 command=OPENCODE_ARGS,
-                # opencode can be pointed at any OpenAI-compatible endpoint,
-                # which is what its config declares (`@ai-sdk/openai-compatible`
-                # against the relay's /v1). Nothing here injects that endpoint:
-                # `agents.build_env` still materialises OPENAI_BASE_URL/API_KEY
-                # for the provider, and opencode ignores both in favour of its
-                # own `~/.config/opencode/opencode.json`.
+                # Existing provider/model IDs use OpenCode's own configuration.
+                # A managed chat provider is scoped to one standalone process.
                 accepts=(providers.OPENAI,),
                 resume_mode="flag",
                 fork_mode="flag",
@@ -211,6 +207,12 @@ def missing(spec: AgentSpec, provider: providers.Provider, secrets: dict[str, st
     return out
 
 
+def _managed_chat(spec: AgentSpec, provider: providers.Provider) -> bool:
+    """Opt in only with a provider-level sodus-<name>/<model> chat binding."""
+    return (spec.vendor == "opencode" and provider.wire_api == "chat"
+            and (provider.model or "").startswith(f"sodus-{provider.name}/"))
+
+
 def build_env(
     spec: AgentSpec,
     provider: providers.Provider,
@@ -233,6 +235,25 @@ def build_env(
     if spec.native and not providers.is_native(provider, spec.vendor):
         raise ValueError("native profile cannot use a custom provider")
     env.update(providers.env(provider, secrets))
+    if _managed_chat(spec, provider):
+        alias, model = provider.model.split("/", 1)
+        key = env.pop("OPENAI_API_KEY", "")
+        url = env.pop("OPENAI_BASE_URL", "")
+        if not key or not url:
+            raise ValueError("managed OpenCode requires an endpoint and credential")
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", alias) or not re.fullmatch(r"[A-Za-z0-9_.:/+-]+", model):
+            raise ValueError("invalid managed OpenCode provider or model")
+        env["SODUS_OPENCODE_KEY"] = key
+        entry = {
+            "npm": "@ai-sdk/openai-compatible",
+            "options": {"baseURL": url, "apiKey": "{env:SODUS_OPENCODE_KEY}"},
+            "models": {model: {"name": model}},
+        }
+        env["OPENCODE_CONFIG_CONTENT"] = json.dumps({
+            "provider": {alias: entry},
+            # Skip the separate inference for a session title.
+            "agent": {"title": {"disable": True}},
+        })
     if "ANTHROPIC_AUTH_TOKEN" in env:
         # Claude Code prefers x-api-key when an Anthropic key is inherited;
         # that would quietly outrank the token the provider just supplied.
@@ -302,6 +323,10 @@ def argv(
     others read it from stdin and would see a stray argument.
     """
     cmd = list(spec.command)
+    if _managed_chat(spec, provider):
+        if model and model != provider.model:
+            raise ValueError("model must match the managed OpenCode provider")
+        cmd.append("--standalone")
     if spec.model_required:
         configured = config.harness_model(spec.vendor)
         if not model_argument(spec, configured) or (model and configured != model):

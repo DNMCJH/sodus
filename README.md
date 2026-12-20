@@ -32,6 +32,20 @@
 
 计划评审已移除固定的 sol 中转路由。优先使用显式指定的评审入口，再依次读取 `routing.plan_review`、显式配置的 `routing.planner` 或 `routing.default`。未配置时需要选择具体入口。新会话可以使用同一模型家族，不能由此证明异源复核。
 
+**自动调度如何使用事实评测**　查证文献、核实出处等任务会独立比较准确率和答错倾向。项目测试通过率只用于工程表现。运行 `sodus route-for "核实论文出处" --json` 可在 `recommend.scoring` 查看判断依据。指定的执行路由不会被自动换掉。新模型需先作为可用路由接入，榜单不会创建账户、添加付费通道或运行模型。
+
+- 默认离线。可让本地评测程序在 Sodus 数据目录原子更新 `factual-checks.json`。每批使用同一题集、同一判分规则，`tested_at` 为 Unix 秒。每行至少 30 题，其中至少 5 题未答对。需要至少两个匹配的模型和档位组合才能比较。下例为格式示例，非实测。
+
+  ```json
+  {"suite":"example-v1","tested_at":0,"results":[
+    {"model":"model-a","effort":"high","correct":80,"wrong":5,"abstained":15},
+    {"model":"model-b","effort":"high","correct":85,"wrong":10,"abstained":5}
+  ]}
+  ```
+
+- 可选的 [Artificial Analysis API](https://artificialanalysis.ai/data-api/docs/reference) 需要能读取分项的 Pro+ 权限。仅当后台环境设置 `SODUS_AA_API_KEY` 时才自动更新。启动时和每 6 小时检查缓存，成功后 24 小时内不再请求。仅获取列表，不发送任务或配置。接口失败保留上次有效快照。两种来源都在 14 天后失效，本地样本足够时优先使用，跨来源不混排。
+- 模型 ID 与推理档位都要匹配。未指定档位时仅接受本地 `default` 或明确的非推理模型。条件幻觉率为答错数除以答错与弃答之和。比较指标为正确率减去全题答错率，每条路线相对候选均值的加减分上限为 0.06。缺数据不调分。工作区已验收的执行记录继续随任务更新，换模型后排除旧型号的运行记录。
+
 任务可以用 `sodus run <task-id> --queue --request-id <id> --route <route> --cwd .` 交给后台排队。用 `sodus debug queue` 查看阻塞原因和资源占用，`sodus debug queue --cancel <run-id>` 只取消未开始的任务。可以按总量、Harness、提供方或共享账号组限制并发。默认保持直接启动语义。升级前先停止旧服务并备份数据库，本版使用 SQLite v13。详见 [排队与恢复](docs/cli.md#排队与恢复)。
 
 新增 Pi 与 Antigravity CLI 两种原生入口。用 `sodus mcp install --host pi,agy` 可以让它们访问 Sodus。反向派工需单独选定型号，未选时 `native-pi` 和 `native-agy` 不接单。详见 [Pi 与 Antigravity](docs/cli.md#pi-与-antigravity)。

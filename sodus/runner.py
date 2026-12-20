@@ -385,6 +385,8 @@ class Runner:
         route_decision = self._decide_route(
             task, route_name, force_review, skip_review,
             clarify_first=clarify_first,
+            **({"machine_check": bool(verify_run and not readonly and verify.detect(target)),
+                "model_override": bool(model or effort)} if route_name.lower() == "auto" else {}),
         )
         plan_data = route_decision.get("coordinator_plan")
         planned = coordinator.CoordinatorPlan(**plan_data) if plan_data else None

@@ -862,6 +862,40 @@ def test_route_metadata_carries_capability_price_and_requirements():
         assert 1 <= profile["floor"] <= profile["ceiling"] <= 5
 
 
+def test_helium_profile_matches_model_and_does_not_claim_relay_capabilities(home):
+    from sodus import route_meta, routes
+
+    route = routes.Route("worker", "opencode-gemini", ("lab",), "sodus-lab/gemini-helium")
+    profile = route_meta.public("worker", route)
+    assert "Helium" in profile["label"]
+    assert profile["cost_tier"] is None
+    assert profile["vision"] is False
+    assert "1M" in profile["context"]
+    assert not profile["efforts"]
+    other = routes.Route("helium", "codex", ("relay-openai",), "gpt-example")
+    assert "Helium" not in route_meta.public("helium", other)["label"]
+    assert "worker" not in routes.load()
+
+
+def test_manual_relay_stays_out_of_auto_and_reviewer_selection(home, monkeypatch):
+    from sodus import routes
+
+    _write_routes(home, {"worker": {"agent": "opencode-gemini", "providers": ["relay-openai"],
+                                    "model": "lab/gemini-helium"}})
+    monkeypatch.setattr(config, "load_config", lambda: {"routing": {"usage": {"relay-openai": "manual"}}})
+    assert routes.resolve("worker").model == "lab/gemini-helium"
+    assert "worker" not in policy.present_routes()
+    captured = {}
+
+    def pick(state, questions):
+        captured.update(questions)
+        return {"ok": False}
+
+    monkeypatch.setattr(decision, "decide", pick)
+    decision.route_task({"goal": "check"}, [])
+    assert "worker" not in captured["route"]["criteria"]
+
+
 def test_custom_routes_are_policy_candidates_without_hardcoding(home, rules_only, reports):
     _write_routes(
         home,

@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import json
+
+import pytest
+
 from sodus import agents, providers
 
 
@@ -236,6 +240,31 @@ def test_opencode_borrows_the_relay_for_metering_not_for_routing():
     env = agents.build_env(spec, _relay_openai(), {"RELAY_API_KEY": "sk"})
     assert env["OPENAI_API_KEY"] == "sk"
     assert env["SODUS_RUN"] == "1"
+
+
+def test_opencode_managed_chat_pins_provider_without_persisting_key():
+    spec = agents.SPECS["opencode-gemini"]
+    provider = providers.Provider("lab", "openai", "https://relay.test/v1", "LAB_KEY",
+                                  "sodus-lab/gemini-helium", wire_api="chat")
+    env = agents.build_env(spec, provider, {"LAB_KEY": "fake-local-token"})
+    raw = env["OPENCODE_CONFIG_CONTENT"]
+    assert "fake-local-token" not in raw
+    assert "OPENAI_API_KEY" not in env
+    inline = json.loads(raw)
+    assert inline["agent"]["title"]["disable"] is True
+    entry = inline["provider"]["sodus-lab"]
+    assert entry["npm"] == "@ai-sdk/openai-compatible"
+    assert entry["options"] == {"baseURL": "https://relay.test/v1", "apiKey": "{env:SODUS_OPENCODE_KEY}"}
+    assert env["SODUS_OPENCODE_KEY"] == "fake-local-token"
+    assert list(entry["models"]) == ["gemini-helium"]
+    cmd = agents.argv(spec, provider, prompt="test")
+    assert "--standalone" in cmd
+    assert cmd[cmd.index("-m") + 1] == "sodus-lab/gemini-helium"
+    with pytest.raises(ValueError, match="model"):
+        agents.argv(spec, provider, model="another/gemini-helium")
+    with pytest.raises(ValueError, match="credential"):
+        agents.build_env(spec, provider, {})
+    assert "OPENCODE_CONFIG_CONTENT" not in agents.build_env(spec, _relay_openai(), {})
 
 
 def test_cmd_shim_flattens_a_multi_line_prompt(monkeypatch):
