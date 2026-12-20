@@ -19,13 +19,31 @@ class Full(RuntimeError):
     pass
 
 
+def available_commit_mib():
+    """Windows process commit headroom, distinct from free physical RAM."""
+    if os.name != "nt":
+        return None
+    import ctypes
+    class MemoryStatus(ctypes.Structure):
+        _fields_ = [("length", ctypes.c_uint32), ("load", ctypes.c_uint32)] + [
+            (name, ctypes.c_uint64) for name in ("physical", "available", "limit", "commit_left",
+                                                "virtual", "virtual_left", "extended")]
+    status = MemoryStatus()
+    status.length = ctypes.sizeof(status)
+    if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+        return status.commit_left // (1024 * 1024)
+    return None
+
+
 def limits() -> dict:
     raw = config.load_config().get("concurrency", {})
-    if not isinstance(raw, dict) or raw.keys() - {"total", "providers", "harnesses", "groups"}:
+    if not isinstance(raw, dict) or raw.keys() - {"total", "providers", "harnesses", "groups", "windows_min_commit_mib"}:
         raise ValueError("invalid concurrency settings")
     out = {}
     if "total" in raw:
         out["total"] = raw["total"]
+    if "windows_min_commit_mib" in raw:
+        out["windows_min_commit_mib"] = raw["windows_min_commit_mib"]
     for group, prefix in (("providers","provider"), ("harnesses","harness")):
         values = raw.get(group, {})
         if not isinstance(values, dict):
@@ -52,6 +70,10 @@ def _blocker(conn, rid, harness, provider, caps):
     # Only counts cross workspace boundaries, never the workload or paths.
     if not caps:
         return ""
+    if "windows_min_commit_mib" in caps:
+        available = available_commit_mib()
+        if available is not None and available < caps["windows_min_commit_mib"]:
+            return "memory"
     counts = conn.execute(
         "SELECT COUNT(*),SUM(harness=?),SUM(provider=?) FROM run_schedule"
         " WHERE phase='active' AND run_id<>?", (harness,provider,rid)).fetchone()

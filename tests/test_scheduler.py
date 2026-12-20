@@ -14,6 +14,26 @@ import pytest
 from sodus import agents, config, db, providers, routes, runner, watchdog
 
 
+def test_memory_backpressure_keeps_queue_unclaimed_and_does_not_write(farm, monkeypatch):
+    from sodus import scheduler
+    farm.settings(windows_min_commit_mib=1536)
+    monkeypatch.setattr(scheduler, "available_commit_mib", lambda: 500, raising=False)
+    monkeypatch.setattr(farm.worker, "kick_queue", lambda: None)
+    a,b = farm.dirs[:2]
+    assert scheduler.blocker("claude","one") == "memory"
+    with pytest.raises(scheduler.Full, match="memory"):
+        farm.worker.start(farm.tid,"left",str(a))
+    assert db.count_runs()==0 and not db.write_holder(a)
+    waiting = farm.worker.start(farm.tid,"left",str(b),queue=True)
+    assert scheduler.claim() is None
+    assert scheduler.get(waiting["id"])["reason"]=="memory"
+    assert not db.write_holder(b) and not (b/"launches").exists()
+    monkeypatch.setattr(scheduler, "available_commit_mib", lambda: 3072)
+    rid, _ = scheduler.claim()
+    assert rid == waiting["id"]
+    farm.worker._fail(rid,"test complete")
+
+
 @pytest.fixture
 def farm(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "HOME", tmp_path/"home")

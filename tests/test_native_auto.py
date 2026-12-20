@@ -108,6 +108,26 @@ def test_native_subscription_uses_chatgpt_only_and_rejects_custom_hosts(personal
         agents.check_chatgpt(env)
 
 
+def test_codex_worker_can_omit_named_mcp_servers_without_editing_session(personal):
+    from sodus import providers
+    from sodus.dispatch import route_id
+    initial=route_id(NATIVE)
+    settings=config.load_config()
+    options=settings["harnesses"]["codex"]
+    options["worker_disabled_mcp"]=["example","work-tracker"]
+    config.config_path().write_text(json.dumps(settings))
+    command=agents.get(NATIVE).command
+    assert "mcp_servers.example.enabled=false" in command
+    assert "mcp_servers.work-tracker.enabled=false" in command
+    assert route_id(NATIVE)!=initial
+    assert not any("mcp_servers" in arg for arg in agents.get("codex").command)
+    assert providers.get(NATIVE).key_secret is None
+    options["worker_disabled_mcp"]=["bad.key"]
+    config.config_path().write_text(json.dumps(settings))
+    with pytest.raises(ValueError,match="worker_disabled_mcp"):
+        agents.get(NATIVE)
+
+
 def test_codex_oom_is_visible_and_cannot_fall_back(personal,tmp_path,monkeypatch):
     from dataclasses import replace
     import sys

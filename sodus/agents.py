@@ -174,6 +174,15 @@ def get(name: str) -> AgentSpec | None:
         "dsh": _dsh_command(),
         "opencode": ("opencode", "run", "--format", "json"),
     }[vendor]
+    if vendor == "codex":
+        excluded = config.harness_options(vendor).get("worker_disabled_mcp", [])
+        if not isinstance(excluded, list) or any(
+            not isinstance(k, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,96}", k) for k in excluded
+        ):
+            raise ValueError("worker_disabled_mcp requires a list of server names")
+        # CLI overrides are local to this worker and part of the route fingerprint.
+        for name_id in sorted(set(excluded)):
+            command += ("-c", f"mcp_servers.{name_id}.enabled=false")
     return AgentSpec(name=name, vendor=vendor, command=command, accepts=base.accepts,
                      resume_mode=base.resume_mode, fork_mode=base.fork_mode, native=True)
 
