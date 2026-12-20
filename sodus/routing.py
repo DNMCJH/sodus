@@ -146,6 +146,8 @@ def protects_native_default():
 
 def auto_authorized(name):
     """A personal subscription is not permission to use an unrelated managed account."""
+    if name.startswith("native-"):
+        return routes.native_auto(name)
     route = routes.resolve(name)
     if not route or not all(routes.background_allowed(p) for p in route.providers):
         return False
@@ -176,7 +178,7 @@ def ready_route(recommendation: dict) -> str:
     candidates += list(table)
     seen: set[str] = set()
     for name in candidates:
-        if not name or name in seen or name.startswith("native-") or not auto_authorized(name):
+        if not name or name in seen or not auto_authorized(name):
             continue
         seen.add(name)
         if name not in table and routes.resolve(name) is None:

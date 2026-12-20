@@ -393,7 +393,13 @@ class Runner:
         if force_review and (not planned or planned.review_kind == "none" or not planned.reviewer_route):
             raise RuntimeError("requested review is unavailable")
         route = routes.resolve_for_run(route_decision["route"])
-        if route.agent.startswith("native-") and route_name != route.name:
+        native_auto = route.agent.startswith("native-") and route_name.lower() == "auto"
+        if native_auto:
+            if (not routes.native_auto(route.name) or kind != "work" or queue or provider
+                    or model or effort or session_id or parent_run_id or profile):
+                raise ValueError("automatic native work requires an approved, unmodified route")
+            task = dict(task, _native_choice=route.name)
+        elif route.agent.startswith("native-") and route_name != route.name:
             raise ValueError("native profiles require an explicit route")
         if provider:
             # Continuing a session means going back to the endpoint that holds
@@ -432,7 +438,7 @@ class Runner:
 
         secrets = config.load_secrets()
         table = providers.load()
-        if queue or route_name.lower() == "auto" or kind in {"review", "plan_review", "plan", "dream", "ask"}:
+        if queue or (route_name.lower() == "auto" and not native_auto) or kind in {"review", "plan_review", "plan", "dream", "ask"}:
             if not all(routes.background_allowed(name) for name in route.providers):
                 raise ValueError("background route denied; check usage and remaining quota")
         if not any(routes.permitted(name) for name in route.providers):
@@ -822,6 +828,8 @@ class Runner:
         db.update_run(rid, status="running", started_at=time.time())
 
         table = providers.load()
+        if task.get("_native_choice") and not routes.native_auto(route.name):
+            raise ValueError("native auto authorization changed before launch")
         selections = db.events_filtered(rid, ("dispatch.selected",))
         from . import automation
         if selections:
@@ -978,6 +986,13 @@ class Runner:
             attempt["ended_at"] = time.time()
             return attempt
 
+        if spec.name == "native-codex" and routes.usage_scope(provider.name) == "on_request":
+            try:
+                agents.check_chatgpt(env)
+            except (OSError, subprocess.SubprocessError, ValueError):
+                reason = "Codex ChatGPT login not confirmed. Check codex login status and the active provider."
+                attempt.update(error=reason, errors=[reason], ended_at=time.time())
+                return attempt
         if spec.vendor == "agy":
             # Unauthenticated stream mode can wait for a login. No interactive
             # authentication or prompt delivery in a background worker.
@@ -1065,6 +1080,11 @@ class Runner:
         ref["continuation"] = continuation_state
         attempt["continuation"] = continuation_state
         attempt["exit_code"] = code
+        if code and not attempt["error"] and any(
+            re.search(r"memory allocation of \d+ bytes failed", line) for line in attempt["noise"]
+        ):
+            attempt["error"] = f"{spec.vendor} memory allocation failed (exit {code}). Check available memory and active workers."
+            attempt["errors"].append(attempt["error"])
         attempt["ended_at"] = time.time()
         attempt["ok"] = code == 0 and not attempt["error"]
         if not attempt["ok"] and not attempt["error"]:

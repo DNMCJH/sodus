@@ -18,6 +18,8 @@ import json
 import os
 import re
 import shutil
+import subprocess
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -281,6 +283,24 @@ def build_env(
     return env
 
 
+def check_chatgpt(env: dict[str, str]) -> None:
+    """An on-request subscription must not quietly use a custom API profile."""
+    home = Path(env["CODEX_HOME"])
+    if (home / "config.toml").is_file():
+        settings = tomllib.loads((home / "config.toml").read_text("utf-8-sig"))
+        profile = settings.get("profiles", {}).get(settings.get("profile"), {})
+        for data in (settings, profile):
+            if (data.get("model_provider", "openai") != "openai"
+                    or data.get("openai_base_url") or data.get("chatgpt_base_url")
+                    or "openai" in data.get("model_providers", {})):
+                raise ValueError("custom Codex provider")
+    status = subprocess.run([shutil.which("codex") or "codex", "login", "status"],
+                            cwd=home, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, timeout=10, creationflags=config.NO_WINDOW)
+    if status.returncode or b"logged in using chatgpt" not in status.stdout.lower():
+        raise ValueError("no ChatGPT session")
+
+
 def model_argument(spec: AgentSpec, requested: str | None) -> str | None:
     if spec.model_required:
         if not isinstance(requested, str) or not requested or requested.startswith("-"):
@@ -323,6 +343,10 @@ def argv(
     others read it from stdin and would see a stray argument.
     """
     cmd = list(spec.command)
+    if spec.name == "native-codex":
+        from . import routes
+        if routes.usage_scope(provider.name) == "on_request":
+            cmd += ["-c", "model_provider=openai", "-c", "forced_login_method=chatgpt"]
     if _managed_chat(spec, provider):
         if model and model != provider.model:
             raise ValueError("model must match the managed OpenCode provider")

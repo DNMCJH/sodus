@@ -1000,7 +1000,7 @@ def evidence_for(
     the computed blocks in, so one recommendation does not re-read the same
     table or the same JSON six times.
     """
-    if route not in routes.load():
+    if route not in routes.load() and not (route.startswith("native-") and routes.resolve(route)):
         raise ValueError(f"unknown route: {route}")
 
     hist = _run_history(route) if history is None else history
@@ -1351,7 +1351,16 @@ def _score_candidates(
 
     sensitivity = _PRICE_SENSITIVITY.get(difficulty, 0.4)
     solve_weight = _SOLVE_WEIGHT.get(difficulty, 0.55)
+    settings = config.load_config().get("routing") or {}
+    priorities = settings.get("priority", {}) if isinstance(settings, dict) else {}
+    if not isinstance(priorities, dict) or any(type(v) is not int for v in priorities.values()):
+        raise ValueError("routing.priority requires integer values")
+    billing = settings.get("billing") if isinstance(settings, dict) else None
     for row in eligible:
+        name = row["route"]
+        row["priority"] = priorities.get(name, 0)
+        route = routes.resolve(name) if billing else None
+        row["subscription_bonus"] = .08 if route and routes.billing_source(route.primary) == "subscription" else 0
         if row["cost_known"]:
             row["cost_penalty"] = round(raw_cost.get(row["route"], neutral_cost) * sensitivity, 3)
             row["cost_basis"] = "measured"
@@ -1378,11 +1387,13 @@ def _score_candidates(
             bonus = solve_weight * float(rate) * discount
         row["measured_solve_bonus"] = round(bonus, 3)
         row["score"] = round(
-            row["capability_fit"] + bonus + row["knowledge_delta"] - row["cost_penalty"] - row["time_penalty"], 3
+            row["capability_fit"] + bonus + row["knowledge_delta"] + row["subscription_bonus"]
+            - row["cost_penalty"] - row["time_penalty"], 3
         )
 
     rows.sort(
         key=lambda row: (
+            -row.get("priority", 0),
             -round(row["score"], 3),
             0 if row["measured_by"] else 1,
             row["route"],
@@ -1616,7 +1627,7 @@ def _choose(
     scoring = {
         "version": 1,
         "formula": (
-            "score = capability_fit + measured_solve_bonus + knowledge_delta - cost_penalty - time_penalty"
+            "score = capability_fit + measured_solve_bonus + knowledge_delta + subscription_bonus - cost_penalty - time_penalty"
         ),
         "weights": {
             "solve_by_difficulty": dict(_SOLVE_WEIGHT),
@@ -1712,8 +1723,8 @@ def _recommendation_confidence(assessment: dict, evidence: dict) -> float:
 def recommend(assessment: dict) -> dict:
     """Pick a route for an assessment, with the evidence that supports it.
 
-    The chosen route is always one of `ROUTE_NAMES` (and one that exists in
-    `routes.load()`). Every alternative carries its own evidence block, so a
+    The chosen route comes from the active set of authorized candidates.
+    Every alternative carries its own evidence block, so a
     caller never has to guess which claims are measured and which are not.
     """
     if not isinstance(assessment, dict):

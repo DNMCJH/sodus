@@ -223,7 +223,7 @@ def usage_scope(provider: str) -> str:
     if not isinstance(usage, dict):
         return "invalid"
     value = usage.get(provider, "unconfirmed")
-    return value if value in ("interactive", "manual", "background", "unconfirmed") else "invalid"
+    return value if value in ("interactive", "manual", "on_request", "background", "unconfirmed") else "invalid"
 
 
 def background_allowed(provider: str) -> bool:
@@ -235,12 +235,34 @@ def background_allowed(provider: str) -> bool:
     return scope in ("background", "unconfirmed")
 
 
+def native_auto(name: str) -> bool:
+    """Only the selected host may opt into automatic work. Never infer remaining quota."""
+    if not name.startswith("native-") or config.role_defaults()["executor"][0] != name:
+        return False
+    if name[7:] not in config.native_vendors() or not permitted(name):
+        return False
+    if usage_scope(name) == "on_request":
+        return name == "native-codex" and billing_source(name) == "subscription"
+    policy = config.load_config().get("routing") or {}
+    return (name in (policy.get("allowed_providers") or []) and usage_scope(name) == "background"
+            and background_allowed(name))
+
+
 def automatic_candidates() -> dict[str, Route]:
     """Apply the runner's background rule before scoring, including fallbacks."""
     table = load()
     endpoints = {p for r in table.values() for p in r.providers}
     allowed = {p for p in endpoints if background_allowed(p)}
-    return {name: r for name, r in table.items() if allowed.issuperset(r.providers)}
+    default = config.role_defaults()["executor"][0] or ""
+    if default.startswith("native-"):
+        options = config.load_config().get("routing") or {}
+        approved = options.get("allowed_providers") or []
+        allowed = {p for p in allowed if p in approved or included(p)}
+    result = {name: r for name, r in table.items()
+              if not name.startswith("native-") and allowed.issuperset(r.providers)}
+    if native_auto(default):
+        result[default] = resolve(default)
+    return result
 
 
 def permitted(provider: str) -> bool:
