@@ -923,6 +923,7 @@ def _start_retry(run: dict, plan: dict, attempt: int, limit: int) -> dict | None
     )
 
 
+@db.connection_scope()
 def auto_retry(
     limit: int | None = None, dry_run: bool = False, now: float | None = None
 ) -> dict:

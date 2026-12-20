@@ -333,6 +333,7 @@ def mark_stalled(finding: dict, log=None) -> dict | None:
     return result
 
 
+@db.connection_scope()
 def sweep(now: float | None = None, log=None) -> dict:
     """Judge every running run once and write the ones that stopped moving.
 

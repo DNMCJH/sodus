@@ -32,14 +32,14 @@ def _slow(conn, workspace, start):
     return today, proposals, candidates, decisions
 
 
+@db.connection_scope()
 def snapshot(now=None):
     global _CACHE
     now = time.time() if now is None else now
     workspace = config.workspace_id()
     start, _, _ = ledger.bounds("day", now)
     key = (str(config.HOME.resolve()), workspace, start, str(memory.saved_project()))
-    conn = db.connect()
-    try:
+    with db.connect() as conn:
         with _LOCK:
             tick = time.monotonic()
             if _CACHE is None or _CACHE[0] != key or tick - _CACHE[1] >= TTL:
@@ -49,8 +49,6 @@ def snapshot(now=None):
             "SELECT id,task_id,agent,route,started_at,cwd FROM run WHERE workspace_id=? AND status IN ('queued','running','stalled') ORDER BY started_at DESC LIMIT 20", (workspace,))]
         statuses = dict(conn.execute("SELECT status,COUNT(*) FROM run WHERE workspace_id=? AND status IN ('queued','running','stalled') GROUP BY status", (workspace,)))
         ask_statuses = dict(conn.execute("SELECT status,COUNT(*) FROM ask WHERE workspace_id=? GROUP BY status", (workspace,)))
-    finally:
-        conn.close()
     asks = {"open": ask_statuses.get("queued", 0), "running": ask_statuses.get("running", 0),
             "done": ask_statuses.get("answered", 0), "failed": ask_statuses.get("failed", 0)}
     runs = db.list_runs(limit=50, kind="work")

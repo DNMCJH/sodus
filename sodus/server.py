@@ -228,10 +228,7 @@ class Handler(BaseHTTPRequestHandler):
                 pass
 
     def _serve_request(self, handler) -> None:
-        if self.path.startswith("/runs/") or self.path == "/runs":
-            with db.connection_scope():
-                self._guard(handler)
-        else:
+        with db.connection_scope():
             self._guard(handler)
 
     def do_GET(self) -> None:

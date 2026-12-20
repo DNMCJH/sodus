@@ -219,6 +219,7 @@ def apply_approved(project_root=None):
     return {'status': 'idle'}
 
 
+@db.connection_scope()
 def daily_once(today=None):
     """Claim one local calendar day before work; failures never hot-loop."""
     from datetime import date

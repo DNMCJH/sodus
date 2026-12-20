@@ -21,7 +21,7 @@ import sqlite3
 import threading
 import time
 
-from . import config, observe
+from . import config, db, observe
 
 DEFAULT_SECONDS = 300.0
 
@@ -58,6 +58,7 @@ def interval() -> float:
     return value if value > 0 else DEFAULT_SECONDS
 
 
+@db.connection_scope()
 def sync_once() -> dict:
     """One import pass. Same call the CLI makes with --import."""
     return observe.scan(dry_run=False)
