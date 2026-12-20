@@ -291,6 +291,13 @@ def parse_opencode(line: str) -> list[dict]:
         return []
     t = obj.get("type")
     part = obj.get("part") or {}
+    if t == "retry":
+        error = obj.get("error")
+        status = error.get("status") if isinstance(error,dict) else None
+        attempt = obj.get("attempt")
+        return [dict(type="run.warning", reason="provider_retry",
+                     attempt=attempt if type(attempt) is int else None,
+                     status=status if type(status) is int else None)]
     if t == "step_start":
         session_id = obj.get("sessionID") or ""
         return [{"type": "session", "session_id": session_id}] if session_id else []
@@ -346,6 +353,7 @@ def parse_opencode(line: str) -> list[dict]:
         return [
             {
                 "type": "usage",
+                "step_finish": part.get("reason") or "unspecified",
                 "input_tokens": int(tokens.get("input") or 0),
                 "output_tokens": output,
                 "cache_read": int(cache.get("read") or 0),

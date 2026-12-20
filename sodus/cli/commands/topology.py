@@ -20,7 +20,8 @@ def add(sub) -> None:
     p = sub.add_parser("providers", help="endpoints: list, show, add, remove, probe")
     p.add_argument("action", choices=["list", "show", "add", "rm", "probe"])
     p.add_argument("name", nargs="?", default="")
-    p.add_argument("--protocol", choices=[providers.ANTHROPIC, providers.OPENAI, providers.DEEPSEEK, providers.GEMINI])
+    p.add_argument("--protocol", choices=[providers.ANTHROPIC, providers.OPENAI, providers.DEEPSEEK,
+                                         providers.GEMINI, providers.CATALOG])
     p.add_argument("--base-url", default="")
     p.add_argument("--key-secret", default="", help="secret NAME in secrets.json")
     p.add_argument("--key", default="", help="store this value as --key-secret (writes secrets.json)")

@@ -105,6 +105,8 @@ def route_id(name: str) -> str | None:
         stamp = credential_stamp(provider)
         if stamp:
             binding.append(stamp)
+        if provider.limits is not None:
+            binding.append(provider.limits)
         data.append(binding)
     return hashlib.sha256(json.dumps(data,sort_keys=True).encode()).hexdigest()
 

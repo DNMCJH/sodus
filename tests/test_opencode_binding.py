@@ -52,3 +52,17 @@ def test_keyless_local_opencode_never_inherits_an_account(tmp_path,monkeypatch):
     assert env["SODUS_OPENCODE_KEY"]=="sodus-local"
     with pytest.raises(ValueError,match="credential"):
         agents.build_env(spec,replace(p,base_url="https://external.invalid"),{})
+
+
+def test_context_window_is_scoped_to_configured_model():
+    spec=agents.get("opencode-gemini")
+    raw=dict(protocol="gemini",base_url="https://relay.invalid", key_secret="LAB",
+             model="sodus-test/gemini-4-neon",limits={"context":1048576,"output":65536})
+    p=providers.Provider.from_json("test",raw)
+    env=agents.build_env(spec,p,{"LAB":"fixture"})
+    models=json.loads(env["OPENCODE_CONFIG_CONTENT"])["provider"]["sodus-test"]["models"]
+    assert models["gemini-4-neon"]["limit"]==raw["limits"]
+    assert p.to_json()["limits"]==raw["limits"]
+    for bad in ([],{"context":-1},{"context":True},{"context":100,"output":200}):
+        with pytest.raises(ValueError,match="limits"):
+            agents.build_env(spec,providers.Provider.from_json("test",dict(raw,limits=bad)),{"LAB":"fixture"})

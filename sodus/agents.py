@@ -289,6 +289,13 @@ def build_env(
             "options": {"baseURL": url, "apiKey": "{env:SODUS_OPENCODE_KEY}"},
             "models": {model: {"name": model}},
         }
+        limits = provider.limits
+        if limits is not None:
+            if (not isinstance(limits, dict) or set(limits) != {"context", "output"}
+                    or any(type(v) is not int or v <= 0 for v in limits.values())
+                    or limits["output"] >= limits["context"]):
+                raise ValueError("invalid OpenCode model limits")
+            entry["models"][model]["limit"] = limits
         env["OPENCODE_CONFIG_CONTENT"] = json.dumps({
             "provider": {alias: entry},
             # Skip the separate inference for a session title.

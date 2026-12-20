@@ -146,7 +146,7 @@ function renderTools() {
 }
 function modelSource(name,row) {
   const id = model.hosts.find(h=>h.id===name)?.name || name.replace(/^provider:/,"");
-  const origin = ({configuration:"本机配置",host_cache:"工具缓存",endpoint:"服务商目录"})[row.kind];
+  const origin = ({configuration:"本机配置",host_cache:"工具缓存",endpoint:"服务商目录",catalog:"仅查看目录"})[row.kind];
   const status = row.error ? (row.updated?"读取失败，保留上次记录":"暂时无法读取") :
     row.stale ? "超过 7 天未更新" : row.updated ? new Date(row.updated*1000).toLocaleString("zh-CN",{month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"}) : "";
   const list = Object.entries(row.models).map(([key,meta])=>{

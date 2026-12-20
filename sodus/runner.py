@@ -1085,6 +1085,10 @@ class Runner:
         if spec.vendor == "codex" and not attempt["error"] and code == 0:
             if not returned or not attempt.get("terminal") or not any(t.strip() for t in attempt["texts"]):
                 attempt["error"] = "codex missing final answer or turn receipt"
+        if spec.vendor == "opencode" and not attempt["error"] and code == 0:
+            if not returned or not attempt.get("step_complete") or not attempt.get("step_answer"):
+                attempt["error"] = "OpenCode incomplete final answer or step receipt"
+                attempt["errors"].append(attempt["error"])
         if spec.model_required and not attempt["error"]:
             if not returned or not attempt.get("terminal") or not attempt.get("final_message"):
                 attempt["error"] = f"{spec.vendor} missing final response or session receipt"
@@ -1121,6 +1125,8 @@ class Runner:
         usage = attempt["usage"]
         seen_messages = set()
         next_progress = 0.0
+        reads = {}
+        repeats = 0
         with raw_path.open("w", encoding="utf-8") as raw:
             assert proc.stdout is not None
             incoming: "queue.Queue[str | None]" = queue.Queue()
@@ -1179,6 +1185,9 @@ class Runner:
                 for ev in events:
                     kind = ev.pop("type")
                     if kind == "usage":
+                        if spec.vendor == "opencode":
+                            # Older CLIs omit the reason but still emit a final usage record.
+                            attempt["step_complete"] = ev.get("step_finish") in ("stop","end_turn","unspecified")
                         if ev.get("terminal"):
                             attempt["terminal"] = True
                         message_id = ev.get("message_id")
@@ -1202,6 +1211,8 @@ class Runner:
                     if kind == "model" and isinstance(ev.get("model"), str):
                         attempt["reported_model"] = ev["model"]
                     if kind == "session":
+                        if spec.vendor == "opencode":
+                            attempt["step_complete"] = attempt["step_answer"] = False
                         previous = attempt["session_ref"].get("session_id")
                         if spec.model_required and previous and ev.get("session_id") != previous:
                             attempt["error"] = "conflicting session receipts"
@@ -1237,6 +1248,8 @@ class Runner:
                                 },
                             )
                     if kind == "message" and ev.get("text"):
+                        if spec.vendor == "opencode" and str(ev["text"]).strip():
+                            attempt["step_answer"] = True
                         if ev.get("final") and isinstance(ev["text"],str) and ev["text"].strip():
                             attempt["final_message"] = True
                         if ev.get("final") and attempt["texts"] and ev["text"] == attempt["texts"][-1]:
@@ -1245,6 +1258,20 @@ class Runner:
                     if kind == "tool_call":
                         attempt["tool_calls"] += 1
                         name = ev.get("name")
+                        if isinstance(name, str) and name.lower() in ("read","glob","grep","read_file") and ev.get("input"):
+                            # Context compaction can make a worker repeat its whole
+                            # search. Signal the pattern without copying arguments.
+                            encoded = json.dumps([name, ev["input"]], sort_keys=True).encode()
+                            token = hashlib.sha256(encoded).digest()
+                            repeats = repeats + 1 if token in reads else 0
+                            reads[token] = None
+                            if len(reads) > 256:
+                                reads.pop(next(iter(reads)))
+                            if repeats == 8:
+                                self._emit(rid, "run.warning", {"reason":"repeated_reads", "count":repeats})
+                        else:
+                            repeats = 0
+                            reads.clear()
                         if isinstance(name, str) and name and name not in attempt.setdefault("used_tools", []):
                             attempt["used_tools"].append(name[:120])
                     if kind == "error":

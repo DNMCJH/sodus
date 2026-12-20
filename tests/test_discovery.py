@@ -148,3 +148,15 @@ def test_refresh_uses_no_network_for_undeclared_credentials_or_plain_http(home, 
     config.config_path().write_text(json.dumps(dict(model_discovery=dict(providers=["deepseek"]))))
     monkeypatch.setattr(config,"load_secrets",lambda:{})
     assert discovery.refresh()["provider:deepseek"]["error"]=="PermissionError"
+
+
+def test_media_inventory_is_not_generation_authority(home,monkeypatch):
+    from sodus import discovery, agents
+    providers.upsert(providers.Provider("media","catalog","https://example.invalid","MEDIA"))
+    config.config_path().write_text(json.dumps({"model_discovery":{"providers":["media"]}}))
+    monkeypatch.setattr(config,"load_secrets",lambda:{"MEDIA":"fixture-media-key"})
+    monkeypatch.setattr(discovery,"fetch",lambda p,k: [{"id":"new-video"}])
+    assert discovery.refresh()["provider:media"]["kind"]=="catalog"
+    assert "new-video" in discovery.view()["provider:media"]["models"]
+    assert all(not spec.accepts_protocol("catalog") for spec in agents.SPECS.values())
+    assert routes.problems(routes.Route("wrong","codex",("media",),"new-video"))

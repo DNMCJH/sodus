@@ -34,6 +34,7 @@ from . import config
 ANTHROPIC = "anthropic"
 OPENAI = "openai"
 GEMINI = "gemini"
+CATALOG = "catalog"  # Model discovery only. No worker accepts this protocol.
 DEEPSEEK = "deepseek"
 NATIVE = "native"  # The CLI owns authentication and the model API.
 
@@ -168,6 +169,8 @@ class Provider:
     wire_api: str = "responses"
     #: free-form note shown by `sodus provider list`
     note: str = ""
+    #: Optional host metadata for the provider's pinned model.
+    limits: dict[str, int] | None = None
 
     # ---- serialisation -------------------------------------------------
 
@@ -191,6 +194,7 @@ class Provider:
             meter=(data.get("meter") or None),
             wire_api=str(data.get("wire_api") or "responses"),
             note=str(data.get("note") or ""),
+            limits=data.get("limits"),
         )
 
 

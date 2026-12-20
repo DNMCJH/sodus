@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import sys
 import textwrap
+from pathlib import Path
 
 import pytest
 
@@ -137,3 +138,25 @@ def test_a_run_records_the_session_the_stream_opened(fake_opencode):
     finished = runner.RUNNER.wait(run["id"], timeout=60)
 
     assert json.loads(finished["session_ref_json"])["session_id"] == "ses_fake0001"
+
+
+@pytest.mark.parametrize("ending", ["tool-calls","length","no-answer","no-receipt"])
+def test_zero_exit_without_complete_answer_is_not_success(fake_opencode, ending):
+    script = agents.get("fake-opencode").command[1]
+    text = FAKE.replace('"type": "step-finish",', '"type": "step-finish", "reason": ' +
+                        json.dumps(ending if ending in ("length","tool-calls") else "stop") + ',')
+    if ending=="no-answer":
+        text=text.replace('"type": "text"', '"type": "unknown"')
+    if ending=="no-receipt":
+        text=text.replace('"type": "step_finish"', '"type": "unknown"')
+    Path(script).write_text(text,encoding="utf8")
+    tid=db.create_task("verify")["id"]
+    run=runner.RUNNER.start(tid,"fake-opencode",cwd=str(fake_opencode))
+    row=runner.RUNNER.wait(run["id"],timeout=10,poll=.05)
+    assert row["status"]=="failed" and "incomplete" in row["error"]
+
+
+def test_retry_signal_never_copies_response_or_credentials():
+    [event]=adapters.parse_opencode(json.dumps({"type":"retry","attempt":2,
+        "error":{"type":"provider.internal","status":524,"message":"sensitive content"}}))
+    assert event=={"type":"run.warning","reason":"provider_retry","attempt":2,"status":524}

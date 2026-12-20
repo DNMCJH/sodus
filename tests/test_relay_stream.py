@@ -36,3 +36,23 @@ def test_meter_respects_only_explicit_https_proxy_destinations(tmp_path, monkeyp
     assert providers.proxy_for("https://relay.test/v1")=={"https":"http://127.0.0.1:13001"}
     for url in ("http://relay.test","http://127.0.0.1","https://relay.test.attack.invalid","https://other.invalid/"):
         assert not providers.proxy_for(url)
+
+
+def test_repeated_reads_emit_one_actionable_signal_but_do_not_cancel(tmp_path,monkeypatch):
+    worker=runner.Runner()
+    sent=[]
+    monkeypatch.setattr(worker,"_emit",lambda rid,kind,data:sent.append((kind,data)))
+    def playback(files):
+        logs=[dict(type="tool_use",part=dict(tool=tool,callID=str(n),
+              state=dict(input={"path":f"private-{item}"},status="completed",output="sample")))
+              for n,(tool,item) in enumerate(files)]
+        proc=SimpleNamespace(stdout=io.StringIO("".join(json.dumps(v)+"\n" for v in logs)))
+        attempt=dict(usage={},output_lines=0,noise=[],texts=[],tool_calls=0)
+        worker._pump("probe",proc,tmp_path/"raw",agents.get("opencode-gemini"),attempt)
+        return [data for kind,data in sent if kind=="run.warning"]
+    first=[("read",i) for i in range(16)]
+    assert not playback(first)
+    assert not playback(first+first[:6]+[("edit",4)]+first[:6])
+    [warning]=playback(first*4)
+    assert warning["reason"]=="repeated_reads" and "private-" not in str(warning)
+    assert sent[-1][0]=="tool_result"

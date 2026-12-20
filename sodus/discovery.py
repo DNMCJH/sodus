@@ -188,7 +188,7 @@ def _cached(sources):
     for name, source in sources.items():
         row = data.get(name)
         if (isinstance(row, dict) and row.get("identity") == _identity(source)
-                and row.get("kind") in ("configuration", "host_cache", "endpoint")
+                and row.get("kind") in ("configuration", "host_cache", "endpoint", "catalog")
                 and isinstance(row.get("models"), dict)
                 and all(_id(k) for k in row["models"])
                 and all(isinstance(row.get(k, []), list) and all(_id(i) for i in row.get(k, []))
@@ -214,6 +214,8 @@ def refresh(*, force=False):
         for name, source in sources.items():
             remote = isinstance(source, providers.Provider)
             kind = "endpoint" if remote else ("host_cache" if name == "codex" else "configuration")
+            if remote and source.protocol == providers.CATALOG:
+                kind = "catalog"
             old = saved.get(name, {})
             if (remote and old and not force
                     and 0 <= now-old["checked"] < (3600 if old.get("error") else DAY)):
