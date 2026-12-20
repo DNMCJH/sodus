@@ -185,4 +185,6 @@ def describe(route_name: str = "", run_id: str = "") -> dict:
                               effort=spec.supports_effort, input_kinds=list(spec.input_kinds)),
             observed=None,
         ))
-    return {"capability_version": 1, "sodus": advertised, "routes": result}
+    from . import discovery
+    return {"capability_version": 1, "sodus": advertised, "routes": result,
+            "model_catalog": discovery.summary()}

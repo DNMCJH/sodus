@@ -90,6 +90,7 @@ DEBUG_COMMANDS = (
     "route",
     "triage",
     # configuration
+    "models",
     "providers",
     "routes",
     "profiles",

@@ -12,6 +12,11 @@ from ... import agents, config, profiles, providers, routes
 
 
 def add(sub) -> None:
+    p = sub.add_parser("models", help="list models observed in enabled hosts and approved endpoints")
+    p.add_argument("--refresh", action="store_true", help="also recheck configured model-list endpoints now")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=model_list, needs_daemon=False, skip_setup=True)
+
     p = sub.add_parser("providers", help="endpoints: list, show, add, remove, probe")
     p.add_argument("action", choices=["list", "show", "add", "rm", "probe"])
     p.add_argument("name", nargs="?", default="")
@@ -44,6 +49,27 @@ def add(sub) -> None:
 
     p = sub.add_parser("topology", help="agents × providers × routes in one view")
     p.set_defaults(func=topology, needs_daemon=False)
+
+
+def model_list(args) -> int:
+    from ... import discovery
+    rows = discovery.refresh(force=True) if args.refresh else discovery.view()
+    if args.json:
+        print(json.dumps(rows, ensure_ascii=False, indent=2))
+        return 0
+    if not rows:
+        print("尚无模型目录。连接宿主后运行 sodus models --refresh。")
+        return 0
+    print("以下为目录候选。登录、剩余额度和真实调用需单独核对。")
+    for name, row in rows.items():
+        status = row.get("error") or ("已过期" if row["stale"] else "已读取")
+        print(f"{name}   {status}   {len(row['models'])} 个模型")
+        for model in row["models"]:
+            flag = "新增" if model in row.get("added", []) else "更新" if model in row.get("changed", []) else ""
+            print(f"  {model}  {flag}".rstrip())
+        for model in row.get("missing", []):
+            print(f"  {model}  本次未列出")
+    return 0
 
 
 # ---- provider ----------------------------------------------------------

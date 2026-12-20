@@ -1020,8 +1020,10 @@ def _serve_bound(server, port, host):
         dream.start_daily(log=_log)
     except Exception:  # noqa: BLE001 - observation is a supplement, not the server
         pass
-    from . import factuality
+    from . import discovery, factuality
     factuality.start(_log)
+    stop_discovery = threading.Event()
+    discovery.start(_log, stop_discovery)
     if sys.stderr.isatty():  # a detached daemon writes to the log, not the console
         print(f"sodusd listening on http://{host}:{port}", file=sys.stderr, flush=True)
     try:
@@ -1034,6 +1036,8 @@ def _serve_bound(server, port, host):
 
         _log("sodusd crashed:\n" + traceback.format_exc())
         raise
+    finally:
+        stop_discovery.set()
 
 
 def serve_async(port: int = 4199) -> threading.Thread:
