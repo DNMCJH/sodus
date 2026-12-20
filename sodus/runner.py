@@ -560,6 +560,7 @@ class Runner:
                 self._draining = False
                 raise
 
+    @db.connection_scope()
     def _drain(self) -> None:
         home, ws = config.HOME, config.workspace_id()
         next_check = 0.0
@@ -1307,6 +1308,13 @@ class Runner:
         gateway = None
         ref = attempt.get("session_ref") or {}
         receipt = None
+        if spec.vendor == "opencode" and ref.get("session_id"):
+            from . import opencode_receipt
+            metadata = opencode_receipt.for_attempt(attempt)
+            if metadata:
+                attempt["harness_receipt"] = metadata
+                attempt["reported_model"] = metadata["reported_model"]
+                usage.update(metadata["turn_tokens"])
         if spec.vendor == "codex" and ref.get("session_id"):
             from . import capabilities, codex_receipt
             home = attempt.get("launch_home") or capabilities.effective_home(spec, provider.name)

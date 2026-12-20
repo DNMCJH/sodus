@@ -123,7 +123,8 @@ def _observed(run_id: str) -> dict:
     previous = result.get("receipt") or {}
     replay_usage = (previous.get("source") == "codex_turn_context"
                     and result["continuation"] in ("resumed","forked") and not previous.get("usage_scope"))
-    if (row["agent"] in ("dsh", "native-dsh", "codex", "native-codex") and (not previous or replay_usage)
+    if (row["agent"] in ("dsh", "native-dsh", "codex", "native-codex", "opencode-gemini",
+                          "opencode-glm", "native-opencode") and (not previous or replay_usage)
             and row["started_at"] and row["ended_at"] and len(attempts) <= 1):
         from . import codex_receipt, dsh_usage
         spec = agents.get(row["agent"])
@@ -140,9 +141,14 @@ def _observed(run_id: str) -> dict:
         if ref.get("home_id") and ref["home_id"] != home_id(home):
             return result
         reader = codex_receipt if spec.vendor == "codex" else dsh_usage
-        evidence = reader.for_attempt(home, dict(
+        attempt = dict(
             usage=usage, session_ref=ref, started_at=last.get("started_at") or row["started_at"],
-            ended_at=last.get("ended_at") or row["ended_at"]))
+            ended_at=last.get("ended_at") or row["ended_at"])
+        if spec.vendor == "opencode":
+            from . import opencode_receipt
+            evidence = opencode_receipt.for_attempt(attempt)
+        else:
+            evidence = reader.for_attempt(home, attempt)
         if evidence:
             result.update(receipt=evidence, source="native_replay")
             if evidence.get("turn_tokens") and evidence["turn_tokens"] != result["tokens"]:
@@ -150,6 +156,9 @@ def _observed(run_id: str) -> dict:
                 result["tokens"] = evidence["turn_tokens"]
             if evidence.get("reported_model"):
                 result["reported_model"] = evidence["reported_model"]
+                if result.get("sent_model"):
+                    result["model_status"] = ("matched" if result["reported_model"]==result["sent_model"]
+                                              else "mismatch")
     return result
 
 
