@@ -3,9 +3,20 @@ $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
     throw 'Use a GitHub-hosted Windows runner'
 }
-function Invoke-SodusSetup([string]$File, [string[]]$Options) {
+function Invoke-SodusSetup([string]$File, [string[]]$Options, [switch]$ExpectRefusal) {
     $process = Start-Process -FilePath $File -ArgumentList $Options -Wait -PassThru -WindowStyle Hidden
+    if ($ExpectRefusal) {
+        if ($process.ExitCode -eq 0) { throw 'Installer unexpectedly modified an unavailable target' }
+        return
+    }
     if ($process.ExitCode -ne 0) { throw "Installer failed with code $($process.ExitCode)" }
+}
+function Get-SodusShortcut([string]$Name) {
+    $path = Join-Path $menu "$Name.lnk"
+    if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing shortcut $Name" }
+    $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($path)
+    if ($shortcut.WorkingDirectory -ne $app) { throw "Wrong working directory for $Name" }
+    return $shortcut
 }
 $lab = Join-Path $env:RUNNER_TEMP ('sodus-setup-' + [guid]::NewGuid())
 New-Item -Path $lab -ItemType Directory | Out-Null
@@ -21,14 +32,33 @@ $env:CODEX_HOME = Join-Path $lab 'codex'
 $env:SODUS_OBSERVE_SYNC = '0'
 $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
 $app = Join-Path $lab 'Sodus 隔离'
+$menu = Join-Path ([Environment]::GetFolderPath('Programs')) 'Sodus'
+$foreign = Join-Path $lab 'OtherApp'
+New-Item -ItemType Directory -Path "$foreign/runtime" | Out-Null
+Invoke-SodusSetup $installer ($quiet + @(('/DIR="' + $foreign + '"'))) -ExpectRefusal
+if (Test-Path -LiteralPath "$foreign/sodus.cmd") { throw 'Foreign runtime overwritten' }
 $install = $quiet + @(('/DIR="' + $app + '"'))
 Invoke-SodusSetup $installer $install
 $cli = Join-Path $app 'sodus.cmd'
-Push-Location $app
+$window = Get-SodusShortcut 'Sodus'
+$console = Get-SodusShortcut 'Sodus CLI'
+if ($window.TargetPath -ne "$app\runtime\pythonw.exe" -or $window.Arguments -ne '-I -B -m sodus setup --open') {
+    throw 'Invalid workbench shortcut'
+}
+if ((Split-Path -Leaf $console.TargetPath) -ne 'cmd.exe' -or $console.Arguments -ne '/D /K sodus-shell.cmd') {
+    throw 'Invalid CLI shortcut'
+}
+Push-Location $console.WorkingDirectory
 try {
-    & "$app/sodus-shell.cmd" | Out-Null
+    # Close the command prompt after setup instead of leaving CI at a prompt.
+    & $console.TargetPath /D /C sodus-shell.cmd | Out-Null
     if ($LASTEXITCODE) { throw 'Start menu command failed' }
 } finally { Pop-Location }
+$windowCheck = Start-Process -FilePath $window.TargetPath -WorkingDirectory $window.WorkingDirectory -Wait -PassThru -WindowStyle Hidden -ArgumentList @(
+    '-I', '-B', ('"' + $PSScriptRoot + '\check_window.py"'), ('"' + $app + '\runtime"')
+)
+if ($windowCheck.ExitCode) { throw 'Installed workbench assets or startup failed' }
+if (Test-Path -LiteralPath "$env:SODUS_HOME/config.json") { throw 'First launch silently changed settings' }
 & "$app/runtime/python.exe" -I -B -X utf8 "$PSScriptRoot/../../scripts/check_first_use.py" --cli $cli
 if ($LASTEXITCODE) { throw 'First user workflow failed in installer' }
 $version = & $cli --version
@@ -39,7 +69,15 @@ Set-Content -LiteralPath "$env:CODEX_HOME/config.toml" -Value 'model = "local-te
 if ($LASTEXITCODE) { throw 'Registration failed' }
 New-Item -ItemType Directory $env:SODUS_HOME -Force | Out-Null
 Set-Content -LiteralPath "$env:SODUS_HOME/keep" -Value 'keep'
+$preservedHost = (Get-FileHash -LiteralPath "$env:CODEX_HOME/config.toml").Hash
+$locked = [IO.File]::Open($window.TargetPath, 'Open', 'Read', 'Read')
+try {
+    Invoke-SodusSetup $installer $install -ExpectRefusal
+    Invoke-SodusSetup "$app/unins000.exe" $quiet -ExpectRefusal
+    if (!(Test-Path -LiteralPath $cli)) { throw 'Failed update removed the CLI' }
+} finally { $locked.Dispose() }
 Invoke-SodusSetup $installer $install
+if ($preservedHost -ne (Get-FileHash -LiteralPath "$env:CODEX_HOME/config.toml").Hash) { throw 'Host config changed during reinstall' }
 & $cli mcp install --host codex --check
 if ($LASTEXITCODE) { throw 'Registration lost after reinstall' }
 & $cli up
@@ -59,4 +97,6 @@ if ($LASTEXITCODE -or "sodus $(($probe | ConvertFrom-Json).result.serverInfo.ver
 if ($LASTEXITCODE -or !(Select-String -Path "$env:CODEX_HOME/config.toml" -SimpleMatch 'model = "local-test"')) { throw 'Host settings changed' }
 Invoke-SodusSetup "$app/unins000.exe" $quiet
 if ((Test-Path -LiteralPath $cli) -or (Get-Content -LiteralPath "$env:SODUS_HOME/keep") -ne 'keep') { throw 'Uninstall failed' }
+if ((Test-Path -LiteralPath "$menu/Sodus.lnk") -or (Test-Path -LiteralPath "$menu/Sodus CLI.lnk") -or
+    (Test-Path -LiteralPath $window.TargetPath)) { throw 'Uninstall left launchers behind' }
 "assets=$lab/out" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
