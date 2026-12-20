@@ -570,7 +570,10 @@ class Runner:
                             or not (self._survivors or scheduler.waiting())):
                         self._draining = False
                         return
-                if self._survivors and time.monotonic() >= next_check:
+                # A Windows PID probe can conservatively return "alive" when
+                # the OS cannot launch tasklist. Recheck while anyone waits,
+                # even if the last sweep saw no orphaned children.
+                if time.monotonic() >= next_check:
                     self.reap_orphans()
                     next_check = time.monotonic() + 1
                 admitted = scheduler.claim()
@@ -1890,11 +1893,17 @@ class Runner:
         a daemon booting afterwards would mark them failed and reap their files.
         Only a dead owner (or a row that predates owner recording) is orphaned.
         """
-        orphans = [run for run in scheduler.orphan_candidates() if self._owner_is_gone(run)]
+        candidates = scheduler.orphan_candidates()
+        orphans = [run for run in candidates if self._owner_is_gone(run)]
         # If an orphaned child is still alive, its slot and lock stay held.
         # The admission loop revisits this set even with no queued requests.
         ready = [r for r in orphans if not self._worker_alive(r)]
-        self._survivors = len(ready) < len(orphans)
+        # Stay interested in previously observed survivors across a transient
+        # probe failure. Never release a lock on the basis of this flag alone.
+        still_external = self._survivors and any(
+            r.get("owner_pid") != os.getpid() and r.get("owner_host") in (None, "", socket.gethostname())
+            for r in candidates)
+        self._survivors = len(ready) < len(orphans) or still_external
         return self._reap(ready, "the process that owned this run is gone")
 
     @staticmethod

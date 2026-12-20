@@ -86,6 +86,37 @@ def launch(farm,idx,route="left",**options):
     return farm.worker.start(farm.tid,route,cwd=str(farm.dirs[idx]),verify_run=False,**options)["id"]
 
 
+def test_a_single_inconclusive_process_probe_does_not_strand_the_queue(farm, monkeypatch):
+    from sodus import daemon, scheduler
+    root = farm.dirs[0]
+    row = db.create_run(farm.tid, "left", str(root), route="left", provider="one", lock=True,
+                        admission=dict(harness="claude",provider="one"))
+    rid=row["id"]
+    db.update_run(rid,status="running",owner_pid=9184152)
+    scheduler.child(rid,9184153)
+    live = {9184152:False,9184153:True}
+    monkeypatch.setattr(daemon,"alive",lambda pid:live.get(pid,True))
+    assert not farm.worker.reap_orphans()
+    assert db.write_holder(root)["run_id"] == rid
+    # During memory pressure a failed process check conservatively says alive.
+    live[9184152]=True
+    assert not farm.worker.reap_orphans()
+    assert db.write_holder(root)["run_id"] == rid
+    waiting=launch(farm,0,queue=True)
+    until(lambda:scheduler.get(waiting)["reason"]=="directory")
+    assert not (root/"launches").exists()
+    live[9184152]=live[9184153]=False
+    (root/"go").touch()
+    try:
+        until(lambda:db.get_run(waiting)["status"]=="completed",seconds=6)
+        assert db.get_run(rid)["status"]=="failed"
+        assert (root/"launches").read_text().splitlines()==["started"]
+        assert not db.write_holder(root)
+    finally:
+        farm.worker.reap_orphans()
+        scheduler.cancel(waiting)
+
+
 def test_aliases_share_provider_other_provider_runs_and_waiter_holds_no_lock(farm):
     a,b,c,_=farm.dirs
     first=launch(farm,0)
