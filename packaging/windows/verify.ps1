@@ -36,6 +36,7 @@ if ((Get-FileHash -LiteralPath $installer).Hash -ne (Get-Content -LiteralPath "$
 $env:SODUS_HOME = Join-Path $lab 'state'
 $env:CODEX_HOME = Join-Path $lab 'codex'
 $env:SODUS_OBSERVE_SYNC = '0'
+$driverPython = (Get-Command python.exe).Source
 $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
 $app = Join-Path $lab 'Sodus 隔离'
 $menu = Join-Path ([Environment]::GetFolderPath('Programs')) 'Sodus'
@@ -66,6 +67,8 @@ $windowCheck = Start-Process -FilePath $window.TargetPath -WorkingDirectory $win
 )
 if ($windowCheck.ExitCode) { throw 'Installed workbench assets or startup failed' }
 if (Test-Path -LiteralPath "$env:SODUS_HOME/config.json") { throw 'First launch silently changed settings' }
+& $driverPython -I -B -X utf8 "$PSScriptRoot/../../scripts/check_desktop.py" "$app/runtime"
+if ($LASTEXITCODE) { throw 'Browser trial failed on the installed application' }
 & "$app/runtime/python.exe" -I -B -X utf8 "$PSScriptRoot/../../scripts/check_first_use.py" --cli $cli
 if ($LASTEXITCODE) { throw 'First user workflow failed in installer' }
 $version = & $cli --version

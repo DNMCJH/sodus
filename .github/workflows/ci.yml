@@ -74,7 +74,10 @@ jobs:
       - name: Build, install, connect, reinstall and uninstall
         id: installer
         shell: pwsh
-        run: ./packaging/windows/verify.ps1
+        run: |
+          python -m pip install --disable-pip-version-check playwright==1.60.0
+          if ($LASTEXITCODE) { throw 'Could not install the browser test driver' }
+          ./packaging/windows/verify.ps1
       - name: Keep standalone installer for release review
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
