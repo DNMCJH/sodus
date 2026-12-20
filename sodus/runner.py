@@ -975,19 +975,25 @@ class Runner:
         )
         try:
             from . import capabilities
-            from .dispatch import session_identity
+            from .dispatch import credential_stamp, session_identity
             launch_home = capabilities.effective_home(spec, provider.name, profile_name)
-            attempt["identity"] = session_identity(spec, provider, profile_name, workdir)
+            if credential_stamp(provider, secrets) != credential_stamp(provider):
+                raise ValueError("dispatch_changed: account changed before launch")
+            attempt["identity"] = session_identity(spec, provider, profile_name, workdir, secrets=secrets)
             attempt["home_id"] = capabilities.home_id(launch_home)
+            attempt["session_ref"].update(identity=attempt["identity"], home_id=attempt["home_id"])
             attempt["launch_home"] = launch_home
             attempt["cwd"] = str(workdir)
             attempt["harness_version"] = capabilities.local_version(spec)
             attempt["resume_from"] = session_id
             attempt["session_mode"] = session_mode
             home = None if spec.native else profiles.materialize(spec, provider, secrets, profile_name)
-            env = agents.build_env(spec, provider, secrets, home=home)
+            launch = agents.worker_endpoint(spec, provider, model)
+            chosen = launch.model if launch is not provider else model
+            attempt["sent_model"] = agents.model_argument(spec, chosen or launch.model)
+            env = agents.build_env(spec, launch, secrets, home=home)
             argv = agents.argv(
-                spec, provider, effort or None, session_id, model or None, session_mode, prompt, readonly=readonly
+                spec, launch, effort or None, session_id, chosen or None, session_mode, prompt, readonly=readonly
             )
         except (OSError, ValueError) as exc:
             attempt["error"] = f"{type(exc).__name__}: {exc}"

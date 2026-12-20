@@ -784,7 +784,11 @@ def _same_target(run: dict) -> bool:
             if not spec or not endpoint:
                 return False
             return dispatch.session_identity(spec, endpoint, run.get("profile"), folder) == ref["identity"]
-        return True
+        # No original account identity means an authenticated endpoint cannot
+        # be safely retried after rotation or a login change.
+        endpoint = providers.get(run["provider"])
+        return bool(endpoint and not route.agent.startswith("native-")
+                    and not dispatch.credential_stamp(endpoint))
     except (OSError, TypeError, ValueError, RuntimeError):
         return False
 

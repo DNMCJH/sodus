@@ -33,6 +33,7 @@ from . import config
 #: Protocols an agent can speak. A provider declares one; an agent accepts some.
 ANTHROPIC = "anthropic"
 OPENAI = "openai"
+GEMINI = "gemini"
 DEEPSEEK = "deepseek"
 NATIVE = "native"  # The CLI owns authentication and the model API.
 

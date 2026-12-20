@@ -20,7 +20,7 @@ def add(sub) -> None:
     p = sub.add_parser("providers", help="endpoints: list, show, add, remove, probe")
     p.add_argument("action", choices=["list", "show", "add", "rm", "probe"])
     p.add_argument("name", nargs="?", default="")
-    p.add_argument("--protocol", choices=[providers.ANTHROPIC, providers.OPENAI, providers.DEEPSEEK])
+    p.add_argument("--protocol", choices=[providers.ANTHROPIC, providers.OPENAI, providers.DEEPSEEK, providers.GEMINI])
     p.add_argument("--base-url", default="")
     p.add_argument("--key-secret", default="", help="secret NAME in secrets.json")
     p.add_argument("--key", default="", help="store this value as --key-secret (writes secrets.json)")
@@ -28,7 +28,7 @@ def add(sub) -> None:
     p.add_argument("--tier", action="append", default=[], metavar="TAG=MODEL")
     p.add_argument("--meter", choices=["relay", "deepseek"], default="")
     p.add_argument("--price", default="", metavar="IN,OUT,CACHE_READ,CNY|USD")
-    p.add_argument("--wire-api", default="", choices=["", "responses", "chat"])
+    p.add_argument("--wire-api", default="", choices=["", "responses", "chat", "gemini"])
     p.add_argument("--note", default="")
     p.set_defaults(func=provider_cmd, needs_daemon=False)
 
@@ -146,7 +146,7 @@ def provider_cmd(args) -> int:
                 tiers=tiers,
                 pricing=pricing,
                 meter=args.meter or None,
-                wire_api=args.wire_api or "responses",
+                wire_api=args.wire_api or ("gemini" if args.protocol == providers.GEMINI else "responses"),
                 note=args.note,
             )
         )

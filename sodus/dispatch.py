@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 
 from . import agents, budget, capabilities, config, profiles, providers, routes, scheduler
@@ -29,11 +30,11 @@ def _profile_files(spec) -> list:
         return []
     home = config.harness_home(spec.vendor)
     tracked = {
-        "codex": ("config.toml",),
-        "claude": ("settings.json",),
+        "codex": ("config.toml","auth.json"),
+        "claude": ("settings.json",".credentials.json"),
         "opencode": ("opencode.json","opencode.jsonc"),
         "dsh": ("cordis.patch.yml",),
-        "pi": ("settings.json","models.json","mcp.json"),
+        "pi": ("settings.json","models.json","mcp.json","auth.json"),
         "agy": ("antigravity-cli/settings.json","config/mcp_config.json"),
     }
     result = []
@@ -48,7 +49,25 @@ def _profile_files(spec) -> list:
     return result
 
 
-def session_identity(spec, provider, profile, directory):
+def credential_stamp(provider, secrets=None):
+    """Bind to one managed credential, not to the whole secrets file.
+
+    Do not create a daemon token during an offline preview. Once a service
+    is available, offline approvals must be refreshed before use.
+    """
+    if not provider.key_secret:
+        return None
+    value = providers.secret_value(provider, config.load_secrets() if secrets is None else secrets)
+    if not value:
+        return None
+    try:
+        local = (config.HOME / "token").read_bytes().strip()
+    except FileNotFoundError:
+        return "offline"
+    return hmac.digest(local, b"sodus:account:v1\0" + value.encode(), "sha256").hex()
+
+
+def session_identity(spec, provider, profile, directory, *, secrets=None):
     """Pin non-secret endpoint, home and filesystem identity across native continuations."""
     from pathlib import Path
     folder = Path(directory).resolve(strict=True)
@@ -57,6 +76,9 @@ def session_identity(spec, provider, profile, directory):
     data = [str(folder), stat.st_dev, stat.st_ino, spec.name, spec.command, profile,
             capabilities.home_id(home), provider.name, provider.protocol, provider.base_url,
             provider.model, provider.wire_api, provider.key_secret, _profile_files(spec)]
+    stamp = credential_stamp(provider,secrets)
+    if stamp:
+        data.append(stamp)
     return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
 
@@ -77,9 +99,13 @@ def route_id(name: str) -> str | None:
         provider = table.get(key)
         if not provider:
             return None
-        data.append([provider.base_url, provider.protocol, provider.wire_api, provider.model,
-                     provider.key_secret, routes.billing_source(key), routes.usage_scope(key),
-                     capabilities.home_id(capabilities.effective_home(spec,key))])
+        binding = [provider.base_url, provider.protocol, provider.wire_api, provider.model,
+                   provider.key_secret, routes.billing_source(key), routes.usage_scope(key),
+                   capabilities.home_id(capabilities.effective_home(spec,key))]
+        stamp = credential_stamp(provider)
+        if stamp:
+            binding.append(stamp)
+        data.append(binding)
     return hashlib.sha256(json.dumps(data,sort_keys=True).encode()).hexdigest()
 
 

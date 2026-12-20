@@ -361,6 +361,8 @@ def parse_opencode(line: str) -> list[dict]:
             # OpenCode 2 may include credentials in the upstream error body.
             status = error["status"]
             return [{"type": "error", "message": f"OpenCode HTTP {status}: 服务商拒绝访问，请检查密钥与模型分组权限"}]
+        if error.get("type") == "provider.invalid-output":
+            return [{"type": "error", "message": "OpenCode 无法解析上游响应，请核对模型协议及已有的执行记录。"}]
         data = error.get("data") if isinstance(error.get("data"), dict) else {}
         message = data.get("message") or error.get("name") or "opencode error"
         return [{"type": "error", "message": str(message)}]

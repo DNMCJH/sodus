@@ -20,7 +20,8 @@ import re
 import shutil
 import subprocess
 import tomllib
-from dataclasses import dataclass
+import urllib.parse
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from . import config, providers
@@ -127,9 +128,9 @@ def _specs() -> dict[str, AgentSpec]:
                 name=name,
                 vendor="opencode",
                 command=OPENCODE_ARGS,
-                # Existing provider/model IDs use OpenCode's own configuration.
-                # A managed chat provider is scoped to one standalone process.
-                accepts=(providers.OPENAI,),
+                # Managed launches bind the account in a standalone process.
+                accepts=((providers.OPENAI, providers.GEMINI) if name == "opencode-gemini"
+                         else (providers.OPENAI,)),
                 resume_mode="flag",
                 fork_mode="flag",
             )
@@ -220,8 +221,23 @@ def missing(spec: AgentSpec, provider: providers.Provider, secrets: dict[str, st
 
 def _managed_chat(spec: AgentSpec, provider: providers.Provider) -> bool:
     """Opt in only with a provider-level sodus-<name>/<model> chat binding."""
-    return (spec.vendor == "opencode" and provider.wire_api == "chat"
+    return (spec.vendor == "opencode" and (provider.wire_api == "chat" or provider.protocol == providers.GEMINI)
             and (provider.model or "").startswith(f"sodus-{provider.name}/"))
+
+
+def worker_endpoint(spec: AgentSpec, provider: providers.Provider, model: str) -> providers.Provider:
+    """Resolve a legacy OpenCode namespace against Sodus's chosen endpoint."""
+    if spec.native or spec.vendor != "opencode":
+        return provider
+    if _managed_chat(spec, provider):
+        if model and model != provider.model:
+            raise ValueError("model does not match the selected endpoint")
+        return provider
+    namespace, _, wire = (model or "").partition("/")
+    if not model or (namespace.startswith("sodus-") and namespace != "sodus-" + provider.name):
+        raise ValueError("missing or mismatched OpenCode model")
+    return replace(provider, model=f"sodus-{provider.name}/{wire if '/' in model else model}",
+                   wire_api="gemini" if provider.protocol == providers.GEMINI else "chat")
 
 
 def build_env(
@@ -248,15 +264,28 @@ def build_env(
     env.update(providers.env(provider, secrets))
     if _managed_chat(spec, provider):
         alias, model = provider.model.split("/", 1)
-        key = env.pop("OPENAI_API_KEY", "")
-        url = env.pop("OPENAI_BASE_URL", "")
+        key = providers.secret_value(provider, secrets)
+        url = (provider.base_url or "").rstrip("/")
+        if provider.key_secret is None and not key and url:
+            from . import routes
+            target = urllib.parse.urlsplit(url)
+            if (routes.billing_source(provider.name) == "local" and target.scheme in ("http","https")
+                    and target.hostname in ("localhost", "127.0.0.1", "::1")):
+                # Explicit placeholder keeps a keyless local endpoint from
+                # inheriting credentials from another OpenCode profile.
+                key = "sodus-local"
+        env.pop("OPENAI_API_KEY", None)
+        env.pop("OPENAI_BASE_URL", None)
         if not key or not url:
             raise ValueError("managed OpenCode requires an endpoint and credential")
         if not re.fullmatch(r"[A-Za-z0-9_.-]+", alias) or not re.fullmatch(r"[A-Za-z0-9_.:/+-]+", model):
             raise ValueError("invalid managed OpenCode provider or model")
         env["SODUS_OPENCODE_KEY"] = key
+        google = provider.protocol == providers.GEMINI
+        if google and not url.endswith("/v1beta"):
+            url = url.removesuffix("/v1") + "/v1beta"
         entry = {
-            "npm": "@ai-sdk/openai-compatible",
+            "npm": "@ai-sdk/google" if google else "@ai-sdk/openai-compatible",
             "options": {"baseURL": url, "apiKey": "{env:SODUS_OPENCODE_KEY}"},
             "models": {model: {"name": model}},
         }
