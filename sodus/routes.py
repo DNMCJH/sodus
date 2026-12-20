@@ -266,6 +266,8 @@ def automatic_candidates() -> dict[str, Route]:
 
 
 def permitted(provider: str) -> bool:
+    if provider == "native-dsh" and billing_source(provider) in ("subscription", "local"):
+        return False
     policy = config.load_config().get("routing") or {}
     if not isinstance(policy, dict):
         return False

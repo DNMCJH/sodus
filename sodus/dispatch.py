@@ -190,12 +190,16 @@ def preview(request: dict) -> dict:
 
 def bind(body: dict) -> tuple[dict, dict]:
     if any(body.get(k) for k in ("route", "agent", "provider", "profile", "model", "effort",
-                                 "session_id", "session_mode", "continue_run", "force_review", "clarify_first")):
+                                 "session_id", "parent_run_id", "force_review", "clarify_first")):
         raise ValueError("dispatch conflicts with explicit route, session or model overrides")
     if not isinstance(body.get("dispatch"), dict):
         raise ValueError("dispatch must be an object")
     request = dict(body["dispatch"])
     expected = request.pop("expected", None)
+    if body.get("session_mode") and not body.get("continue_run"):
+        raise ValueError("dispatch session mode requires continue_run")
+    if "continue_run" in body and not (expected and body.get("request_id") and body.get("cwd")):
+        raise ValueError("dispatch continuation requires expected fingerprint, cwd and request_id")
     result = preview(request)
     choice = result["selected"]
     if expected is not None and (not choice or choice["fingerprint"] != expected):

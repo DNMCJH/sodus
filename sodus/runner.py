@@ -267,6 +267,13 @@ def continuation(body: dict) -> dict:
             raise ValueError("continue_run endpoint or directory identity changed")
     elif spec.native and not ref.get("home_id"):
         raise ValueError("continue_run missing native home identity")
+    if "dispatch" in body:
+        if not ref.get("identity"):
+            raise ValueError("dispatch continuation requires a verified session origin")
+        expected_model = agents.model_argument(spec, old.get("model") or providers.get(provider).model)
+        if ((body.get("model") or None) != expected_model
+                or (body.get("effort") or "") != (old.get("effort") or "")):
+            raise ValueError("dispatch continuation model or effort changed")
     pinned = dict(route=name, agent=name, parent_run_id=parent, profile=profile,
                   session_id=ref["session_id"], provider=provider)
     for field, value in pinned.items():
@@ -764,6 +771,8 @@ class Runner:
         readonly: bool = False,
         submitted_clock: float | None = None,
     ) -> None:
+        from . import project_context
+        project_context.guard_task_project(task["id"], workdir)
         run_dir = config.HOME / "runs" / rid
         run_dir.mkdir(parents=True, exist_ok=True)
         record = db.get_run(rid)

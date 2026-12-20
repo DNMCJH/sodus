@@ -88,6 +88,8 @@ def inspect():
 
 
 def _enable_work(settings, host, workspace, billing, included, background):
+    if host == "dsh" and billing in ("subscription", "local"):
+        raise ValueError("当前 DSH 接入使用 API 密钥，请按实际选择 API 或中转计费。")
     if not background or billing not in ("local","subscription","api","relay","credits"):
         raise ValueError("choose billing and explicitly allow background use")
     if (billing == "subscription") != included:

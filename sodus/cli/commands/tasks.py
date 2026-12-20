@@ -415,7 +415,7 @@ def run(args) -> int:
     if getattr(args,"queue",False):
         body["queue"] = True
     if args.candidate:
-        if route or args.continue_run or args.resume_session or args.profile or args.effort:
+        if route or args.resume_session or args.profile or args.effort or args.parent:
             raise ValueError("candidate dispatch cannot override a route, session or profile")
         body["dispatch"] = _dispatch_args(args)
         body["model"] = ""
@@ -428,6 +428,8 @@ def run(args) -> int:
         if args.resume_session and not args.task:
             raise ValueError("--request-id with --resume requires an existing task")
     if args.continue_run:
+        if args.candidate and not (args.expect_dispatch and args.request_id):
+            raise ValueError("pinned continuation requires --expect-dispatch and --request-id")
         # Same conversation, new turn: the previous run row is the only place
         # the vendor session id is recorded, so a killed run that persisted it
         # early (runner does) can be continued here without redoing the work.
@@ -465,6 +467,10 @@ def run(args) -> int:
                 "session_mode": "resume",
             }
         )
+        if args.candidate:
+            # The daemon derives identity from the parent and rechecks the preview.
+            for key in ("route","profile","parent_run_id","session_id","effort","model"):
+                body.pop(key, None)
         print(f"继续 {previous['id']} 的会话 {session_id}")
     elif args.resume_session:
         if not route:

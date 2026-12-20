@@ -78,6 +78,73 @@ def resolve(name):
     return _by_name(_catalog(), name.strip())
 
 
+def _matches_task(conn, tid, target, catalog):
+    """A folder grant covers execution there, not every task in the workspace."""
+    ws = config.workspace_id()
+    destination = _match(catalog, target)
+    if destination == "shared":
+        return False
+    link = conn.execute(
+        "SELECT target FROM project_link WHERE workspace_id=? AND subject=? ORDER BY seq DESC LIMIT 1",
+        (ws, tid),
+    ).fetchone()
+    if link and link[0] != "auto":
+        # Only a task correction can move the task. Per-run links are accounting.
+        return link[0] in catalog and destination == link[0]
+
+    origin = conn.execute(
+        "SELECT s.workspace,e.payload_json FROM task t JOIN session s"
+        " ON s.id=t.session_id AND s.workspace_id=t.workspace_id"
+        " JOIN event e ON e.run_id=t.id AND e.type='task.origin' AND e.seq=1"
+        " WHERE t.id=? AND t.workspace_id=?", (tid, ws),
+    ).fetchone()
+    if origin:
+        source = _match(catalog, origin[0])
+        if source != "unassigned" or destination != "unassigned":
+            return source == destination
+        root = Path(os.path.normpath(json.loads(origin[1])["root"]))
+        return (root.is_absolute() and root.parent != root
+                and Path(os.path.normpath(origin[0])).is_relative_to(root)
+                and target.is_relative_to(root))
+
+    # Older clients also stored the daemon's cwd as a session workspace. Only
+    # actual work can establish ownership in the absence of a task.origin event.
+    for (folder,) in conn.execute(
+        "SELECT DISTINCT cwd FROM run r WHERE workspace_id=? AND task_id=?"
+        " AND COALESCE(NULLIF(kind,''),'work')='work'"
+        " AND NOT EXISTS(SELECT 1 FROM event WHERE run_id=r.id AND type='review.done')",
+        (ws, tid),
+    ):
+        if _match(catalog, folder) != destination:
+            return False
+        if destination == "unassigned" and not target.is_relative_to(Path(os.path.normpath(folder))):
+            return False
+    return True
+
+
+def guard_task_project(tid, cwd, *, connection=None):
+    """Restrict automated dispatch. Explicit legacy calls and historical reads are unaffected."""
+    from . import automation
+
+    if automation.settings() is None:
+        return
+    try:
+        if not isinstance(tid, str) or not tid or not cwd:
+            raise ValueError("missing task or directory")
+        target = Path(cwd).resolve(strict=True)
+        catalog = _catalog()
+        if connection is not None:
+            allowed = _matches_task(connection, tid, target, catalog)
+        else:
+            with db.connect() as conn:
+                conn.execute("BEGIN")
+                allowed = _matches_task(conn, tid, target, catalog)
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        allowed = False
+    if not allowed:
+        raise ValueError("task_project_mismatch: check task ownership and the working directory")
+
+
 def link(subject, target, *, dry_run=False, expect=None, reason=""):
     """A CLI-only override. Appending 'auto' reverts to the next source of evidence."""
     if os.environ.get("SODUS_ROLE") == "worker" or os.environ.get("SODUS_DEPTH", "0") != "0":

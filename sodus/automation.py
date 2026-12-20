@@ -84,10 +84,13 @@ def guard_request(path, body, depth):
                    "verify":True,"propose":False,"no_memory":False,"allow_expensive":False,
                    "force_review":False,"skip_review":False,"clarify_first":False}
         body = {k:v for k,v in body.items() if k not in neutral or v != neutral[k]}
+    fields = {"request_id","task_id","dispatch","route","cwd","queue","note"}
+    if isinstance(body, dict) and body.get("continue_run"):
+        fields.update(("continue_run","session_mode"))
     if (not isinstance(body, dict) or not isinstance(body.get("request_id"), str)
             or not body["request_id"].strip() or not isinstance(body.get("dispatch"), dict)
             or not body["dispatch"].get("expected") or not body.get("cwd")
-            or body.keys() - {"request_id","task_id","dispatch","route","cwd","queue","note"}
+            or body.keys() - fields
             or body.get("route")):
         raise ValueError("automation requires pinned dispatch, cwd and request_id")
     _scope(body["cwd"], policy)

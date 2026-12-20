@@ -747,6 +747,9 @@ def create_task_once(body: dict) -> tuple[dict, bool]:
 def reserve_run(body: dict) -> tuple[str, dict | None]:
     with connect() as conn:
         rid, first = claim_request(conn, "run", body)
+        if first:
+            from . import project_context
+            project_context.guard_task_project(body.get("task_id"), body.get("cwd"), connection=conn)
     if first:
         return rid, None
     run = get_run(rid)
@@ -953,6 +956,9 @@ def _insert_run(
         revision = snapshot["revision"] if snapshot else 0
         if expected_revision is not None and (not snapshot or revision != expected_revision):
             raise RequestConflict("task_revision_changed")
+        if admission:
+            from . import project_context
+            project_context.guard_task_project(task_id, cwd, connection=c)
         c.execute(
             "INSERT INTO run(id, workspace_id, task_id, agent, cwd, parent_run_id, note,"
             " kind, effort, model, route, provider, profile, owner_pid, owner_host, started_at, task_revision)"
