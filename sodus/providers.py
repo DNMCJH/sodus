@@ -422,6 +422,8 @@ def probe(provider: Provider, secrets: dict[str, str], proxy: str | None = None)
     if not routes.permitted(provider.name):
         return dict(result, ok=False, status=0, error="blocked by routing policy")
     url = _probe_url(provider)
+    if missing(provider, secrets):
+        return dict(result, ok=False, status=0, error="missing provider credential")
     if not url:
         result.update({"ok": False, "status": 0, "error": "no endpoint to probe"})
         return result
@@ -501,6 +503,20 @@ def bootstrap() -> None:
     claude_url = (claude_env.get("ANTHROPIC_BASE_URL") or "").rstrip("/")
     codex_url = (codex.get("base_url") or "").rstrip("/")
     if not claude_url and not codex_url:
+        from . import routes
+        default = config.role_defaults()["executor"][0] or ""
+        if (not routes.path().exists() and not (config.HOME / "agents").exists()
+                and (not default or default.startswith("native-") or default == "auto")):
+            # Old installations store only differences from six built-in
+            # routes. For a new installation explicitly start with none.
+            disabled = sorted(n for n in _builtin() if not n.startswith("native-"))
+            changes = [
+                (routes.path().absolute(), None, json.dumps({"_removed": sorted(routes._builtin())}) + "\n"),
+                (path().absolute(), None, json.dumps({"_removed": disabled}) + "\n"),
+            ]
+            config.ensure_dirs()
+            setup_changes._write(changes)
+            return
         save(_builtin())
         return
 

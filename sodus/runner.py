@@ -429,19 +429,19 @@ class Runner:
         )
         if gated["over"] or gated["gated"]:
             raise RuntimeError(budget.blocked_message(gated))
+        spec = agents.get(route.agent)
+        if readonly and spec and spec.vendor not in ("codex","claude","pi","agy"):
+            raise ValueError(f"{spec.vendor} cannot enforce read-only execution")
+        if spec and model and not agents.model_argument(spec, model):
+            raise ValueError(f"{spec.vendor} cannot pin this model on the command line")
+        if spec and effort and not spec.supports_effort:
+            raise ValueError(f"{spec.vendor} cannot pin effort on the command line")
         gap = routes.problems(route)
         if gap:
             raise RuntimeError(f"route {route.name} is not usable: {', '.join(gap)}")
-        spec = agents.get(route.agent)
         assert spec is not None  # routes.problems already checked
-        if readonly and spec.vendor not in ("codex","claude","pi","agy"):
-            raise ValueError(f"{spec.vendor} cannot enforce read-only execution")
-        if model and not agents.model_argument(spec, model):
-            raise ValueError(f"{spec.vendor} cannot pin this model on the command line")
         if spec.model_required and model and model != route.model:
             raise ValueError("model must match the selected harness model")
-        if effort and not spec.supports_effort:
-            raise ValueError(f"{spec.vendor} cannot pin effort on the command line")
 
         secrets = config.load_secrets()
         table = providers.load()

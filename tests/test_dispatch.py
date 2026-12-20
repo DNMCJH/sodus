@@ -139,6 +139,7 @@ def test_cli_preview_and_run_share_the_same_dispatch_request(ready, tmp_path, mo
 def test_provider_edit_between_preview_and_launch_blocks_execution(ready,monkeypatch,tmp_path):
     from dataclasses import replace
     import sys
+    providers.path().write_text("{}")  # existing managed provider table
     real = agents.get("codex")
     script = tmp_path/"echo.py"
     script.write_text("from pathlib import Path\nPath('unexpected').touch()\n")

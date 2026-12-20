@@ -19,6 +19,9 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "HOME", tmp_path / "home")
     monkeypatch.setenv("SODUS_WORKSPACE", "ws-policy-test")
     (tmp_path / "home").mkdir()
+    # Exercise the existing six-route setup. Blank installations have their
+    # own no-egress assertions in test_fresh_catalog.py.
+    (tmp_path / "home" / "providers.json").write_text("{}")
     return tmp_path / "home"
 
 

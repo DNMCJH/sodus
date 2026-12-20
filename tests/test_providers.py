@@ -9,7 +9,9 @@ import pytest
 from sodus import config, providers
 
 
-def test_builtins_cover_the_accounts_endpoints():
+def test_builtins_cover_the_accounts_endpoints(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "HOME", tmp_path)
+    providers.path().write_text("{}")  # pre-upgrade account
     table = providers.load()
     assert {"relay", "relay-openai", "minimax", "deepseek"} <= set(table)
     assert table["relay"].protocol == providers.ANTHROPIC

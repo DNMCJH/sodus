@@ -156,7 +156,9 @@ def test_a_relay_model_without_a_calibration_is_not_priced_from_thin_air():
     assert (amount, currency, basis) == (None, None, None)
 
 
-def test_minimax_prices_from_the_provider_list():
+def test_minimax_prices_from_the_provider_list(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "HOME", tmp_path)
+    providers.path().write_text("{}")  # pre-upgrade account
     endpoint = providers.load()["minimax"]
     # 1M input + 1M output + 1M cache read at 1 / 4 / 0.1 CNY
     tokens = _tokens(input_tokens=1_000_000, output_tokens=1_000_000, cache_read=1_000_000)

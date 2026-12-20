@@ -203,6 +203,8 @@ def test_same_named_endpoint_and_replaced_directory_invalidate_resume(home):
 def test_handoff_selects_one_material_without_implicitly_resuming(home, monkeypatch):
     import threading
 
+    # This run belongs to a pre-upgrade user with managed Codex configured.
+    providers.path().write_text("{}")
     tid, rid = seed(home)
     p=config.HOME/"runs"/rid/"handoff.md"
     p.parent.mkdir(exist_ok=True)
