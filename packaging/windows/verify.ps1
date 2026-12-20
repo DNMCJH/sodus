@@ -14,9 +14,15 @@ function Invoke-SodusSetup([string]$File, [string[]]$Options, [switch]$ExpectRef
 function Get-SodusShortcut([string]$Name) {
     $path = Join-Path $menu "$Name.lnk"
     if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing shortcut $Name" }
-    $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($path)
-    if ($shortcut.WorkingDirectory -ne $app) { throw "Wrong working directory for $Name" }
-    return $shortcut
+    # Read the Unicode shell link, including paths outside the runner's code page.
+    $link = (New-Object -ComObject Shell.Application).Namespace($menu).ParseName("$Name.lnk").GetLink
+    $working = [Environment]::ExpandEnvironmentVariables($link.WorkingDirectory)
+    $target = [Environment]::ExpandEnvironmentVariables($link.Path)
+    if (-not $working -or -not $target) { throw "Missing shortcut target or working directory for $Name" }
+    # Shell links may store the short name of the same directory.
+    & "$app/runtime/python.exe" -I -B -c "import os,sys; assert os.path.samefile(*sys.argv[1:])" $working $app
+    if ($LASTEXITCODE) { throw "Wrong working directory for $Name. Expected [$app], got [$working]" }
+    return [pscustomobject]@{ WorkingDirectory=$working; TargetPath=$target; Arguments=$link.Arguments }
 }
 $lab = Join-Path $env:RUNNER_TEMP ('sodus-setup-' + [guid]::NewGuid())
 New-Item -Path $lab -ItemType Directory | Out-Null
@@ -42,8 +48,9 @@ Invoke-SodusSetup $installer $install
 $cli = Join-Path $app 'sodus.cmd'
 $window = Get-SodusShortcut 'Sodus'
 $console = Get-SodusShortcut 'Sodus CLI'
-if ($window.TargetPath -ne "$app\runtime\pythonw.exe" -or $window.Arguments -ne '-I -B -m sodus setup --open') {
-    throw 'Invalid workbench shortcut'
+& "$app/runtime/python.exe" -I -B -c "import os,sys; assert os.path.samefile(*sys.argv[1:])" $window.TargetPath "$app\runtime\pythonw.exe"
+if ($LASTEXITCODE -or $window.Arguments -ne '-I -B -m sodus setup --open') {
+    throw "Invalid workbench shortcut [$($window.TargetPath)] [$($window.Arguments)]"
 }
 if ((Split-Path -Leaf $console.TargetPath) -ne 'cmd.exe' -or $console.Arguments -ne '/D /K sodus-shell.cmd') {
     throw 'Invalid CLI shortcut'
