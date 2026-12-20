@@ -390,7 +390,7 @@ def argv(
     cmd = list(spec.command)
     if spec.name == "native-codex":
         from . import routes
-        if routes.usage_scope(provider.name) == "on_request":
+        if routes.billing_source(provider.name) == "subscription":
             cmd += ["-c", "model_provider=openai", "-c", "forced_login_method=chatgpt"]
     if _managed_chat(spec, provider):
         if model and model != provider.model:

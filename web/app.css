@@ -137,6 +137,10 @@ button.host-row {min-height:66px;gap:15px;padding:12px 5px}
 .section {margin-top:23px}
 .section p {color:var(--mid);margin-top:6px}
 .next-action {display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.next-action.access {margin:14px 0 22px}
+.next-action.access p {margin-top:4px}
+#surface label.consent {display:flex;align-items:flex-start;gap:9px;cursor:pointer}
+.consent input {accent-color:var(--focus);width:16px;height:16px;margin:3px 0 0;flex:none}
 .model-source {margin:0;border-bottom:1px solid var(--line);color:var(--mid)}
 .model-source summary {display:flex;width:100%;align-items:center;gap:14px;min-height:68px;padding:12px 4px;cursor:pointer}
 .model-source summary::-webkit-details-marker {display:none}

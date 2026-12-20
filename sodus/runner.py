@@ -340,6 +340,7 @@ class Runner:
         queue: bool = False,
         submitted_clock: float | None = None,
         handoff_run: str = "",
+        first_revision: int | None = None,
     ) -> dict:
         submitted_clock = time.monotonic() if submitted_clock is None else submitted_clock
         # A per-task budget already exists; nothing stopped ten tasks from each
@@ -376,6 +377,9 @@ class Runner:
         if skip_review and force_review:
             raise ValueError("review and no-review conflict")
         task = _task_snapshot(task_id)
+        if first_revision is not None and (task.get("revision") != first_revision
+                                           or not (dispatch_selection or {}).get("grant")):
+            raise ValueError("task or authorization changed")
         if handoff_run:
             source = db.get_run(handoff_run) if isinstance(handoff_run, str) else None
             if (not source or source["task_id"] != task_id or source["status"] != "completed"
@@ -488,7 +492,8 @@ class Runner:
             (effort or coord_effort or route.effort or prof.effort or "") if spec.supports_effort else "",
             model or route.model or (prof.model if spec.vendor != "dsh" else "") or "",
             route, profile_name, wait, run_id,
-            admission=dict(harness=spec.vendor, provider=ready[0], ticket=ticket),
+            admission=dict(harness=spec.vendor, provider=ready[0], ticket=ticket,
+                           first_revision=first_revision),
         )
         try:
             # The why is written before the worker spawns, so the event stream
@@ -1005,7 +1010,7 @@ class Runner:
             attempt["ended_at"] = time.time()
             return attempt
 
-        if spec.name == "native-codex" and routes.usage_scope(provider.name) == "on_request":
+        if spec.name == "native-codex" and routes.billing_source(provider.name) == "subscription":
             try:
                 agents.check_chatgpt(env)
             except (OSError, subprocess.SubprocessError, ValueError):

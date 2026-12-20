@@ -2566,6 +2566,7 @@ components:
       - task_id
       properties:
         request_id: {type: string, minLength: 1, maxLength: 160}
+        first_revision: {type: integer, minimum: 0, description: Require an unstarted task at this revision and a scoped dispatch.}
         task_id:
           type: string
         dispatch:

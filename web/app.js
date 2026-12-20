@@ -167,6 +167,7 @@ async function renderModels(mark,update=false) {
   if(mark!==loadId||page!=="models")return;
   const billing=({subscription:"订阅账号",api:"按量 API",relay:"中转服务",local:"本地模型",credits:"点数"})[data.billing]||"计费来源未确认";
   const role=model.roles.executor;
+  const canGrant=model.automation===1&&!role.route&&model.hosts.some(h=>h.id==="codex"&&h.detected&&configured(h));
   const title = role.route?role.label+" · "+billing:"尚未选择执行工具";
   const access = model.automation!==null&&model.automation<2?"当前仅连接工具，未授权派工。":
     !role.route?"可以先记录和找回任务。需要委派时，再选择执行工具和计费方式。":
@@ -174,6 +175,9 @@ async function renderModels(mark,update=false) {
     data.background?"此通道允许后台使用，实际派工仍受项目和费用设置限制。":"此通道未获后台授权。请在派工前核对使用范围。";
   let html=intro("模型与权限","查看默认执行方式和各工具发现的模型。")+
     callout(title,access,"lock")+
+    (canGrant?'<div class="next-action access"><div><h3>使用 Codex 订阅</h3><p class="small">可选。只给指定项目开放执行权限。</p></div>'+
+      (model.projects.length?button("选择项目","chooseScope"):button("添加项目","add"))+'</div>':"")+
+    (model.automation===2&&model.undo?group(button("查看撤销选项","undo","link","undo")):"")+
     '<div class="toolbar"><h3>模型来源</h3>'+button("检查更新","scan","link","refresh")+'</div>';
   const sources=Object.entries(data.sources);
   html+=sources.length?sources.map(([name,row])=>modelSource(name,row)).join(""):
@@ -281,14 +285,16 @@ async function openTask(item) {
   let footer="";
   if(!item.inspect_only) {
     if(item.filing==="active") footer=button("稍后提醒","file-defer")+button("已在别处完成","file-elsewhere")+
-      (online()?button("补充要求","revise","primary"):"");
+      (online()?button("补充要求","revise",context?.can_launch?"secondary":"primary"):"");
     else footer=button("恢复到当前工作","file-restore");
   }
   const info=item.evidence;
   const fields=context?[["原始要求",context.goal],["最新补充",context.latest],["验收条件",context.acceptance]].filter(f=>f[1]):[];
   openDialog(item.title, '<p>'+escapeText(item.state)+'</p>'+(fields.length?pairs(fields):"")+
     (context?.abbreviated?'<p class="small">此处为节选，完整记录请在原工具中查看。</p>':"")+
-    callout("下一步",item.count?item.next:"在已连接工具中打开这个项目，告诉它要继续的任务标题。","arrow")+
+    (context?.can_launch&&online()&&!context.abbreviated ?
+      '<div class="next-action access"><h3>在此项目使用 Codex</h3>'+button("预览执行","launchPreview","primary","arrow")+'</div>':
+      callout("下一步",item.count?item.next:"在已连接工具中打开这个项目，告诉它要继续的任务标题。","arrow"))+
     (item.count?pairs([["执行记录",item.count+" 次"],["工作成果",info.files+" 个文件"],["自动检查",info.checks+" 项"],["复核",info.reviews+" 次"]]):"")+
     details(pairs([["任务编号",item.id],["执行编号",item.run||"尚未执行"],["修订",item.revision]]))+
     (footer?group(footer):""),{item});
@@ -341,6 +347,36 @@ async function doAction(cmd) {
   if(key==="filter") {$("#toast").hidden=true;filter=arg;offset=0;return render()}
   if(key==="prev"||key==="next") {offset=Math.max(0,offset+(key==="prev"?-24:24));await render();$("#workspace").scrollTop=0;return}
   switch(key) {
+    case "chooseScope":
+      openDialog("选择一个项目","<p>先核对文件夹和账号。此步骤不会启动任务。</p>"+
+        '<div class="list">'+model.projects.map((p,i)=>'<button type="button" class="row" data-do="grant-'+i+'">'+
+         icon("folder")+'<span class="rowBody"><strong>'+escapeText(p.name)+'</strong>'+
+         (p.label?'<span class="caption">'+escapeText(p.label)+'</span>':"")+'</span>'+icon("arrow")+'</button>').join("")+'</div>');
+      break;
+    case "grant": {
+      const selected=model.projects[Number(arg)];
+      const preview=await api("grant",{project:selected.id});
+      openDialog("允许项目使用 Codex？",
+        pairs([["项目",selected.name],["执行目录",preview.workspace],["使用账号","本机 Codex 的 ChatGPT 登录"]])+
+        "<p>已连接的工具将能在此目录和子目录中发起、排队和续接任务。Codex 可以修改文件，执行会消耗订阅额度。请只选择可信目录。</p>"+
+        '<label class="consent"><input id="included" type="checkbox"><span>我已确认账号和可用额度，允许在这个项目后台执行。</span></label>'+
+        '<p class="small">不会转到其他收费通道。可在「连接工具」撤销这次设置。</p>'+
+        group(button("取消","close")+button("确认授权","confirm","primary")),
+        {action:"grant",params:{project:selected.id,apply:preview.token}});
+      break;
+    }
+    case "launchPreview": {
+      const {item}=popup;
+      const params={project,task:item.id,revision:item.revision};
+      const preview=await api("launch",params);
+      const steps=[["任务",preview.title],["执行目录",preview.folder],["原始要求",preview.goal],
+        ...preview.corrections.map((text,i)=>["更正 "+(i+1),text])];
+      if(preview.acceptance)steps.push(["验收条件",preview.acceptance]);
+      confirmBox("交给 Codex 执行？","会使用本机的 ChatGPT 订阅额度。Codex 可以读写项目文件并运行检查，关闭窗口后任务仍会继续。",
+        steps,
+        "开始执行",{action:"launch",params:{...params,apply:preview.token}});
+      break;
+    }
     case "scan": return renderModels(++loadId,true);
     case "revise": {
       const item=popup.item;
@@ -406,11 +442,19 @@ async function doAction(cmd) {
     }
     case "confirm": {
       const {action,params}=popup;
+      if(action==="grant"){
+        if(!$("#included",surface).checked)throw Error("请先确认订阅额度与后台执行范围。");
+        params.confirmed=true;
+      }
       const result=await api(action,params);
       dialog.close();
       if(action==="register"){project=result.project;page="work";offset=0;filter=query=""}
       await refresh();
-      if(action==="connect"){
+      if(action==="grant"){
+        toast("已授权，可在项目中预览未开始的任务");
+      } else if(action==="launch"){
+        toast("已交给 Codex，刷新可查看进度");
+      } else if(action==="connect"){
         const h=model.hosts.find(item=>item.id===params.host);
         const test=await api("check",{host:h.id});
         openDialog(h.name+" 已配置",callout(test.reason,test.bridge?

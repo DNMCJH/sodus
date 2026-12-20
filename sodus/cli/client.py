@@ -134,6 +134,8 @@ def call(method: str, path: str, body: dict | None = None, retries: int = 2, *, 
             needs.append("project_context_v1")
         if path == "/tasks" and "cwd" in body:
             needs.append("task_origin")
+        if path == "/runs" and "first_revision" in body:
+            needs.append("first_dispatch")
         if needs:
             available = call("GET", "/health").get("capabilities", [])
             for capability in needs:

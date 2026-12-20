@@ -15,7 +15,7 @@ import sysconfig
 import time
 import webbrowser
 
-from . import config, daemon, db, discovery, handoff, onboarding, project_context, routes, setup_changes, work
+from . import automation, config, daemon, db, discovery, handoff, onboarding, project_context, routes, setup_changes, work
 from .cli import client
 from .server import _QuietServer
 
@@ -129,6 +129,57 @@ def _task(project, data):
     return tid,match[0]
 
 
+def _can_launch(project):
+    policy = automation.settings() or {}
+    name = "native-codex"
+    return bool(policy.get("level") == 2 and policy.get("routes") == [name]
+                and policy.get("billing") == ["subscription"]
+                and policy.get("roots") == [str(project["primary"])]
+                and routes.native_auto(name) and routes.background_allowed(name))
+
+
+def _grant(project, data):
+    if (automation.settings() != {"level": 1} or config.role_defaults()["executor"][0]
+            or onboarding.host_info("codex")["connection"] != "configured"):
+        raise ValueError("existing project policy cannot be replaced")
+    apply = _text(data, "apply", 64) if "apply" in data else None
+    if apply and data.get("confirmed") is not True:
+        raise ValueError("project consent required")
+    return onboarding.configure("codex", workspace=project["primary"], billing="subscription",
+                                background=True, included=True, apply=apply)
+
+
+def _launch(project, data):
+    if not _can_launch(project) or _service() != "on":
+        raise ValueError("work is not enabled for this project")
+    tid, item = _task(project, data)
+    if (item["runs"] or item["historical"] or item["state"] != "active"
+            or item["revision"] != data.get("revision")):
+        raise ValueError("task changed")
+    folder = project["primary"]
+    stat = folder.stat()
+    request = dict(candidates=["native-codex"], billing=["subscription"])
+    selected = client.call("POST", "/dispatch/preview", request)["selected"]
+    if not selected:
+        raise ValueError("Codex unavailable")
+    grant = automation.authorize(folder, selected)
+    token = hashlib.sha256(json.dumps([tid, item["revision"], project["id"], str(folder),
+                                      stat.st_dev, stat.st_ino, selected["fingerprint"], grant]).encode()).hexdigest()
+    if "apply" not in data:
+        current = db.get_task(tid)
+        if not current or current["revision"] != item["revision"]:
+            raise ValueError("task changed")
+        return dict(folder=str(folder), token=token, title=item["title"], goal=current["goal"],
+                    acceptance=current.get("acceptance") or "",
+                    corrections=[r["correction"] for r in db.task_revisions(current)])
+    if _text(data, "apply", 64) != token:
+        raise ValueError("task or grant changed")
+    request["expected"] = selected["fingerprint"]
+    run = client.call("POST", "/runs", dict(task_id=tid, cwd=str(folder), dispatch=request,
+                      first_revision=item["revision"], request_id=f"window-{tid}-{item['revision']}"))
+    return {"id":run["id"]}
+
+
 def action(data):
     """Allowlisted operations. Bind mutations to the exact local target shown in the preview."""
     setup_changes.guard()
@@ -161,6 +212,10 @@ def action(data):
     if kind == "register":
         return _register(data)
     project = _project(data)
+    if kind == "grant":
+        return _grant(project,data)
+    if kind == "launch":
+        return _launch(project,data)
     if kind == "work":
         return _list(data,project)
     if kind == "decisions":
@@ -203,6 +258,7 @@ def action(data):
             raise ValueError("task changed")
         changes = db.task_revisions(task)
         return dict(goal=task["goal"][:4000], acceptance=(task["acceptance"] or "")[:2000],
+                    can_launch=not item["runs"] and item["state"] == "active" and _can_launch(project),
                     latest=changes[-1]["correction"][:2000] if changes else None,
                     abbreviated=len(task["goal"])>4000 or len(task["acceptance"] or "")>2000
                     or bool(changes and len(changes[-1]["correction"])>2000))
@@ -271,6 +327,12 @@ class Handler(BaseHTTPRequestHandler):
             message = "操作未完成。请检查本机设置后重试。"
             if isinstance(exc,ValueError) and "changed" in str(exc):
                 message = "内容已变化，请刷新并重新确认。"
+            elif isinstance(data,dict) and data.get("action")=="grant":
+                message = "无法安全地更新权限。请检查 Codex 连接和已有项目设置。"
+            elif isinstance(data,dict) and data.get("action")=="launch":
+                message = "未确认启动结果。请刷新任务列表核对状态，再检查项目权限和本机服务。"
+            elif isinstance(data,dict) and data.get("action")=="revise":
+                message = "无法保存更正。任务可能正在运行或已被更新，请刷新查看。"
             elif isinstance(data,dict) and data.get("action")=="register":
                 message = "请填写本机已有的项目文件夹完整路径。"
             elif isinstance(data,dict) and data.get("action") in ("connect","undo"):

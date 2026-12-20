@@ -358,7 +358,7 @@ class Handler(BaseHTTPRequestHandler):
                 200,
                 {
                     "ok": True,
-                    "capabilities": ["request_id", "task_context_v1", "continue_run", "full_handoff", "harness_capabilities", "task_revisions", "assessments", "dispatch", "plan_schedule", "queue", "plan_review_route", "project_context_v1", "work_v1", "handoff_run", "task_origin"],
+                    "capabilities": ["request_id", "task_context_v1", "continue_run", "full_handoff", "harness_capabilities", "task_revisions", "assessments", "dispatch", "plan_schedule", "queue", "plan_review_route", "project_context_v1", "work_v1", "handoff_run", "task_origin", "first_dispatch"],
                     "version": config.VERSION,
                     "pid": os.getpid(),
                     "profile": config.active_profile(),
@@ -761,6 +761,13 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/runs":
             try:
                 reserved = {"submitted_clock": time.monotonic()}
+                if "first_revision" in body:
+                    first = body["first_revision"]
+                    if (type(first) is not int or first < 0 or not body.get("dispatch")
+                            or not body.get("request_id") or not automation.settings()
+                            or body.get("continue_run")):
+                        raise ValueError("first_revision requires a scoped dispatch")
+                    reserved["first_revision"] = first
                 if "request_id" in body:
                     rid, replay = db.reserve_run(body)
                     if replay:

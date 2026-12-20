@@ -959,6 +959,11 @@ def _insert_run(
         if admission:
             from . import project_context
             project_context.guard_task_project(task_id, cwd, connection=c)
+            first = admission.get("first_revision")
+            if first is not None and (first != revision or c.execute(
+                    "SELECT 1 FROM run WHERE task_id=? AND workspace_id=? LIMIT 1",
+                    (task_id, config.workspace_id())).fetchone()):
+                raise RequestConflict("first run already claimed or task changed")
         c.execute(
             "INSERT INTO run(id, workspace_id, task_id, agent, cwd, parent_run_id, note,"
             " kind, effort, model, route, provider, profile, owner_pid, owner_host, started_at, task_revision)"
