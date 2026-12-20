@@ -29,7 +29,7 @@
 | `sodus stats` | 今日概览：花费、用量、缓存命中 | `sodus stats` |
 | `sodus mcp` | stdio MCP server（Claude Code / DSH 接） | `sodus mcp` |
 | `sodus serve` | 前台跑 HTTP daemon | `sodus serve --port 4199` |
-| `sodus migrate-home` | 把 `~/.sodus` 复制到 `~/.sodus` 并校验；默认 dry-run，`--apply` 才落地 | `sodus migrate-home` |
+| `sodus migrate-home` | 把 `~/.nodus` 复制到 `~/.sodus` 并校验；默认 dry-run，`--apply` 才落地 | `sodus migrate-home` |
 | `sodus debug <name>` | 31 个低频/诊断命令，见下 | `sodus debug lineage ses-abc123` |
 
 ## 项目上下文与归属
@@ -122,7 +122,7 @@ sodus work task-… --defer-until 2028-01-05T09:00+08:00 --reason "等待样本"
 }
 ```
 
-3. 用 `sodus debug capabilities --route native-codex` 检查具体配置。明确选择 `native-codex`、`native-claude`、`native-dsh` 或 `native-opencode` 才会走个人入口。原生路由不加入常规自动候选，不要为其设置同名自定义端点。沿用厂商的无交互权限，可能无法执行需要弹窗批准的操作。各 Harness 自己可能写会话与缓存。托管的 Codex 和 Claude 使用独立配置，DSH 和 OpenCode 可能本来就共用个人目录。
+3. 用 `sodus debug capabilities --route native-codex` 检查具体配置。明确选择 `native-codex`、`native-claude`、`native-dsh` 或 `native-opencode` 才会走个人入口。可以单独授权默认宿主参与自动选择，详见下文的订阅与派工设置。请勿为原生路由设置同名自定义端点。沿用厂商的无交互权限，可能无法执行需要弹窗批准的操作。各 Harness 自己可能写会话与缓存。托管的 Codex 和 Claude 使用独立配置，DSH 和 OpenCode 可能本来就共用个人目录。
 4. 非默认目录用单个厂商条目中的 `home` 指向已有绝对路径。其次读取 `CODEX_HOME`、`CLAUDE_CONFIG_DIR`、`DSH_HOME`、`OPENCODE_CONFIG_DIR`，最后使用常规位置。DSH 优先查找 PATH 中的 `dsh`，可用 `SODUS_DSH_BIN` 指定程序或 JS 入口，JS 入口支持 `SODUS_NODE`。原生 DSH 当前仍需要现有密钥配置中的 `DEEPSEEK_API_KEY`。Sodus 不复制宿主的私人记忆和其他提供方的密钥。扫码登录、插件和依赖外部环境变量的 MCP 在无交互模式下可能不可用。
 5. 派工会触发实际模型调用。用 `sodus run task-… --route native-codex --cwd .` 启动新会话。要续接已记录的工作执行，用 `sodus run --continue run-… --note "继续检查第二组样本"`。未经确认的原生会话不会回退到新的提供方。个人会话文件可用 `sodus debug resume codex:… --route native-codex --note "…"`，默认分叉，追加到本人会话需显式 `--in-place`。DSH 不支持原生分叉。OpenCode 可按 run 续接，未接入个人历史扫描。
 6. 用 `sodus debug capabilities --run-id run-…` 读取执行证据。配置目录指纹相同只说明路径相同。会话 ID 相同仍可能发生厂商上下文压缩。工具列表、实际调用、缓存用量分开看。模型别名不足以确认具体日期版本，无法传给 CLI 的 DSH 型号或推理档位会被拒绝。
@@ -205,8 +205,8 @@ sodus debug dispatch native-pi --billing local --input-kind text
 ```powershell
 sodus memory dream --dry-run --json
 sodus memory dream --now --limit 50 --json
-sodus memory reindex --project A:\path\project
-sodus memory rollback --to 2 --project A:\path\project
+sodus memory reindex --project .
+sodus memory rollback --to 2 --project .
 ```
 
 `dream --now` plans, extracts and counts evidence into staged candidates. The daemon
@@ -296,7 +296,7 @@ HTTP 只读 `GET /handoff?cwd=...`、`GET /handoffs`、`GET /handoff/check?cwd=.
 
 新安装未绑定默认执行工具。指定具体的 `routing.default` 后，未单独设置的规划工具会沿用它。规划和复核需要支持只读的入口。不要用 `auto` 充当具体规划者。原来的自定义名称和已选择的角色不需要重命名。
 
-在 `routing.usage` 中按提供方标明用途。明确指定 `interactive` 会阻止非交互执行，`manual` 只允许直接运行。订阅用于自动工作时，必须同时有 `background` 使用资格和 `routing.included_available` 中的额度确认。额度不构成后台授权。变更后旧预览和排队选择失效。以供应商允许的范围和账户实际余量为准。
+在 `routing.usage` 中按提供方标明用途。明确指定 `interactive` 会阻止非交互执行，`manual` 只允许直接运行。订阅用于排队或后台工作时，必须同时有 `background` 使用资格和 `routing.included_available` 中的额度确认。额度不构成后台授权。变更后旧预览和排队选择失效。以供应商允许的范围和账户实际余量为准。
 
 受管 Codex 默认限制在工作区内写入，只读时请求只读沙箱。受管 Claude Code 遇到未获许可的操作将拒绝，受管 OpenCode 不再自动同意操作。只读任务对 DSH、OpenCode 会拒绝启动。规划目录隔离失败时保留原件，不退回原目录执行。配置或目录锁不能取代操作系统的安全隔离。
 
@@ -500,6 +500,39 @@ sodus plan resume <id> --wait
 `schedule` 不创建任务。0.15 的优先级为节点 `--assign`、整体 `--route`、原节点 `route_hint`。0.14 及更早版本优先使用节点提示。计划里的每条路由仍按自身配置运行，可能有提供方回退链。预览列出端点及计费声明，实际可用性和预算在启动时检查。执行要求原有的人工批准。节点按依赖顺序串行，直接前驱的交接按所属任务、执行 ID 和摘要读取。指定 `verified_deps` 才会要求相应前驱通过机器验收。请勿在交接中存放敏感信息。
 
 失败后查看每个节点的 `run_id`。重启不会自动补发。显式 `resume` 仅用于有原分配记录的已批准失败计划。已完成节点跳过，未启动的节点可以继续。无法确认的执行、已有失败执行、已修订任务或已变更的待执行路由配置都会阻止恢复。此时先核对原记录，必要时使用 `sodus plan replan <id> --feedback TEXT` 创建新版本并重新审查。新计划不会覆盖旧计划。
+
+## 订阅与派工
+
+### 同一个工具的两种用法
+
+只需要找回、记录和更正时，连接即可。后台工作需要额外的权限。新用户可在工作台选择「模型与权限 → 选择项目」，逐项确认目录和订阅使用范围。当前图形向导适用于一个已连接的 Codex 和一个项目。用户确认后，已连接工具可以按 L2 规则在该项目派工。工作台只提供未启动任务的首次执行入口。预览显示原要求、全部更正、验收条件与文件夹。更正、切换目录、撤回授权或已经开始执行后，旧预览不可重用。
+
+已有本机配置的用户，若只想让一次明确的 `--route auto` 请求使用原生 Codex，可合并以下字段。保留其他配置，尤其是已有的 `automation` 和费用限制。
+
+```json
+{
+  "harnesses": {"codex": {"native": true}},
+  "routing": {
+    "default": "native-codex",
+    "billing": {"native-codex": "subscription"},
+    "usage": {"native-codex": "on_request"}
+  }
+}
+```
+
+此选项仅适用于已登录 ChatGPT 的原生 Codex。启动时检查登录与自定义提供方。不会推断剩余额度，也不授权排队、定时、长期目标或使用其他付费通道。原来的 L1 仍然禁止派工。L2/L3 要求在所授权的文件夹中使用已确认的候选、预览指纹和请求号，详见[接入规则](mcp.md#授权与连接更新)。
+
+配置中的 `routing.priority` 使用「路线名 → 整数」映射，数值越大越优先。资格、预算和必要能力限制仍然生效。自动评分对订阅有小幅偏好，实际调用不保证免费。DSH 当前需要 API 密钥。即使账号已订阅，也应单独核对该密钥的结算方式，向导不把它当成本地模型或已确认的订阅额度。
+
+### 诊断和排队
+
+在项目目录运行 `sodus debug dispatch native-codex --compare "核对验收条件"`。这只做预览。单次可用、后台允许、实际启动、成功交付分别核对。若 CLI 报告需要宿主确认，先在交互会话操作，或直接在工作台保存并读回。请勿将全局权限设为自动批准来排查单个工具。
+
+- 使用 `sodus models` 查看目录。用 `sodus debug capabilities --run-id <执行编号>` 核对发送型号与宿主回执。OpenCode v2 只在会话、目录、时间和计数都吻合时补充型号和上下文压缩用量。它不能证明中转服务的上游实现。历史查询不会重写原账单。
+- `routing.system_proxy_hosts` 接受明确的 HTTPS 主机名列表。仅匹配的目录和计量请求使用当前进程的 HTTPS 代理。外部建议服务默认关闭；启用 `routing.external_advisor` 可能向外部服务发送任务描述。仅本地或有限制的路由策略不使用该服务。
+- Windows 可选 `concurrency.windows_min_commit_mib`，设为正整数后，当进程可继续提交的内存低于该值时，停止接纳新执行。等待中的任务保持排队，不中断已在运行的程序。用 `sodus debug queue` 查看原因。
+- `harnesses.codex.worker_disabled_mcp` 是可选的服务名列表，仅用于本机 Codex 子进程，不修改宿主设置。变更后请重做预览。登录文件或所选密钥变化可能使原生续接失效；此时先检查账号和已完成的副作用。
+
 ## 模型目录与更新
 
 运行 `sodus models` 查看本地快照，`sodus models --refresh --json` 立即重新读取。连接的 Agent 可以通过 `sodus_context` 和 `sodus_capabilities` 查看目录变化。模型列表是候选信息，实际访问要看登录、授权、协议和运行回执。发现一个模型不会改动已有路线，也不会调用模型或自动购买额度。
@@ -513,3 +546,21 @@ sodus plan resume <id> --wait
 ```
 
 如需服务端目录，将已经配置好、允许访问的服务商名称加入 `providers`。仅对名单中的端点使用该服务商的密钥发送模型列表 GET 请求，支持 HTTPS 和本机回环 HTTP，拒绝重定向。标记为 local 的服务商只接受回环地址。每五分钟检查本地目录，服务端列表成功后至少间隔一天，失败至少间隔一小时，手动刷新除外。失败时保留上次结果并显示错误。更新中报告新增、未列出与元数据变化，标价变动只作提示，不用于结算。
+
+只列目录的端点使用 `protocol: catalog`，不接受执行。托管 OpenCode 采用独立进程配置，以所选提供方为准。OpenAI 兼容聊天使用 `openai` 与 `wire_api: chat`，Gemini 原生流使用 `gemini` 与 `wire_api: gemini`。在提供方的 `model` 中按 `sodus-提供方名/型号` 固定模型，按服务商支持的实际窗口填写可选的 `limits` 对象，包含整数 `context` 和 `output`。保留足够的输入空间。请勿把模型官网的最大值直接当成每个中转站的承诺。
+
+### 事实评测
+
+查证文献、核实出处等任务会独立比较准确率和答错倾向。工程测试通过率不能替代事实证据。运行 `sodus route-for "核实论文出处" --json` 可在 `recommend.scoring` 查看判断依据。指定的执行路由不会被自动换掉。新模型需先作为可用路由接入，榜单不会创建账户、添加付费通道或运行模型。
+
+- 默认离线。可让本地评测程序在 Sodus 数据目录原子更新 `factual-checks.json`。每批使用同一题集、同一判分规则，`tested_at` 为 Unix 秒。每行至少 30 题，其中至少 5 题未答对。需要至少两个匹配的模型和档位组合才能比较。格式示例使用虚构数据。
+
+  ```json
+  {"suite":"example-v1","tested_at":0,"results":[
+    {"model":"model-a","effort":"high","correct":80,"wrong":5,"abstained":15},
+    {"model":"model-b","effort":"high","correct":85,"wrong":10,"abstained":5}
+  ]}
+  ```
+
+- 可选的 [Artificial Analysis API](https://artificialanalysis.ai/data-api/docs/reference) 需要能读取分项的 Pro+ 权限。仅当后台环境设置 `SODUS_AA_API_KEY` 时才自动更新。启动时和每 6 小时检查缓存，成功后 24 小时内不再请求。仅获取列表，不发送任务或配置。接口失败保留上次有效快照。两种来源都在 14 天后失效，本地样本足够时优先使用，跨来源不混排。
+- 模型 ID 与推理档位都要匹配。未指定档位时仅接受本地 `default` 或明确的非推理模型。条件幻觉率为答错数除以答错与弃答之和。比较指标为正确率减去全题答错率，每条路线相对候选均值的加减分上限为 0.06。缺数据不调分。工作区已验收的执行记录继续随任务更新，换模型后排除旧型号的运行记录。

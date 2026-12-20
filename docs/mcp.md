@@ -199,49 +199,18 @@ sodus mcp install --uninstall --host claude
 
 默认检查原有四个宿主，另加配置中已启用原生入口的 Pi 和 Antigravity。未配置目录的 DSH 可能跳过。`--check` 输出 `configured/missing/drift/disabled/remote`。`configured` 仅表示配置匹配。检查到显式停用或同名远程连接时，安装与检查都返回 1，并保留对应条目。删除仍需显式 `--uninstall`。检查到多处同名 DSH 入口时拒绝自动合并。Codex 仅改父表启动字段，解析后对比其余设置，无法保留时拒绝写入。Codex 写 `~/.codex/config.toml` 的 `[mcp_servers.sodus]`，Claude 写 `~/.claude.json` 的 `mcpServers.sodus`，DSH 写 `$DSH_HOME/cordis.patch.yml` 的 insert 项；启动命令为当前 Python 解释器的绝对路径（Windows 优先用同目录的 `pythonw.exe`），参数为 `["-m", "sodus", "mcp"]`。请先安装本项目（`python -m pip install -e .`），再重启宿主。
 
-## 接进 Claude Code
+## 接入 Claude Code 和 DeepSeek Harness
 
-项目根目录的 `.mcp.json`：
+Windows 安装用户可以在工作台的「连接工具」选择目标工具。使用命令行时，先运行以下一条预览命令，核对变更位置。确认后在同一条命令后追加 `--apply` 和本机显示的预览码。
 
-```json
-{
-  "mcpServers": {
-    "sodus": {
-      "type": "stdio",
-      "command": "A:\\Anaconda\\python.exe",
-      "args": ["-m", "sodus", "mcp"],
-      "env": {
-        "PYTHONPATH": "A:\\VScode\\Code\\Projects\\sodus"
-      }
-    }
-  }
-}
+```sh
+sodus setup --host claude
+sodus setup --host dsh
 ```
 
-用 `pip install -e .` 装过的话，`command` 可以直接写 `sodus`、`args` 写 `["mcp"]`，
-`PYTHONPATH` 也可以省掉。GUI 客户端的 PATH 往往和终端不同，文档里用绝对路径更稳。
+Claude Code 的全局连接与项目中的 `.mcp.json` 可能同时存在。DSH 的连接使用用户配置根目录的 `cordis.patch.yml`，注册在 `insert` 列表中。向导会使用当前安装的启动程序，避免图形客户端的 PATH 指向另一个 Python。
 
-## 接进 DSH
-
-在 `A:\dsh\home\cordis.patch.yml` 里追加（注意必须是 `insert:` 数组，否则会被当成
-"修改一个不存在的条目"而静默跳过）：
-
-```yaml
-- insert:
-    - name: '@deepseek-ai/dsh-mcp-client'
-      config:
-        serverName: sodus
-        transport: stdio
-        command: 'A:\Anaconda\python.exe'
-        args: ['-m', 'sodus', 'mcp']
-        env:
-          PYTHONPATH: 'A:\VScode\Code\Projects\sodus'
-        toolCallTimeoutMs: 600000
-```
-
-重启 DSH 后工具会以 `mcp__sodus__sodus_task_create` 这样的名字出现。
-`toolCallTimeoutMs` 要覆盖 `wait=true` 的等待时间；DSH 启动子进程时会清掉
-`*_KEY` / `*_TOKEN` / `*_SECRET` 环境变量，但 Sodus 不需要任何密钥。
+用 `sodus setup --host dsh --check` 检查本机桥接。换成 Claude 时使用 `--host claude`。宿主重新加载后应能查到 Sodus 工具。若宿主只开放读取，先在工作台里保存，再用新会话核对标题和最后一次更正。不要为解决写入确认问题给整个工具集合放开权限。
 
 ## 手动验证
 
