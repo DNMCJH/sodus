@@ -15,7 +15,7 @@ import sysconfig
 import time
 import webbrowser
 
-from . import config, daemon, db, handoff, onboarding, project_context, setup_changes, work
+from . import config, daemon, db, discovery, handoff, onboarding, project_context, routes, setup_changes, work
 from .cli import client
 from .server import _QuietServer
 
@@ -137,6 +137,14 @@ def action(data):
         return {}
     if kind == "summary":
         return summary()
+    if kind == "models":
+        sources = discovery.refresh(force=True) if data.get("refresh") is True else discovery.view()
+        executor = config.role_defaults()["executor"][0]
+        route = routes.resolve(executor) if executor else None
+        return dict(sources=sources, billing=routes.billing_source(route.primary) if route else None,
+                    usage=routes.usage_scope(route.primary) if route else None,
+                    background=bool(route and routes.background_allowed(route.primary)),
+                    automatic=bool(route and routes.native_auto(route.name)))
     if kind == "start":
         if _service() in ("old","other"):
             raise ValueError("different service")
@@ -163,8 +171,21 @@ def action(data):
         title = _text(data,"title",120)
         request = _text(data,"request",100)
         task = client.call("POST","/tasks",dict(request_id=request, project=project["id"],
-                           title=title, goal=_text(data,"goal",2000)))
+                           title=title, goal=_text(data,"goal",2000),
+                           acceptance=_text(data,"acceptance",1000,True)))
         return {"id":task["id"]}
+    if kind == "revise":
+        if _service() != "on":
+            raise ValueError("service unavailable")
+        tid, item = _task(project, data)
+        if data.get("run") != item["run_id"] or item["historical"]:
+            raise ValueError("task changed")
+        payload = dict(request_id=_text(data,"request",100), expected_revision=data.get("revision"),
+                       correction=_text(data,"correction",2000))
+        if acceptance := _text(data,"acceptance",1000,True):
+            payload["acceptance"] = acceptance
+        row = client.call("POST",f"/tasks/{tid}/revisions",payload)
+        return {"revision":row["revision"]}
     if kind == "answer":
         did = _text(data,"decision")
         revision = _text(data,"revision")

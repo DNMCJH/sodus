@@ -1,8 +1,9 @@
 "use strict";
 const $ = (selector, base = document) => base.querySelector(selector);
 const main = $("#main"), dialog = $("dialog"), surface = $("#surface");
-const labels = {work:"我的工作", decisions:"待决定", tools:"连接工具"};
+const labels = {work:"我的工作", decisions:"待决定", tools:"连接工具", models:"模型与权限"};
 const paths = {
+  models:"M3 6h9m4 0h5M3 18h3m4 0h11M3 12h4m4 0h10 M16 6a2 2 0 1 1-4 0 2 2 0 0 1 4 0M10 18a2 2 0 1 1-4 0 2 2 0 0 1 4 0M11 12a2 2 0 1 1-4 0 2 2 0 0 1 4 0",
   circle:"M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0",
   dashed:"M9.2 3.45a9 9 0 0 1 5.6 0M17 4.5a9 9 0 0 1 3.5 4.3M21 11.5a9 9 0 0 1-1.6 5.6M17.55 19.1a9 9 0 0 1-5.5 1.9M9.5 20.65a9 9 0 0 1-4.9-3.45M3.35 14.5a9 9 0 0 1 .1-5.6M4.6 6.85a9 9 0 0 1 2.25-2.25",
   half:"M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0M12 6v12a6 6 0 0 0 0-12",
@@ -100,7 +101,7 @@ function rail() {
   const serviceNames = {on:"本机服务运行中",off:"服务未启动",old:"服务待更新",other:"服务目录不匹配"};
   $("#service").innerHTML='<div class="serviceInfo"><span class="dot '+(online()?"ok":"warn")+'"></span>'+serviceNames[model.service]+
     (model.service==="off"?button("启动","start","link"):"")+'</div><small>Sodus '+escapeText(model.version)+'</small>';
-  const selected=page!=="tools"&&projectData();
+  const selected=(page==="work"||page==="decisions")&&projectData();
   $("#breadcrumb").innerHTML=icon(page)+'<span>'+labels[page]+'</span>'+
       (selected?icon("arrow")+'<span class="ellipsis">'+escapeText(selected.name)+'</span>':'');
 }
@@ -110,8 +111,8 @@ function renderTools() {
   const split=found.length>0&&found.length<hosts.length;
   if(!filter || !split) filter=split?"here":"all";
   const visible=filter==="here"?found:hosts;
-  const title=connected.length?"已连接 "+connected.length+" 个工具":"从常用的工具开始";
-  const introText=connected.length?"连接设置会保留在这台电脑上。换个工具，也可以接着之前的工作。":"选择一个工具，沿用现有账号。你可以随时撤销连接。";
+  const title=connected.length?"已配置 "+connected.length+" 个工具":"从常用的工具开始";
+  const introText=connected.length?"在新会话中问「上次的工作做到哪了？」来确认连接。":"连接你在用的工具，换个会话也能找回任务、补充要求和验收记录。";
   let html=intro(title,introText);
   html+='<div class="toolbar">'+(split?segment({here:"本机已发现",all:"全部工具"},filter):
     '<span class="section-caption">'+(found.length?"这台电脑上的工具":"支持的工具")+'</span>')+
@@ -126,6 +127,10 @@ function renderTools() {
       (description?'<span class="caption '+(linked?'ok':'')+'">'+escapeText(description)+'</span>':'')+
       '</span><span class="connect-action">'+label+icon(canLink?"plus":"arrow")+'</span></button>';
   }).join("")+'</div>';
+  if(connected.length&&!model.projects.length){
+    html+='<section class="section next-action"><div><h3>记录第一件工作</h3><p>选一个项目文件夹，保存一条要继续的任务。</p></div>'+
+      button("添加项目","add","primary","plus")+'</section>';
+  }
   const role=model.roles;
   if (role.executor.route||role.planner.route||role.plan_review.route) {
     const same = role.executor.known && role.executor.route===role.planner.route && role.planner.route===role.plan_review.route;
@@ -138,6 +143,44 @@ function renderTools() {
       "在工具里新开会话，就可以试着记录或找回任务。":"连接时不调用模型，也不会授权后台执行。")+'</span></p>';
   }
   main.innerHTML=html;
+}
+function modelSource(name,row) {
+  const id = model.hosts.find(h=>h.id===name)?.name || name.replace(/^provider:/,"");
+  const origin = ({configuration:"本机配置",host_cache:"工具缓存",endpoint:"服务商目录"})[row.kind];
+  const status = row.error ? (row.updated?"读取失败，保留上次记录":"暂时无法读取") :
+    row.stale ? "超过 7 天未更新" : row.updated ? new Date(row.updated*1000).toLocaleString("zh-CN",{month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"}) : "";
+  const list = Object.entries(row.models).map(([key,meta])=>{
+    const change = row.added?.includes(key)?"新增":row.changed?.includes(key)?"有变化":"";
+    const stats = [change,meta.context?meta.context.toLocaleString()+" 上下文":"",meta.efforts?.join(" / ")].filter(Boolean);
+    return '<li><span>'+escapeText(key)+'</span><small>'+escapeText(stats.join(" · "))+'</small></li>';
+  });
+  for(const key of row.missing||[]) list.push('<li><span>'+escapeText(key)+'</span><small>本次未列出</small></li>');
+  const image=model.hosts.some(h=>h.id===name)?'<img class="tool-logo '+name+'" alt="" src="/icons/'+name+'.svg">':icon("tools");
+  return '<details class="model-source"><summary>'+image+'<span class="rowBody"><strong>'+escapeText(id)+
+    '</strong><span class="caption">'+escapeText(origin+" · "+status)+'</span></span><span class="row-stamp">'+
+    Object.keys(row.models).length+' 个模型</span>'+icon("arrow")+'</summary>'+
+    (row.error?'<p class="small">检查该工具的连接和账号权限。'+escapeText(row.error)+'</p>':"")+
+    '<ul>'+list.join("")+'</ul></details>';
+}
+async function renderModels(mark,update=false) {
+  const data = await api("models",{refresh:update});
+  if(mark!==loadId||page!=="models")return;
+  const billing=({subscription:"订阅账号",api:"按量 API",relay:"中转服务",local:"本地模型",credits:"点数"})[data.billing]||"计费来源未确认";
+  const role=model.roles.executor;
+  const title = role.route?role.label+" · "+billing:"尚未选择执行工具";
+  const access = model.automation!==null&&model.automation<2?"当前仅连接工具，未授权派工。":
+    !role.route?"可以先记录和找回任务。需要委派时，再选择执行工具和计费方式。":
+    data.automatic&&data.usage==="on_request"?"本次任务可自动选择订阅。没有授权无人值守执行，剩余额度以服务商为准。":
+    data.background?"此通道允许后台使用，实际派工仍受项目和费用设置限制。":"此通道未获后台授权。请在派工前核对使用范围。";
+  let html=intro("模型与权限","查看默认执行方式和各工具发现的模型。")+
+    callout(title,access,"lock")+
+    '<div class="toolbar"><h3>模型来源</h3>'+button("检查更新","scan","link","refresh")+'</div>';
+  const sources=Object.entries(data.sources);
+  html+=sources.length?sources.map(([name,row])=>modelSource(name,row)).join(""):
+    empty("models","还没有目录","先连接工具，或配置模型来源后检查更新。",button("连接工具","page-tools","secondary"));
+  html+='<p class="footnote">'+icon("clock")+'<span>检查时读取本机配置和已允许的服务商目录。列出型号不代表账号已获使用权限，也不会切换当前模型。</span></p>';
+  main.innerHTML=html;
+  if(update)toast(sources.some(([,r])=>r.error)?"部分来源未更新":"已检查模型目录");
 }
 function homePage() {
   const choose=model.projects.length>0;
@@ -183,6 +226,7 @@ async function render() {
   const mark=++loadId;
   rail();
   if(page==="tools"){renderTools();return}
+  if(page==="models"){return renderModels(mark)}
   if(!projectData()){homePage();return}
   const decisions=page==="decisions";
   if(!filter) filter=decisions?"open":"active";
@@ -236,15 +280,16 @@ async function openTask(item) {
   if(selected!==project||page!=="work")return;
   let footer="";
   if(!item.inspect_only) {
-    if(item.filing==="active") footer=button("稍后提醒","file-defer")+button("已在别处完成","file-elsewhere");
+    if(item.filing==="active") footer=button("稍后提醒","file-defer")+button("已在别处完成","file-elsewhere")+
+      (online()?button("补充要求","revise","primary"):"");
     else footer=button("恢复到当前工作","file-restore");
   }
   const info=item.evidence;
   const fields=context?[["原始要求",context.goal],["最新补充",context.latest],["验收条件",context.acceptance]].filter(f=>f[1]):[];
   openDialog(item.title, '<p>'+escapeText(item.state)+'</p>'+(fields.length?pairs(fields):"")+
     (context?.abbreviated?'<p class="small">此处为节选，完整记录请在原工具中查看。</p>':"")+
-    callout("下一步",item.next,"arrow")+
-    pairs([["执行记录",item.count+" 次"],["工作成果",info.files+" 个文件"],["自动检查",info.checks+" 项"],["复核",info.reviews+" 次"]])+
+    callout("下一步",item.count?item.next:"在已连接工具中打开这个项目，告诉它要继续的任务标题。","arrow")+
+    (item.count?pairs([["执行记录",item.count+" 次"],["工作成果",info.files+" 个文件"],["自动检查",info.checks+" 项"],["复核",info.reviews+" 次"]]):"")+
     details(pairs([["任务编号",item.id],["执行编号",item.run||"尚未执行"],["修订",item.revision]]))+
     (footer?group(footer):""),{item});
 }
@@ -274,6 +319,7 @@ function recordTask() {
   }
   openDialog("记录任务",field("title","简短标题","例如 核对导出文件",false,120)+
     field("goal","要完成的事","写下要求，供另一个会话接手",true,2000)+
+    field("acceptance","怎样算完成（可选）","例如，导出的文件名与原始文件一致",true,1000)+
     "<p class='small'>只保存到当前项目，不调用模型。</p>"+
     group(button("取消","close")+button("保存","saveTask","primary")),{request:crypto.randomUUID()});
 }
@@ -295,6 +341,21 @@ async function doAction(cmd) {
   if(key==="filter") {$("#toast").hidden=true;filter=arg;offset=0;return render()}
   if(key==="prev"||key==="next") {offset=Math.max(0,offset+(key==="prev"?-24:24));await render();$("#workspace").scrollTop=0;return}
   switch(key) {
+    case "scan": return renderModels(++loadId,true);
+    case "revise": {
+      const item=popup.item;
+      openDialog("补充要求","<p>"+escapeText(item.title)+"</p>"+
+        field("correction","补充或更正","新要求会保存在原记录之后",true,2000)+
+        field("acceptance","更新验收条件（可选）","留空保留原有条件",true,1000)+
+        group(button("取消","close")+button("保存更正","saveChange","primary")),{item,request:crypto.randomUUID()});
+      break;
+    }
+    case "saveChange": {
+      const {item,request}=popup;
+      await api("revise",{project,task:item.id,revision:item.revision,run:item.run,request,
+        correction:fieldValue("correction"),acceptance:$("#acceptance").value.trim()});
+      dialog.close();await render();toast("已保存，接手时将使用最新要求");break;
+    }
     case "add":
       toggleMenu(false);
       openDialog("添加项目","<p>填入当前电脑上的文件夹路径。Sodus 会找到它所属的项目。</p>"+
@@ -361,7 +422,7 @@ async function doAction(cmd) {
     }
     case "record": recordTask();break;
     case "saveTask":
-      await api("record",{project,title:fieldValue("title"),goal:fieldValue("goal"),request:popup.request});
+      await api("record",{project,title:fieldValue("title"),goal:fieldValue("goal"),acceptance:$("#acceptance").value.trim(),request:popup.request});
       dialog.close();filter="active";query="";offset=0;await render();toast("已保存，尚未执行");break;
     case "inspect": await openTask(rows[Number(arg)]);break;
     case "file": fileTask(arg);break;

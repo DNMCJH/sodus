@@ -46,6 +46,12 @@ def _sources():
     if not isinstance(settings, dict):
         return {}
     hosts = settings.get("harnesses", config.native_vendors())
+    # A query-only first connection has no execution profile. Check the live
+    # MCP registration rather than treating an old setup receipt as consent.
+    if "harnesses" not in settings and (config.HOME / "setup-history").is_dir():
+        from . import onboarding
+        hosts = [*hosts, *(h for h in LOCAL if h not in hosts and
+                          onboarding.host_info(h)["connection"] == "configured")]
     remote = settings.get("providers", [])
     out = {}
     for name in hosts if isinstance(hosts, list) else []:
