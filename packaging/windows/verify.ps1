@@ -53,6 +53,7 @@ Invoke-SodusSetup $installer ($quiet + @(('/DIR="' + $project + '"'))) -ExpectRe
 if ((Get-FileHash -LiteralPath $script).Hash -ne $originalHash -or
     (Test-Path -LiteralPath "$project/runtime")) { throw 'Existing project changed' }
 $install = $quiet + @(('/DIR="' + $app + '"'))
+New-Item -ItemType Directory -Path $app | Out-Null
 Invoke-SodusSetup $installer $install
 $cli = Join-Path $app 'sodus.cmd'
 $window = Get-SodusShortcut 'Sodus'

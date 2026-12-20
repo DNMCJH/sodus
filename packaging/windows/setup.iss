@@ -49,13 +49,34 @@ begin
             Available(ExpandConstant('{app}\runtime\pythonw.exe'));
 end;
 
+function ExistingFiles(const Folder: String): Boolean;
+var
+  Entry: TFindRec;
+begin
+  Result := False;
+  if FindFirst(AddBackslash(Folder) + '*', Entry) then
+  try
+    repeat
+      if (Entry.Name <> '.') and (Entry.Name <> '..') then
+      begin
+        Result := True;
+        Break;
+      end;
+    until not FindNext(Entry);
+  finally
+    FindClose(Entry);
+  end;
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := '';
-  if DirExists(ExpandConstant('{app}\runtime')) and
+  if ExistingFiles(ExpandConstant('{app}')) and
      not (FileExists(ExpandConstant('{app}\sodus.cmd')) and
+          FileExists(ExpandConstant('{app}\sodus-shell.cmd')) and
+          FileExists(ExpandConstant('{app}\runtime\python.exe')) and
           FileExists(ExpandConstant('{app}\runtime\sodus\__init__.py'))) then
-    Result := 'This folder already contains a different runtime. Choose an empty folder.'
+    Result := 'Choose an empty folder or your previous Sodus installation. Existing files will not be overwritten.'
   else if not RuntimeAvailable then
     Result := BusyMessage;
 end;
