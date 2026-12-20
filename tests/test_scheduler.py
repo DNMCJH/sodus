@@ -310,6 +310,34 @@ def test_interrupted_process_outlives_owner_then_reaps_without_auto_retry(farm,m
     assert not farm.worker.reap_orphans()
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows extended path resolution")
+def test_first_worker_creating_profile_parents_keeps_queued_route_identity(farm, monkeypatch):
+    import ntpath
+    from sodus import capabilities, dispatch
+
+    folder = capabilities.effective_home(agents.get("left"), "one")
+    assert not folder.parent.exists()
+    initial = dispatch.route_id("left")
+    resolve = ntpath._getfinalpathname
+
+    def during_creation(path):
+        try:
+            return resolve(path)
+        except FileNotFoundError:
+            if Path(path) == folder and not folder.parent.exists():
+                folder.parent.mkdir(parents=True)
+            raise
+
+    # Interleave the first worker's mkdir with a second request's path lookup.
+    with monkeypatch.context() as patch:
+        patch.setattr(ntpath, "_getfinalpathname", during_creation)
+        pending = dispatch.route_id("left")
+    assert folder.parent.is_dir()
+    folder.mkdir()
+    assert pending == initial == dispatch.route_id("left")
+    assert capabilities.home_id(folder) != capabilities.home_id(folder.with_name("another"))
+
+
 def test_stale_route_inside_wait_rechecks_budget_and_never_launches(farm,monkeypatch):
     from sodus import budget
     a,b,*_=farm.dirs

@@ -28,7 +28,13 @@ def effective_home(spec, provider_name, profile=None):
 
 
 def home_id(home: Path) -> str:
-    return hashlib.sha256(os.path.normcase(str(home.resolve())).encode()).hexdigest()[:16]
+    resolved = str(home.resolve())
+    # Concurrent mkdir can change PATH_NOT_FOUND to FILE_NOT_FOUND mid-resolve.
+    # Windows then leaves a transient device prefix. Recheck rather than strip
+    # a potentially meaningful prefix from a real device or junction target.
+    if os.name == "nt" and resolved.startswith("\\\\?\\") and not str(home).startswith("\\\\?\\"):
+        resolved = str(home.resolve())
+    return hashlib.sha256(os.path.normcase(resolved).encode()).hexdigest()[:16]
 
 
 def _count(path: Path, key: str) -> int | None:
