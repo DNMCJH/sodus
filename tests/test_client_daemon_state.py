@@ -57,3 +57,57 @@ def test_wrong_instance_never_receives_token_or_work(tmp_path, monkeypatch):
     monkeypatch.setattr(client.daemon, "health_info", lambda *a:{"ok":True, "home":"different"})
     with pytest.raises(RuntimeError,match="different state"):
         client.call("POST","/tasks",{"goal":"local only"})
+
+
+def test_dropped_first_health_response_does_not_lose_or_repeat_a_write(tmp_path, monkeypatch):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import json
+    import threading
+
+    calls = []
+    monkeypatch.setattr(client.config, "HOME", tmp_path)
+    monkeypatch.setattr(client.config, "token", lambda: "fixture")
+
+    class Local(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            calls.append((self.path, self.headers.get("Authorization")))
+            if len(calls) == 1:
+                self.close_connection = True
+                return
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps({"ok": True, "home": client.config.home_id()}).encode())
+
+        def do_POST(self):
+            calls.append((self.path, self.headers.get("Authorization")))
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"id":"saved"}')
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Local) as service:
+        monkeypatch.setattr(client, "BASE", f"http://127.0.0.1:{service.server_port}")
+        thread = threading.Thread(target=service.serve_forever, daemon=True)
+        thread.start()
+        try:
+            assert client.call("POST", "/tasks", {"goal": "local only"}) == {"id": "saved"}
+            assert calls == [("/health", None), ("/health", None), ("/tasks", "Bearer fixture")]
+        finally:
+            service.shutdown()
+            thread.join(2)
+
+
+def test_empty_health_then_foreign_or_unreachable_never_sends_work(tmp_path, monkeypatch):
+    import pytest
+
+    monkeypatch.setattr(client.config, "HOME", tmp_path)
+    monkeypatch.setattr(client.config, "token", lambda: pytest.fail("credential read"))
+    for last, message in [({}, "unreachable"), ({"ok": True, "home": "foreign"}, "different state")]:
+        results = iter([{}, last])
+        monkeypatch.setattr(client.daemon, "health_info", lambda port: next(results))
+        with pytest.raises(RuntimeError, match=message):
+            client.call("POST", "/tasks", {"goal": "local only"})
+        assert list(results) == []

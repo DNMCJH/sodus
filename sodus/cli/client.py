@@ -46,6 +46,11 @@ def _confirm_home():
     if endpoint.scheme != "http" or endpoint.hostname != "127.0.0.1" or not endpoint.port:
         raise RuntimeError("Sodus requires a local service")
     info = daemon.health_info(endpoint.port)
+    if info == {}:
+        # A dropped loopback probe is safe to repeat before sending any
+        # credentials or work. Never retry a mismatched instance or a write.
+        time.sleep(0.05)
+        info = daemon.health_info(endpoint.port)
     if not info or not isinstance(info, dict) or info.get("ok") is not True:
         raise RuntimeError("daemon unreachable: no local Sodus service")
     if info.get("home") != home:
