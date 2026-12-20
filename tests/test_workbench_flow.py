@@ -49,3 +49,24 @@ def test_model_screen_exposes_no_keys_and_refreshes_without_dispatch(view, monke
     assert page["sources"]["codex"]["models"]["unit-test"]["context"]==12000
     assert "not-for-the-window" not in json.dumps(page)
     assert db.count_runs()==0
+
+
+def test_list_uses_one_registry_per_request_and_sees_the_next_change(view,monkeypatch):
+    from sodus import project_context, work
+    for i in range(27):
+        db.create_task_once({"project":view,"title":f"Entry {i}","goal":f"goal {i}"})
+    calls = []
+    original = project_context._catalog
+    def traced():
+        calls.append(1)
+        return original()
+    monkeypatch.setattr(project_context,"_catalog",traced)
+    page = work.read(project=view,limit=24)
+    assert len(page["items"])==24 and page["next_offset"]==24
+    assert len(calls)==1
+    registry=handoff.projects_registry_path()
+    data=json.loads(registry.read_text("utf8"))
+    data["projects"][0]["name"]="renamed"
+    registry.write_text(json.dumps(data))
+    assert work.read(project=view,limit=1)["items"][0]["project"]["name"]=="renamed"
+    assert len(calls)==2

@@ -251,10 +251,11 @@ def _attribution(row, links, catalog, cache):
     return cache[cwd], "directory"
 
 
-def describe_link(tid, run):
+def describe_link(tid, run, *, catalog=None):
     """Expose effective attribution on exact handoff lookups, without any local paths."""
     try:
-        catalog = _catalog()
+        if catalog is None:
+            catalog = _catalog()
         with db.connect() as c:
             links = {
                 row["subject"]: row["target"]

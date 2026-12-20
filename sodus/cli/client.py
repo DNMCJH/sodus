@@ -25,14 +25,14 @@ def _instance_port():
     return port if type(port) is int and 0 < port <= 65535 else daemon.DEFAULT_PORT
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
-
-
 PORT = _instance_port()
 BASE = f"http://127.0.0.1:{PORT}"
-_LOCAL = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+# This loopback-only client needs neither proxy/redirect handlers nor the
+# Windows certificate store that build_opener loads even for plain HTTP.
+_LOCAL = urllib.request.OpenerDirector()
+for _handler in (urllib.request.HTTPHandler, urllib.request.HTTPDefaultErrorHandler,
+                 urllib.request.HTTPErrorProcessor, urllib.request.UnknownHandler):
+    _LOCAL.add_handler(_handler())
 _checked = None
 
 

@@ -400,7 +400,7 @@ def read(
             continue
         ctx = None
         if tid in filed and view != "all" and not historical:
-            ctx = task_context.read(tid, rid)
+            ctx = task_context.read(tid, rid, catalog=catalog)
             if ctx["filing"]["state"] != view:
                 continue
         if skipped < offset:
@@ -409,7 +409,7 @@ def read(
         if len(result["items"]) == limit:
             result["next_offset"] = offset + limit
             break
-        ctx = ctx or task_context.read(tid, rid)
+        ctx = ctx or task_context.read(tid, rid, catalog=catalog)
         if (ctx["run"] or {}).get("id") != rid or (
             not task_id
             and ((ctx["project_link"]["project"] or {}).get("id") or ctx["project_link"]["match"])

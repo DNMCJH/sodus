@@ -82,7 +82,7 @@ def _reviews(tid: str, rid: str) -> list[dict]:
     return reviews
 
 
-def read(tid: str, run_id: str | None = None, *, full_handoff: bool = False) -> dict:
+def read(tid: str, run_id: str | None = None, *, full_handoff: bool = False, catalog=None) -> dict:
     task = db.get_task(tid)
     if not task:
         raise KeyError("task not found")
@@ -92,7 +92,7 @@ def read(tid: str, run_id: str | None = None, *, full_handoff: bool = False) -> 
     out = dict(context_version=1, task_id=tid, task=task, revisions=db.task_revisions(task), run=None, checks=[], reviews=[],
                assessment_subject=None, assessments=[], handoff=None, artifacts=[], artifacts_truncated=False, active_writer=None, delivery="open",
                unmet=unmet(acceptance, []), next_actions=["inspect_requirements"])
-    out["project_link"] = project_context.describe_link(tid, run)
+    out["project_link"] = project_context.describe_link(tid, run, catalog=catalog)
     if not run:
         out["filing"] = work.filing(out)
         return out

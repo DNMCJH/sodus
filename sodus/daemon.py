@@ -13,13 +13,12 @@ different shell) can find the process it started.
 from __future__ import annotations
 
 import csv
+import http.client
 import json
 import os
 import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 from . import config
@@ -61,14 +60,25 @@ def clear_state() -> None:
         pass
 
 
+def _local_health(port, timeout):
+    """Local HTTP only. Bound the Windows closed-port delay separately from reads."""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=min(.1, timeout))
+    try:
+        conn.connect()
+        conn.sock.settimeout(timeout)
+        conn.request("GET", "/health")
+        with conn.getresponse() as resp:
+            if resp.status == 200:
+                return resp.read(65537)
+    except (OSError, http.client.HTTPException, ValueError, OverflowError):
+        return None
+    finally:
+        conn.close()
+
+
 def health(port: int, timeout: float = 1.0) -> bool:
     """Is a Sodus daemon answering on this port right now?"""
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    try:
-        with opener.open(f"http://127.0.0.1:{int(port)}/health", timeout=timeout) as resp:
-            return resp.status == 200
-    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, ValueError):
-        return False
+    return _local_health(port, timeout) is not None
 
 
 def health_info(port: int, timeout: float = 1.0) -> dict:
@@ -78,13 +88,13 @@ def health_info(port: int, timeout: float = 1.0) -> dict:
     directory answers /health just fine, and every number on its board belongs
     to somebody else's work.
     """
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    body = _local_health(port, timeout)
+    if not body or len(body) > 65536:
+        return {}
     try:
-        with opener.open(f"http://127.0.0.1:{int(port)}/health", timeout=timeout) as resp:
-            if resp.status != 200:
-                return {}
-            return json.loads(resp.read().decode("utf-8") or "{}")
-    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, ValueError):
+        data = json.loads(body)
+        return data if isinstance(data, dict) else {}
+    except (ValueError, RecursionError):
         return {}
 
 
