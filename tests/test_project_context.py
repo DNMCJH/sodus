@@ -338,6 +338,21 @@ def test_project_focus_distinguishes_observed_files_from_semantic_work(home):
     assert view["activity"]["recent_tasks"][0]["run_id"] == y["id"]
 
 
+def test_unregistered_context_explains_folder_scope_only_at_the_callers_directory(home, monkeypatch):
+    monkeypatch.chdir(home / "sandbox")
+    local = context()
+    assert local["match"] == "unassigned"
+    hint = local["directory_hint"]
+    assert "sodus_work" in hint and "sodus_task_create" in hint
+    assert str(home) not in hint
+    assert context(cwd=str(home / "sandbox"))["directory_hint"] == hint
+    assert "directory_hint" not in context(cwd=str(home / "notes"))
+    assert "directory_hint" not in context(project="a")
+    assert "directory_hint" not in context(all=True)
+    monkeypatch.setenv("SODUS_DEPTH", "1")
+    assert "directory_hint" not in context()
+
+
 def test_client_and_daemon_catalogs_can_be_compared_without_model_call(home, monkeypatch):
     view = context(project="a")
     assert view["runtime"]["tool_catalog"] == view["client"]["tool_catalog"]

@@ -168,6 +168,13 @@ def _context(args: dict) -> dict:
     data = _http("GET", "/context?" + urlencode(query), headers={"X-Sodus-Tool-Catalog": digest})
     if data.get("context_version")!=1 or not data.get("runtime"):
         raise ToolError("daemon lacks project context")
+    if (data.get("match") == "unassigned" and query.get("cwd") == str(Path.cwd().resolve())
+            and client.local_scope()):
+        data["directory_hint"] = (
+            "当前目录未登记项目，无需重查或列出其他项目。找回本目录记录用 sodus_work，"
+            "有标题时可带 query 和 brief=true。保存新待办用 sodus_task_create，"
+            "省略 project 即按当前目录记录，正文不必写绝对路径。"
+        )
     remote = data["runtime"]
     local_names = {tool["name"] for tool in TOOLS}
     # The bridge can see the daemon, but not the outer host's tool cache.
