@@ -102,10 +102,10 @@ main {max-width:880px;margin:auto;outline:none;padding:31px clamp(30px,5.2vw,66p
 .segment button:hover:not(:disabled) {color:var(--ink);background:transparent}
 .segment button[aria-pressed=true] {color:var(--ink);border-color:var(--ink);font-weight:600}
 .list {display:flex;flex-direction:column}
-button.row {position:relative;display:flex;align-items:center;width:100%;border:0;
+button.row {position:relative;display:flex;align-items:center;width:100%;border:0;scroll-margin-top:54px;
  border-radius:0;min-height:68px;text-align:left;padding:14px 2px;gap:13px;border-bottom:1px solid var(--line)}
 button.row:hover:not(:disabled) {background:var(--wash)}
-button.row:focus-visible {outline-offset:-2px}
+button.row:focus-visible,#projects button:focus-visible {outline-offset:-2px}
 .rowBody {flex:1;min-width:0}
 .rowBody strong,.caption {display:-webkit-box;-webkit-box-orient:vertical;
  -webkit-line-clamp:2;overflow:hidden;overflow-wrap:anywhere}

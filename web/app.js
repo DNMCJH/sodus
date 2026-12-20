@@ -122,7 +122,7 @@ function renderTools() {
     const cmd=(canLink?"connect-":"check-")+hosts.indexOf(h);
     const label=linked?"检查连接":canLink?"连接":"查看说明";
     const description=linked?"已配置":canLink?"":!h.detected?"未找到命令行工具":h.status;
-    return '<button class="row host-row" data-do="'+cmd+'"><img class="tool-logo '+h.id+
+    return '<button class="row host-row" data-row-id="'+escapeText(h.id)+'" data-do="'+cmd+'"><img class="tool-logo '+h.id+
       '" src="/icons/'+h.id+'.svg" alt=""><span class="rowBody"><strong>'+escapeText(h.name)+'</strong>'+
       (description?'<span class="caption '+(linked?'ok':'')+'">'+escapeText(description)+'</span>':'')+
       '</span><span class="connect-action">'+label+icon(canLink?"plus":"arrow")+'</span></button>';
@@ -218,7 +218,7 @@ function rowMarkup(row,i) {
     if(row.delivery==="unverified"&&row.state==="尚未通过自动验收"&&row.filing==="active")desc="待验收 · "+row.next;
     stamp=row.stamp?new Date(row.stamp*1000).toLocaleDateString("zh-CN",{month:"short",day:"numeric"}):"";
   }
-  return '<button class="row '+(isDecision?"question-row":"task-row")+'" data-do="'+(isDecision?"decide-":"inspect-")+i+'">'+
+  return '<button class="row '+(isDecision?"question-row":"task-row")+'" data-row-id="'+escapeText(row.id)+'" data-do="'+(isDecision?"decide-":"inspect-")+i+'">'+
     '<span class="status-icon '+tone+'">'+icon(symbol)+'</span><span class="rowBody"><strong>'+escapeText(title)+
     '</strong><span class="caption">'+escapeText(desc)+'</span></span><span class="row-stamp">'+escapeText(stamp)+'</span>'+icon("arrow")+'</button>';
 }
@@ -459,10 +459,48 @@ async function doAction(cmd) {
     case "scrim": toggleMenu(false);break;
   }
 }
+const rowSelector='#projects > button[data-do^="project-"], #main .list > button.row';
+let dialogOrigin=null;
+function visibleRows(list) {
+  return [...list.children].filter(row=>row.matches(rowSelector)&&!row.disabled&&!row.closest("[inert]")&&
+    row.getClientRects().length&&getComputedStyle(row).visibility==="visible");
+}
+function focusRow(row) {
+  row.focus({preventScroll:true});
+  row.scrollIntoView({block:"nearest"});
+}
+function rowOrigin(element) {
+  if(!element.hasAttribute("data-row-id"))return null;
+  return {element,page,project,filter,query,offset,index:visibleRows(element.parentElement).indexOf(element)};
+}
+function restoreRow(origin) {
+  if(!origin||dialog.open||origin.page!==page||origin.project!==project||
+    origin.filter!==filter||origin.query!==query||origin.offset!==offset)return;
+  const list=$(".list",main);
+  const buttons=list?visibleRows(list):[];
+  const id=origin.element.dataset.rowId;
+  const row=buttons.includes(origin.element)?origin.element:
+    buttons.find(b=>id&&b.dataset.rowId===id)||buttons[Math.min(origin.index,buttons.length-1)];
+  if(row) {
+    if(row!==document.activeElement)focusRow(row);
+  } else if(!$(".loading",main)) ($('.segment [aria-pressed="true"]',main)||main).focus();
+}
+dialog.addEventListener("close",()=>{
+  if(dialog.open)return;
+  restoreRow(dialogOrigin);
+  dialogOrigin=null;
+});
 function invoke(cmd, element) {
   if(element.disabled)return;
+  // Disabling the trigger drops focus before showModal can remember it.
+  const origin=dialog.open?dialogOrigin:rowOrigin(element);
   element.disabled=true;
-  doAction(cmd).catch(fail).finally(()=>element.disabled=false);
+  doAction(cmd).catch(fail).finally(()=>{
+    element.disabled=false;
+    if(dialog.open&&origin)dialogOrigin=origin;
+    // A save can replace the whole list after the native close event.
+    else if(document.activeElement===document.body)restoreRow(origin);
+  });
 }
 for (const key of ["add","refresh","menu"]) $("#"+key).innerHTML=icon(key==="add"?"plus":key);
 document.addEventListener("click",event=>{
@@ -470,13 +508,28 @@ document.addEventListener("click",event=>{
   if(control)invoke(control.dataset.do||control.id,control);
 });
 document.addEventListener("keydown",event=>{
-  if(event.key==="Escape"&&!dialog.open)toggleMenu(false);
-  if(event.key==="Enter"&&event.target.type==="search"){
-    query=event.target.value.trim();offset=0;render().catch(fail);
+  if(event.defaultPrevented||dialog.open||event.isComposing||event.keyCode===229||event.altKey||event.shiftKey)return;
+  const {key,target}=event;
+  if(target.isContentEditable||target.matches?.("textarea,select,input:not([type=search])"))return;
+  if(event.ctrlKey||event.metaKey) {
+    if(key.toLowerCase()==="k"&&event.ctrlKey!==event.metaKey) {
+      const search=$('input[type="search"]',main);
+      if(search){event.preventDefault();search.focus()}
+    }
+    return;
   }
-  if((event.key==="k"&& (event.ctrlKey||event.metaKey))&&!dialog.open && $('input[type="search"]')){
-    event.preventDefault();$('input[type="search"]').focus();
+  if(target.type==="search") {
+    if(key==="Enter"){query=target.value.trim();offset=0;render().catch(fail)}
+    return;
   }
+  if(key==="Escape")toggleMenu(false);
+  if(!["ArrowUp","ArrowDown","Home","End"].includes(key)||!target.matches?.(rowSelector))return;
+  const buttons=visibleRows(target.parentElement), index=buttons.indexOf(target);
+  if(index<0)return;
+  event.preventDefault();
+  const last=buttons.length-1;
+  const next=key==="Home"?0:key==="End"?last:index+(key==="ArrowDown"?1:-1);
+  focusRow(buttons[Math.max(0,Math.min(next,last))]);
 });
 document.addEventListener("search",event=>{
   if(!event.target.value && query){query="";offset=0;render().catch(fail)}
