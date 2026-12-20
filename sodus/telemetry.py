@@ -19,7 +19,7 @@ from __future__ import annotations
 import json
 import time
 
-from . import config, db, ledger, providers
+from . import config, db, ledger, providers, routes
 
 PROBE_LOG = "probes.jsonl"
 
@@ -79,6 +79,8 @@ def last_probes() -> dict[str, dict]:
 
 def balance() -> dict | None:
     """Prepaid balance for a relay that exposes OpenAI-style billing endpoints."""
+    if not routes.permitted("relay"):
+        return None
     secrets = config.load_secrets()
     provider = providers.get("relay")
     if provider is None:
@@ -90,17 +92,20 @@ def balance() -> dict | None:
     import urllib.error
     import urllib.request
 
-    headers = {"Authorization": f"Bearer {token}", "User-Agent": "sodus/0.4"}
+    def request(path):
+        req = urllib.request.Request(base + path, headers={"User-Agent": "sodus/0.4"})
+        req.add_unredirected_header("Authorization", f"Bearer {token}")
+        return req
     try:
         sub = json.loads(
             urllib.request.urlopen(
-                urllib.request.Request(f"{base}/v1/dashboard/billing/subscription", headers=headers),
+                request("/v1/dashboard/billing/subscription"),
                 timeout=15,
             ).read().decode("utf-8")
         )
         usage = json.loads(
             urllib.request.urlopen(
-                urllib.request.Request(f"{base}/v1/dashboard/billing/usage", headers=headers),
+                request("/v1/dashboard/billing/usage"),
                 timeout=15,
             ).read().decode("utf-8")
         )

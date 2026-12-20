@@ -416,8 +416,11 @@ def _probe_url(provider: Provider) -> str:
 def probe(provider: Provider, secrets: dict[str, str], proxy: str | None = None) -> dict:
     """Ask the endpoint for its model list. Free: no generation tokens."""
     import time
+    from . import routes
 
     result = {"provider": provider.name, "protocol": provider.protocol, "url": ""}
+    if not routes.permitted(provider.name):
+        return dict(result, ok=False, status=0, error="blocked by routing policy")
     url = _probe_url(provider)
     if not url:
         result.update({"ok": False, "status": 0, "error": "no endpoint to probe"})
@@ -425,8 +428,9 @@ def probe(provider: Provider, secrets: dict[str, str], proxy: str | None = None)
     result["url"] = url
     headers = {"User-Agent": "sodus/0.4"}
     value = secret_value(provider, secrets)
+    req = urllib.request.Request(url, headers=headers)
     if value:
-        headers["Authorization"] = f"Bearer {value}"
+        req.add_unredirected_header("Authorization", f"Bearer {value}")
     opener = (
         urllib.request.build_opener(
             urllib.request.ProxyHandler({"http": proxy, "https": proxy})
@@ -436,7 +440,7 @@ def probe(provider: Provider, secrets: dict[str, str], proxy: str | None = None)
     )
     started = time.time()
     try:
-        with opener.open(urllib.request.Request(url, headers=headers), timeout=20) as resp:
+        with opener.open(req, timeout=20) as resp:
             body = json.loads(resp.read().decode("utf-8"))
         models = body.get("data") or body.get("models") or []
         result.update(
@@ -471,29 +475,12 @@ def _read_toml(path_: Path) -> dict:
         return {}
 
 
-def _legacy_claude_env() -> dict:
-    """The endpoint that used to be implied by a settings.json `env` block."""
-    for candidate in (
-        config.LEGACY_AGENTS_DIR / "claude" / "settings.json",
-        Path.home() / ".claude" / "settings.json",
-    ):
-        env = _read_json(candidate).get("env") or {}
-        if env.get("ANTHROPIC_BASE_URL"):
-            return env
-    return {}
-
-
-def _legacy_codex_provider() -> dict:
-    for candidate in (
-        config.LEGACY_AGENTS_DIR / "codex" / "config.toml",
-        Path.home() / ".codex" / "config.toml",
-    ):
-        data = _read_toml(candidate)
-        name = data.get("model_provider")
-        block = (data.get("model_providers") or {}).get(name) or {}
-        if block.get("base_url"):
-            return {**block, "model": data.get("model") or ""}
-    return {}
+def _legacy_file(agent: str, name: str) -> Path:
+    """Only the current Sodus installation's pre-0.4 files are migration sources."""
+    source = config.HOME.resolve() / "agents" / agent / name
+    if source.resolve() != source or (source.exists() and source.stat().st_nlink != 1):
+        raise ValueError("linked legacy agent settings cannot be imported")
+    return source
 
 
 def bootstrap() -> None:
@@ -506,51 +493,72 @@ def bootstrap() -> None:
     """
     if path().exists():
         return
-    secrets = config.load_secrets()
-    table = _builtin()
+    from . import setup_changes
 
-    claude_env = _legacy_claude_env()
-    if claude_env.get("ANTHROPIC_BASE_URL"):
-        base = claude_env["ANTHROPIC_BASE_URL"].rstrip("/")
-        token = claude_env.get("ANTHROPIC_AUTH_TOKEN") or ""
+    claude_env = _read_json(_legacy_file("claude", "settings.json")).get("env") or {}
+    settings = _read_toml(_legacy_file("codex", "config.toml"))
+    codex = (settings.get("model_providers") or {}).get(settings.get("model_provider")) or {}
+    claude_url = (claude_env.get("ANTHROPIC_BASE_URL") or "").rstrip("/")
+    codex_url = (codex.get("base_url") or "").rstrip("/")
+    if not claude_url and not codex_url:
+        save(_builtin())
+        return
+
+    # Keep account-specific keys separate even on the same service. Only an
+    # explicitly migrated URL pair may share a credential across protocols.
+    claude_key = claude_env.get("ANTHROPIC_AUTH_TOKEN") or ""
+    codex_key = codex.get("experimental_bearer_token") or codex.get("api_key") or ""
+    shared = (claude_url and codex_url in (claude_url, claude_url + "/v1")
+              and not (claude_key and codex_key and claude_key != codex_key))
+    secret_path = config.HOME.resolve() / "secrets.json"
+    before = setup_changes.read(secret_path)
+    original = json.loads(before) if before is not None else {}
+    secrets = original.copy()
+    effective = config.load_secrets()
+
+    def bind(slot: str, token: str) -> str:
+        # Do not repurpose an existing key or let a missing token inherit it.
+        while any(slot in data and data[slot] != token for data in (secrets, effective)):
+            slot += "_MIGRATED"
+        if token:
+            secrets[slot] = token
+        return slot
+
+    imported = {}
+    if claude_url:
         tiers = {}
         for tier in ("opus", "sonnet", "haiku", "fable"):
             value = claude_env.get(f"ANTHROPIC_DEFAULT_{tier.upper()}_MODEL")
             if value:
                 tiers[tier] = value
-        table["relay"] = Provider(
+        imported["relay"] = Provider(
             name="relay",
             protocol=ANTHROPIC,
-            base_url=base,
-            key_secret="RELAY_API_KEY",
-            model=claude_env.get("ANTHROPIC_MODEL") or "claude-opus-5-5[1M]",
-            tiers=tiers or table["relay"].tiers,
+            base_url=claude_url,
+            key_secret=bind("RELAY_API_KEY", (claude_key or codex_key) if shared else claude_key),
+            model=claude_env.get("ANTHROPIC_MODEL") or None,
+            tiers=tiers,
             meter="relay",
-            note="9527 中转，站内余额计价",
-        )
-        if token and not secrets.get("RELAY_API_KEY"):
-            _add_secret("RELAY_API_KEY", token)
-            secrets["RELAY_API_KEY"] = token
+        ).to_json()
+    if codex_url:
+        imported["relay-openai"] = Provider(
+            name="relay-openai",
+            protocol=OPENAI,
+            base_url=codex_url,
+            key_secret=imported["relay"]["key_secret"] if shared else bind("RELAY_OPENAI_API_KEY", codex_key),
+            model=settings.get("model") or None,
+            wire_api=str(codex.get("wire_api") or "responses"),
+            meter="relay",
+        ).to_json()
+    else:
+        # A built-in OpenAI relay would otherwise use the Claude key.
+        imported["_removed"] = ["relay-openai"]
 
-    codex = _legacy_codex_provider()
-    if codex.get("base_url"):
-        token = codex.get("experimental_bearer_token") or codex.get("api_key") or ""
-        if token and not secrets.get("RELAY_API_KEY"):
-            _add_secret("RELAY_API_KEY", token)
-            secrets["RELAY_API_KEY"] = token
-        if codex["base_url"].rstrip("/") != table["relay-openai"].base_url:
-            table["relay-openai"] = Provider(
-                name="relay-openai",
-                protocol=OPENAI,
-                base_url=codex["base_url"].rstrip("/"),
-                key_secret="RELAY_API_KEY",
-                model=codex.get("model") or None,
-                wire_api=str(codex.get("wire_api") or "responses"),
-                meter="relay",
-                note="同一个中转的 OpenAI 协议入口",
-            )
-
-    save(table)
+    config.ensure_dirs()
+    changes = [(path().absolute(), None, json.dumps(imported, indent=2, ensure_ascii=False) + "\n")]
+    if secrets != original:
+        changes.append((secret_path, before, json.dumps(secrets, indent=2) + "\n"))
+    setup_changes._write(changes)
 
 
 def _add_secret(name: str, value: str) -> None:

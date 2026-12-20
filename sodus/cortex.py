@@ -41,6 +41,8 @@ def _resolve(route_name: str) -> tuple["providers.Provider", str, str] | None:
     prov_table = providers.load()
     secrets = config.load_secrets()
     for pname in route.providers:
+        if not routes.permitted(pname):
+            continue
         prov = prov_table.get(pname)
         if prov is None or prov.protocol != providers.ANTHROPIC:
             continue
@@ -103,12 +105,12 @@ def ask(
         data=json.dumps(payload).encode("utf-8"),
         method="POST",
         headers={
-            "x-api-key": key,
             "anthropic-version": "2023-06-01",
             "content-type": "application/json",
             "user-agent": f"sodus/{config.VERSION}/cortex",
         },
     )
+    req.add_unredirected_header("x-api-key", key)
     started = time.time()
     call_id = hashlib.sha1(
         f"{time.time()}{system[:40]}".encode()

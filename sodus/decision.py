@@ -21,11 +21,14 @@ import urllib.request
 from . import config, route_meta, routes
 
 DEFAULT_BASE = "https://api.typesafe.ai"
-DEFAULT_PROXY = "http://127.0.0.1:7890"
+DEFAULT_PROXY = ""
 DEFAULT_MODEL = "jev-latest"
 
 
 def _settings() -> dict:
+    policy = config.load_config().get("routing")
+    if not isinstance(policy, dict) or policy.get("external_advisor") is not True or routes.restricted():
+        return {"key": "", "disabled": True}
     secrets = config.load_secrets()
     return {
         "key": os.environ.get("TYPESAFE_API_KEY") or secrets.get("TYPESAFE_API_KEY", ""),
@@ -38,6 +41,8 @@ def _settings() -> dict:
 
 def available() -> tuple[bool, str]:
     s = _settings()
+    if s.get("disabled"):
+        return False, "external advisor disabled by routing policy"
     if not s["key"]:
         return False, "TYPESAFE_API_KEY not set (env or ~/.sodus/secrets.json)"
     return True, "ok"
@@ -52,6 +57,8 @@ def _opener(proxy: str):
 
 def _post(path: str, payload: dict, timeout: float = 30.0) -> dict:
     s = _settings()
+    if s.get("disabled"):
+        return {"ok": False, "unavailable": "external advisor disabled by routing policy"}
     if not s["key"]:
         return {"ok": False, "unavailable": "no TYPESAFE_API_KEY"}
     req = urllib.request.Request(
@@ -59,11 +66,11 @@ def _post(path: str, payload: dict, timeout: float = 30.0) -> dict:
         data=json.dumps(payload).encode("utf-8"),
         method="POST",
         headers={
-            "Authorization": f"Bearer {s['key']}",
             "Content-Type": "application/json",
             "User-Agent": "sodus/0.3",
         },
     )
+    req.add_unredirected_header("Authorization", f"Bearer {s['key']}")
     started = time.time()
     try:
         with _opener(s["proxy"]).open(req, timeout=timeout) as resp:

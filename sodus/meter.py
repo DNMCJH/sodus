@@ -29,7 +29,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 
-from . import config, providers
+from . import config, providers, routes
 
 DEEPSEEK_BALANCE = "https://api.deepseek.com/user/balance"
 GATEWAY_DEFAULT = "http://127.0.0.1:3425"
@@ -60,9 +60,9 @@ def _get_json(url: str, token: str | None = None, timeout: float = 15.0):
                 return json.loads(response.read().decode("utf-8"))
         finally:
             conn.close()
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, headers=headers)
+    if token:
+        req.add_unredirected_header("Authorization", f"Bearer {token}")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     with opener.open(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
@@ -87,6 +87,16 @@ def _relay(provider: providers.Provider, secrets: dict[str, str]) -> Reading | N
 
 
 def _deepseek(provider: providers.Provider, secrets: dict[str, str]) -> Reading | None:
+    # The DeepSeek protocol alone does not identify the account's billing origin.
+    if provider.base_url:
+        try:
+            endpoint = urllib.parse.urlsplit(provider.base_url)
+        except ValueError:
+            return None
+        if endpoint.scheme != "https" or endpoint.netloc.lower() not in ("api.deepseek.com", "api.deepseek.com:443"):
+            return None
+    elif (provider.name, provider.protocol, provider.key_secret) != ("deepseek", providers.DEEPSEEK, "DEEPSEEK_API_KEY"):
+        return None
     token = providers.secret_value(provider, secrets)
     if not token:
         return None
@@ -109,8 +119,15 @@ def read(
 ) -> Reading | None:
     """Read this endpoint's meter. With `settle_from`, wait for billing to land."""
     reader = READERS.get(provider.meter or "")
-    if reader is None:
+    if reader is None or not routes.permitted(provider.name):
         return None
+    if routes.billing_source(provider.name) == "local":
+        try:
+            host = urllib.parse.urlsplit(provider.base_url or "").hostname
+        except ValueError:
+            return None
+        if host not in ("localhost", "127.0.0.1", "::1"):
+            return None
     deadline = time.time() + (settle if settle_from is not None else 0)
     first = reader(provider, secrets)
     if first is None:
