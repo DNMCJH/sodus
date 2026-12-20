@@ -50,6 +50,10 @@ def parse_claude(line: str) -> list[dict]:
     if obj is None:
         return []
     t = obj.get("type")
+    if t == "system" and obj.get("subtype") == "thinking_tokens":
+        count = obj.get("estimated_tokens")
+        if type(count) is int and count >= 0:
+            return [dict(type="status", phase="thinking_progress", estimated_tokens=count)]
     if t == "system" and obj.get("subtype") == "init":
         declared = {k: len(obj[k]) for k in ("tools", "skills", "plugins", "mcp_servers")
                     if isinstance(obj.get(k), list)}

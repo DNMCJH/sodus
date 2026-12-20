@@ -23,6 +23,7 @@ import json
 import os
 import tomllib
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -401,6 +402,28 @@ def cli_settings(provider: Provider) -> dict:
 DEFAULT_PROBE = {"deepseek": "https://api.deepseek.com/models"}
 
 
+def proxy_for(url: str) -> dict:
+    """Use the worker's HTTPS proxy only for hosts selected by the operator."""
+    target = urllib.parse.urlsplit(url)
+    policy = config.load_config().get("routing", {})
+    hosts = policy.get("system_proxy_hosts", []) if isinstance(policy, dict) else []
+    if (target.scheme != "https" or not target.hostname or target.hostname in ("localhost", "127.0.0.1", "::1")
+            or not isinstance(hosts, list) or target.hostname not in hosts):
+        return {}
+    proxy = urllib.request.getproxies_environment().get("https")
+    return {"https": proxy} if proxy else {}
+
+
+class _DirectOnly(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def endpoint_opener(url, override=None):
+    proxies = {"http": override, "https": override} if override else proxy_for(url)
+    return urllib.request.build_opener(_DirectOnly(), urllib.request.ProxyHandler(proxies))
+
+
 def _probe_url(provider: Provider) -> str:
     """Where the model list lives, for the three shapes this account has.
 
@@ -433,13 +456,7 @@ def probe(provider: Provider, secrets: dict[str, str], proxy: str | None = None)
     req = urllib.request.Request(url, headers=headers)
     if value:
         req.add_unredirected_header("Authorization", f"Bearer {value}")
-    opener = (
-        urllib.request.build_opener(
-            urllib.request.ProxyHandler({"http": proxy, "https": proxy})
-        )
-        if proxy
-        else urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    )
+    opener = endpoint_opener(url, proxy)
     started = time.time()
     try:
         with opener.open(req, timeout=20) as resp:

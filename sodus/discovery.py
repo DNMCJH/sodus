@@ -156,11 +156,6 @@ def _local(name, path):
     return _models(rows), stamp
 
 
-class _DirectOnly(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args):
-        return None
-
-
 def fetch(provider, key):
     url = providers._probe_url(provider)
     target = urllib.parse.urlsplit(url)
@@ -169,11 +164,11 @@ def fetch(provider, key):
             or not (target.scheme == "https" or local and target.scheme == "http")
             or routes.billing_source(provider.name) == "local" and not local):
         raise ValueError("invalid catalog endpoint")
-    headers = {"Accept": "application/json"}
+    headers = {"Accept": "application/json", "User-Agent": "Sodus/" + config.VERSION}
     if key:
         headers["Authorization"] = "Bearer " + key
     req = urllib.request.Request(url, headers=headers)
-    opener = urllib.request.build_opener(_DirectOnly(), urllib.request.ProxyHandler({}))
+    opener = providers.endpoint_opener(url)
     with opener.open(req, timeout=8) as reply:
         raw = reply.read(LIMIT + 1)
     if len(raw) > LIMIT:

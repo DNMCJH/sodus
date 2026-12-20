@@ -42,7 +42,7 @@ class Reading:
     kind: str  # "usage" | "balance"
 
 
-def _get_json(url: str, token: str | None = None, timeout: float = 15.0):
+def _get_json(url: str, token: str | None = None, timeout: float = 3.0):
     headers = {"User-Agent": "sodus/0.4"}
     target = urllib.parse.urlsplit(url)
     if (not token and target.scheme == "http" and target.hostname in ("127.0.0.1", "::1")
@@ -63,7 +63,7 @@ def _get_json(url: str, token: str | None = None, timeout: float = 15.0):
     req = urllib.request.Request(url, headers=headers)
     if token:
         req.add_unredirected_header("Authorization", f"Bearer {token}")
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    opener = providers.endpoint_opener(url)
     with opener.open(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 

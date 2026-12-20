@@ -1114,6 +1114,7 @@ class Runner:
     ) -> None:
         usage = attempt["usage"]
         seen_messages = set()
+        next_progress = 0.0
         with raw_path.open("w", encoding="utf-8") as raw:
             assert proc.stdout is not None
             incoming: "queue.Queue[str | None]" = queue.Queue()
@@ -1154,8 +1155,15 @@ class Runner:
                     attempt["first_line_s"] = time.monotonic() - attempt["launch_clock"]
                 attempt["output_lines"] += 1
                 raw.write(line if line.endswith("\n") else line + "\n")
-                raw.flush()
                 events = adapters.parse(spec.vendor, line)
+                # Preserve every original frame on disk. Claude can send hundreds
+                # of estimated-token ticks a second; one heartbeat suffices.
+                if (spec.vendor == "claude" and len(events) == 1 and events[0].get("type") == "status"
+                        and events[0].get("phase") == "thinking_progress"):
+                    if last_activity < next_progress:
+                        continue
+                    next_progress = last_activity + 5
+                raw.flush()
                 if not events and line.strip():
                     # CLIs put connection and auth failures on stderr as plain
                     # text. Keeping the tail is what lets a fallback recognise
