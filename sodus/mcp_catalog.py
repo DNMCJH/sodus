@@ -7,6 +7,7 @@ import json
 
 GUIDANCE = (
     "接手已有工作时，先用 sodus_context 查项目、sodus_work 找任务，再用 sodus_task_context 核对最新修订和证据。"
+    "用户要找以前的对话时，用 sodus_work(native_history=true, query=关键词) 搜索当前目录的原生会话，检查 coverage。"
     "项目不明确时先消歧。历史执行需核对最新进度，查询进度不要重跑。工具缺失时查 sodus_capabilities 或使用只读的 sodus context。"
     "简单任务直接完成。仅在宿主和用户授权范围内派工，先核对路由、费用和停止条件。工作进程不递归派工。"
 )
@@ -96,11 +97,13 @@ _DISPATCH = {
 TOOLS: list[dict] = [
     {
         "name": "sodus_work",
-        "description": "按项目、标题、会话键或任务 ID 找回工作与证据入口。未登记时省略路径可用当前目录找回。只读，historical 是旧执行，不按旧进度派工。",
+        "description": "找回已有任务与证据。用户要找宿主原生会话时，单独传 native_history=true 和 query，检查 coverage。只读，historical 是旧执行，不按旧进度派工。",
         "annotations": {"readOnlyHint": True},
         "inputSchema": _schema({
             "project": {"type":"string"}, "cwd":{"type":"string"}, "task_id":{"type":"string"},
-            "query": {"type":"string","description":"标题片段或完整任务、执行 ID"},
+            "query": {"type":"string","description":"标题片段或完整任务、执行 ID；原生会话模式必填关键词"},
+            "native_history": {"type":"boolean","description":"仅限本地当前目录，返回会话标题、来源与编号，不返回正文。只与 query、vendor、limit 和当前 cwd 合用。"},
+            "vendor": {"type":"string","enum":["codex","claude","dsh"],"description":"仅用于原生会话查找"},
             "brief": {"type":"boolean","description":"按标题找回进度时优先使用。仅在唯一匹配时提取最新修订、机器及外部验收和下一步。包含归档，不能翻页。"},
             "session": {"type":"string","description":"本工具返回的会话键"},
             "view": {"type":"string","enum":["active","archived","deferred","all"]},

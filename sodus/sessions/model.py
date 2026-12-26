@@ -8,10 +8,81 @@ shape the rest of Sodus reads, so `sodus sessions` is one list and not three.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from fnmatch import fnmatch
+import json
+import os
 from pathlib import Path
 
-#: Role names used by every adapter. `tool` is a normalised tool call line and
-#: is dropped unless asked for: it is evidence, not conversation.
+
+@dataclass
+class ScanStats:
+    roots: int = 0
+    errors: int = 0
+    cwd: Path | None = None
+    alias: Path | None = None
+
+    def accepts(self, path):
+        return self.cwd is None or (isinstance(path, str) and Path(path).is_absolute()
+                                    and Path(os.path.normpath(path)) in (self.cwd, self.alias))
+
+    def error(self, _exc=None):
+        self.errors += 1
+
+    def files(self, root: Path, pattern: str):
+        """Unlike Path.rglob, retain a signal when the filesystem denies a subtree."""
+        try:
+            root.stat()
+        except FileNotFoundError:
+            return
+        except OSError:
+            self.error()
+            return
+        self.roots += 1
+        for directory, _, files in os.walk(root, onerror=self.error):
+            for name in files:
+                if fnmatch(name, pattern):
+                    yield Path(directory) / name
+
+    def summary(self, visible):
+        if self.errors:
+            state = "partial" if visible else "unavailable"
+        elif not self.roots:
+            state = "missing"
+        else:
+            state = "ok" if visible else "empty"
+        return {"state": state, "errors": self.errors}
+
+
+def jsonl_rows(path, limit=0, stats=None):
+    """Retain good records and report at most one parse problem per file."""
+    rows = []
+    damaged = False
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as stream:
+            for index, line in enumerate(stream):
+                if limit and index >= limit:
+                    break
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError:
+                    damaged = True
+                    continue
+                if isinstance(row, dict):
+                    rows.append(row)
+                else:
+                    damaged = True
+    except OSError as exc:
+        if stats is None:
+            raise ValueError("session file unreadable") from exc
+        damaged = True
+    if stats is not None and damaged:
+        stats.error()
+    return rows
+
+
+# Tool messages are evidence and are omitted from normal conversations.
 USER = "user"
 ASSISTANT = "assistant"
 REASONING = "reasoning"

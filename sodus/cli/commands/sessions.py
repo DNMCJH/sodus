@@ -7,6 +7,7 @@ remember which CLI wrote a conversation before acting on it.
 from __future__ import annotations
 
 import json
+import sys
 import time
 
 from ... import lineage, sessions
@@ -21,6 +22,8 @@ def add(sub) -> None:
     p.add_argument("--source", default="", choices=["", "run", "user"],
                    help="run = produced by a Sodus run, user = your own")
     p.add_argument("--no-orphans", action="store_true", help="hide runs whose session file is gone")
+    p.add_argument("--cwd", help="restrict results to one exact working directory")
+    p.add_argument("--json", action="store_true", help="show per-host scan coverage and matching titles")
     p.set_defaults(func=sessions_cmd, needs_daemon=False)
 
     p = sub.add_parser("session", help="print one session transcript")
@@ -82,15 +85,33 @@ def _age(ts: float) -> str:
 
 
 def sessions_cmd(args) -> int:
+    from pathlib import Path
+    coverage = {}
+    cwd = Path(args.cwd).absolute() if args.cwd else None
+    if cwd is not None and not cwd.is_dir():
+        raise ValueError("session lookup requires an existing directory")
     rows = sessions.list_all(
         query=args.query,
         limit=args.limit,
         vendor=args.vendor,
         source=args.source,
         include_orphans=not args.no_orphans,
+        coverage=coverage,
+        cwd=cwd,
     )
+    if args.json:
+        print(json.dumps(sessions.summary(rows, coverage), ensure_ascii=False))
+        return 0
+    incomplete = [f"{k}={v['state']}" for k,v in coverage.items() if v["errors"]]
+    if incomplete:
+        print("会话检索不完整，检查宿主目录或文件权限。", ", ".join(incomplete), file=sys.stderr)
     if not rows:
-        print("(no sessions match)")
+        if incomplete:
+            print("可读取的记录中未匹配，其他记录尚未核实。")
+        elif coverage and all(v["state"] == "missing" for v in coverage.values()):
+            print("未找到宿主的会话目录，请核对安装和配置。")
+        else:
+            print("(no sessions match)")
         return 0
     for session in rows:
         stamp = time.strftime("%m-%d %H:%M", time.localtime(session.updated_at))

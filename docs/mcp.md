@@ -23,13 +23,14 @@ python -m sodus mcp        # 或装好之后：sodus mcp
 | `sodus_ask_status` | `id` | `GET /ask/{id}` 的 JSON；过期 410 错误原文 |
 | `sodus_context` | `cwd`、`project` 和 `all=true` 三选一，可选 `days` | 当前能力、角色、近期工作和证据缺口，或汇总登记范围 |
 | `sodus_work` | `project`、`cwd` 或 `task_id`，可按 `query`、`session`、`view`、`limit`、`offset` 筛选 | 只读任务索引、会话键、证据入口和下一步 |
+| `sodus_work` 的本机对话查找 | 单独传 `native_history=true` 和 `query`，可加 `vendor`、`limit` | 仅限本机桥接进程所在目录，按标题或完整编号查找，返回来源及扫描覆盖情况。标题可能来自首条消息，不做正文搜索。工作进程禁用此模式 |
 | `sodus_task_create` | `title`、`description` 必填，可选 `acceptance`、`request_id`、`project` | `task_id` + 任务记录 |
 | `sodus_dispatch_preview` | `candidates` 必填，可选 `harness`、`model`、`billing` | 预览匹配结果、实际提供方和拒绝理由，不派工 |
 | `sodus_plan` | `plan_id` 必填，`action` 默认 `status`，可选 `schedule`、`execute`、`resume`、`cancel` | 查状态、预览分配，或明确推进已有且已批准的计划 |
 | `sodus_capabilities` | 可选 `route` 或 `run_id`，两者互斥 | 路由配置预览或指定工作执行的观测证据 |
 | `sodus_task_revise` | `task_id`、`expected_revision`、`correction`、`request_id`，可选 `acceptance` | 追加更正，显式提供验收要求时替换，返回新修订或首次写入回执 |
 | `sodus_task_context` | `task_id` 必填，可选 `run_id`、`full_handoff` | 只读目标、工作执行、检查与证据，返回 `context_version=1` |
-| `sodus_run` | `task_id`、可选 `request_id`、`route`（默认由服务决定）、`cwd`、`wait`（默认 false）、`continue_run`、`handoff_run`、`session_mode`、`note`、`dispatch`、`queue` | `run_id`、状态；`wait=true` 阻塞到结束 |
+| `sodus_run` | `task_id`、可选 `request_id`、`route`（默认由服务决定）、`cwd`、`wait`（默认 false）、`continue_run`、`handoff_run`、`session_mode`、`note`、`dispatch`、`queue`、`force_review` | `run_id`、状态；`wait=true` 等待至完成或超时。显式复核要求在接受前不能报告完成 |
 | `sodus_queue` | 默认 `action=list`，取消使用 `action=cancel` 和 `run_id` | 活动和等待项、资源限额、排队时长、阻塞原因，或取消结果 |
 | `sodus_run_status` | `run_id`，可选 `after` 与 `wait_ms` | 默认返回交付、耗时和费用。传入游标后可增量观察风险信号 |
 | `sodus_proposals` | 无 | 未处理的提案（分支、stat、文件） |

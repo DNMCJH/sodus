@@ -8,7 +8,6 @@ a scan can take the id without parsing the rest.
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 from .. import config
@@ -33,23 +32,7 @@ def roots() -> list[tuple[Path, str, str]]:
     return out
 
 
-def _rows(path: Path, limit: int = 0) -> list[dict]:
-    rows: list[dict] = []
-    try:
-        with path.open("r", encoding="utf-8", errors="replace") as f:
-            for index, line in enumerate(f):
-                if limit and index >= limit:
-                    break
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    rows.append(json.loads(line))
-                except json.JSONDecodeError:
-                    continue
-    except OSError:
-        return []
-    return rows
+_rows = model.jsonl_rows
 
 
 def _ts(value) -> float:
@@ -97,19 +80,26 @@ def messages_of(session: model.Session, include_reasoning: bool = False) -> list
     return out
 
 
-def scan() -> list[model.Session]:
+def scan(stats=None) -> list[model.Session]:
+    stats = stats or model.ScanStats()
     found: list[model.Session] = []
     for sessions, profile, provider in roots():
-        for path in sessions.rglob("rollout-*.jsonl"):
-            rows = _rows(path, limit=120)
+        for path in stats.files(sessions, "rollout-*.jsonl"):
+            rows = _rows(path, limit=120, stats=stats)
             if not rows:
                 continue
             meta = next(
                 (r.get("payload") or {} for r in rows if r.get("type") == "session_meta"), {}
             )
+            if not isinstance(meta, dict):
+                stats.error()
+                continue
+            if not stats.accepts(meta.get("cwd")):
+                continue
             try:
                 mtime = path.stat().st_mtime
             except OSError:
+                stats.error()
                 continue
             session_id = str(meta.get("session_id") or meta.get("id") or path.stem)
             times = [_ts(r.get("timestamp")) for r in rows]
@@ -119,6 +109,7 @@ def scan() -> list[model.Session]:
                     _text_of((r.get("payload") or {}).get("content"))
                     for r in rows
                     if r.get("type") == "response_item"
+                    and isinstance(r.get("payload"), dict)
                     and (r.get("payload") or {}).get("role") == "user"
                 ),
                 "",

@@ -9,7 +9,6 @@ from a lossy encoding.
 
 from __future__ import annotations
 
-import json
 import time
 from pathlib import Path
 
@@ -43,24 +42,7 @@ def roots() -> list[tuple[Path, str, str]]:
     return out
 
 
-def _rows(path: Path, limit: int = 0) -> list[dict]:
-    """Parse a session file; `limit` reads only the head (meta lives there)."""
-    rows: list[dict] = []
-    try:
-        with path.open("r", encoding="utf-8", errors="replace") as f:
-            for index, line in enumerate(f):
-                if limit and index >= limit:
-                    break
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    rows.append(json.loads(line))
-                except json.JSONDecodeError:
-                    continue
-    except OSError:
-        return []
-    return rows
+_rows = model.jsonl_rows
 
 
 def _ts(value) -> float:
@@ -125,21 +107,25 @@ def messages_of(session: model.Session, include_reasoning: bool = False) -> list
     return out
 
 
-def scan() -> list[model.Session]:
+def scan(stats=None) -> list[model.Session]:
+    stats = stats or model.ScanStats()
     found: list[model.Session] = []
     for projects, profile, provider in roots():
-        for path in projects.rglob(f"*{FILE_SUFFIX}"):
+        for path in stats.files(projects, f"*{FILE_SUFFIX}"):
             if path.parent.name == "subagents":
                 continue
             # The head carries the cwd, the session id and the first turn; the
             # tail only carries more turns. Scanning a 1.4 MB rollout for a
             # title is what made the list take seven seconds.
-            rows = _rows(path, limit=80)
+            rows = _rows(path, limit=80, stats=stats)
             if not rows:
+                continue
+            if not stats.accepts(_cwd(rows, path.parent.name)):
                 continue
             try:
                 mtime = path.stat().st_mtime
             except OSError:
+                stats.error()
                 continue
             session_id = path.stem
             summary = ""

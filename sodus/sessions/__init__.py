@@ -58,6 +58,8 @@ def _allowed(cwd: str) -> bool:
     roots = config.session_roots()
     if not roots:
         return True
+    if not cwd or not Path(cwd).is_absolute():
+        return False
     try:
         target = Path(cwd).resolve()
     except (OSError, ValueError):
@@ -65,30 +67,37 @@ def _allowed(cwd: str) -> bool:
     return any(target == root or root in target.parents for root in roots)
 
 
-def scan(vendor: str = "") -> list[model.Session]:
+def _key(vendor, sid, cwd):
+    return vendor, sid, os.path.normcase(os.path.normpath(cwd or ""))
+
+
+def scan(vendor: str = "", *, coverage=None, cwd=None, alias=None) -> list[model.Session]:
     out: list[model.Session] = []
     for name, module in SOURCES.items():
         if vendor and name != vendor:
             continue
+        stats = model.ScanStats(cwd=cwd, alias=alias)
+        before = len(out)
         try:
-            found = module.scan()
+            out.extend(s for s in module.scan(stats) if stats.accepts(s.cwd) and _allowed(s.cwd))
         except Exception:  # noqa: BLE001 - one broken store must not hide the rest
-            continue
-        out.extend(s for s in found if _allowed(s.cwd))
+            stats.error()
+        if coverage is not None:
+            coverage[name] = stats.summary(len(out) > before)
     # A resumed Codex thread writes a second rollout file under the same id, so
     # the same conversation can appear several times. Keep the newest copy: it
     # is the one that holds the whole history.
-    newest: dict[tuple[str, str], model.Session] = {}
+    newest: dict[tuple[str, str, str], model.Session] = {}
     for session in out:
-        key = (session.vendor, session.id)
+        key = _key(session.vendor, session.id, session.cwd)
         current = newest.get(key)
         if current is None or session.updated_at > current.updated_at:
             newest[key] = session
     return list(newest.values())
 
 
-def run_index() -> dict[tuple[str, str], tuple[str, str]]:
-    """(vendor, session id) -> (run id, task title) for sessions a run produced.
+def run_index() -> dict[tuple[str, str, str], tuple[str, str]]:
+    """(vendor, session id, directory) -> (run id, task title) for sessions a run produced.
 
     The task title is the one label that describes the work rather than the
     harness: a run's first user turn is a template, so the file's own first
@@ -98,7 +107,7 @@ def run_index() -> dict[tuple[str, str], tuple[str, str]]:
         task["id"]: (task.get("title") or task.get("goal") or "")
         for task in db.list_tasks(limit=1000)
     }
-    index: dict[tuple[str, str], tuple[str, str]] = {}
+    index: dict[tuple[str, str, str], tuple[str, str]] = {}
     for run in db.list_runs(limit=10000):
         try:
             ref = json.loads(run.get("session_ref_json") or "{}")
@@ -109,7 +118,10 @@ def run_index() -> dict[tuple[str, str], tuple[str, str]]:
             continue
         vendor = ref.get("provider") or run.get("agent") or ""
         title = titles.get(run.get("task_id") or "", "") or run.get("note") or ""
-        index[(vendor, sid)] = (run["id"], title)
+        cwd = ref.get("cwd") or run.get("cwd") or ""
+        if _allowed(cwd):
+            # list_runs is newest-first; a resumed thread may have many runs.
+            index.setdefault(_key(vendor, sid, cwd), (run["id"], title))
     return index
 
 
@@ -117,7 +129,7 @@ def attach_runs(sessions: list[model.Session]) -> list[model.Session]:
     index = run_index()
     out = []
     for session in sessions:
-        run_id, title = index.get((session.vendor, session.id), ("", ""))
+        run_id, title = index.get(_key(session.vendor, session.id, session.cwd), ("", ""))
         if not run_id or session.run_id:
             out.append(session)
             continue
@@ -139,7 +151,7 @@ def orphans(sessions: list[model.Session]) -> list[model.Session]:
     Deleting a profile should not silently erase the fact that a conversation
     happened; the run row still holds the id, the cwd and the verdict.
     """
-    known = {(s.vendor, s.id) for s in sessions}
+    known = {_key(s.vendor, s.id, s.cwd) for s in sessions}
     out: list[model.Session] = []
     for run in db.list_runs(limit=10000):
         try:
@@ -148,13 +160,16 @@ def orphans(sessions: list[model.Session]) -> list[model.Session]:
             continue
         sid = ref.get("session_id")
         vendor = ref.get("provider") or run.get("agent") or ""
-        if not sid or (vendor, sid) in known:
+        cwd = ref.get("cwd") or run.get("cwd") or ""
+        key = _key(vendor, sid, cwd)
+        if not sid or key in known or not _allowed(cwd):
             continue
+        known.add(key)
         out.append(
             model.Session(
                 vendor=vendor,
                 id=sid,
-                cwd=ref.get("cwd") or run.get("cwd") or "",
+                cwd=cwd,
                 title=f"(会话文件已不在) {run.get('note') or run['id']}",
                 created_at=run.get("started_at") or 0,
                 updated_at=run.get("ended_at") or run.get("started_at") or 0,
@@ -171,28 +186,51 @@ def list_all(
     vendor: str = "",
     source: str = "",
     include_orphans: bool = True,
+    coverage: dict | None = None,
+    cwd: Path | None = None,
+    search_body: bool = True,
 ) -> list[model.Session]:
-    sessions = attach_runs(scan(vendor))
+    root = cwd.resolve(strict=True) if cwd is not None else None
+    alias = Path(os.path.abspath(cwd)) if cwd is not None else None
+    sessions = attach_runs(scan(vendor, coverage=coverage, cwd=root, alias=alias))
     if include_orphans:
         # An orphan is reconstructed from a run row, so it never went through
         # scan()'s vendor filter: without this, `--vendor dsh` would list a
         # claude run whose file is gone next to the dsh sessions it asked for.
         sessions.extend(s for s in orphans(sessions) if not vendor or s.vendor == vendor)
+    if root is not None and include_orphans:
+        sessions = [s for s in sessions if s.cwd and Path(os.path.normpath(s.cwd)) in (root, alias)]
     if source:
         sessions = [s for s in sessions if s.source == source]
     if query:
         needle = query.lower()
         hit = []
         for session in sessions:
-            if needle in (session.title or "").lower() or needle in session.cwd.lower():
+            if (needle in (session.title or "").lower() or needle == session.id.lower()
+                    or (cwd is None and needle in session.cwd.lower())):
                 hit.append(session)
                 continue
-            text = "\n".join(m["text"] for m in messages_of(session)[:40])
+            if not search_body:
+                continue
+            try:
+                text = "\n".join(m["text"] for m in messages_of(session)[:40])
+            except (OSError, ValueError, RuntimeError):
+                if coverage is not None and session.vendor in coverage:
+                    coverage[session.vendor]["state"] = "partial"
+                    coverage[session.vendor]["errors"] += 1
+                continue
             if needle in text.lower():
                 hit.append(session)
         sessions = hit
     sessions.sort(key=lambda s: s.updated_at, reverse=True)
     return sessions[:limit]
+
+
+def summary(rows, coverage):
+    return dict(coverage=coverage, items=[
+        dict(vendor=s.vendor, id=s.id, title=s.title[:180], source=s.source,
+             run_id=s.run_id, updated_at=s.updated_at) for s in rows
+    ])
 
 
 def _norm(session_id: str) -> str:
@@ -213,12 +251,16 @@ def find(ref: str, vendor: str = "") -> model.Session:
     if sep and head in SOURCES:
         wanted_vendor, ref = head, tail
     needle = _norm(ref)
-    known = attach_runs(scan(wanted_vendor))
-    candidates = known + orphans(known)
+    coverage = {}
+    known = attach_runs(scan(wanted_vendor, coverage=coverage))
+    candidates = known + [s for s in orphans(known) if not wanted_vendor or s.vendor == wanted_vendor]
     exact = [s for s in candidates if _norm(s.id) == needle]
     if not exact:
         exact = [s for s in candidates if _norm(s.id).startswith(needle)]
     if not exact:
+        incomplete = [f"{k}={v['state']}" for k,v in coverage.items() if v["errors"]]
+        if incomplete:
+            raise ValueError("session lookup incomplete: " + ", ".join(incomplete))
         raise ValueError(f"session not found: {ref} (run `sodus sessions`)")
     if len(exact) > 1:
         raise ValueError(

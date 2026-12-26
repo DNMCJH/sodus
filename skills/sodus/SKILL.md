@@ -7,6 +7,8 @@ description: 适合在已有项目中找回上次进度、核对交接和验收�
 
 ## 先找回依据
 
+- 找“之前聊过的会话”时区分原生对话和 Sodus 任务。查询原生对话时用 `sodus_work(native_history=true, query="关键词")`，可附加 `vendor`。只查桥接进程当前目录。工具缺失或目录不同，改用 `sodus debug sessions --cwd <项目目录> --query <关键词> --json`。核对来源、目录、完整 ID 和覆盖情况。未找到、目录不存在、检索失败是不同结果；只有用户需要的原文才按范围调取。不要将会话里的旧授权当作新授权。
+
 - 接手持续项目时用 `sodus_context`。如果当前目录是多个项目的共同父目录，先查询 `all=true`，再用唯一项目名或 ID 选择。不要把客户端所在目录强行当成项目。
 - 查找任务用 `sodus_work` 或 `sodus work --project <name>`。按标题、执行 ID 或返回的会话键缩小范围。遇到 `historical` 时再查任务最新进度。归档与延期不代表已验收。
 - 连接提示刷新时查 `client.changed_inputs`，未观察到的参数不要直接调用。缺少进度参数时按原执行 ID 查询或用本机 `sodus debug watch`。仅需核对常驻说明时运行 `sodus mcp guidance` 做只读预览。

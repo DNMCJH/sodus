@@ -6,7 +6,7 @@ the spec says messages "are delimited by newlines, and MUST NOT contain
 embedded newlines". Anything written to stdout that is not a protocol message
 breaks the client, so stray prints are redirected to stderr while serving.
 
-All tools forward to the daemon HTTP API; the daemon owns runs and storage.
+The daemon owns runs and storage. Native session lookup runs in the local bridge.
 """
 
 from __future__ import annotations
@@ -192,6 +192,25 @@ def _context(args: dict) -> dict:
 
 
 def _work(args: dict) -> dict:
+    if _boolean(args, "native_history"):
+        from . import sessions
+        if os.environ.get("SODUS_ROLE") == "worker" or os.environ.get("SODUS_DEPTH", "0") != "0":
+            raise ToolError("native history is unavailable in workers")
+        term = _string(args, "query").strip()
+        vendor = _string(args, "vendor", required=False, default="")
+        folder = _string(args, "cwd", required=False, default="")
+        limit = args.pop("limit", 10)
+        _no_extra(args)
+        root = _local_directory(folder) if folder else Path.cwd()
+        if root.resolve() != Path.cwd().resolve():
+            raise ToolError("native history requires the current directory")
+        if (not term or len(term) > 200 or (vendor and vendor not in sessions.SOURCES)
+                or type(limit) is not int or not 1 <= limit <= 50):
+            raise ToolError("expected a search term, optional known vendor and limit 1..50")
+        coverage = {}
+        rows = sessions.list_all(query=term, vendor=vendor, limit=limit, cwd=root,
+                                 include_orphans=False, coverage=coverage, search_body=False)
+        return dict(native_history=True, **sessions.summary(rows, coverage))
     query = {}
     for k in ("project", "cwd", "task_id", "session", "query", "view"):
         if k in args:

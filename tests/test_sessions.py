@@ -168,6 +168,184 @@ def test_every_vendor_shows_up_in_one_list(world):
     assert len(rows) == 3
 
 
+def test_search_reports_unavailable_source_without_private_errors(world, monkeypatch, capsys):
+    from sodus.cli import build_parser
+    def denied(*a, **kw):
+        raise PermissionError("private folder")
+    monkeypatch.setattr(claude, "scan", denied)
+    args = build_parser().parse_args(["debug", "sessions", "--query", "nothing123"])
+    assert args.func(args) == 0
+    captured = capsys.readouterr()
+    assert "claude" in captured.err and "unavailable" in captured.err
+    assert "private folder" not in captured.err
+    assert "(no sessions match)" not in captured.out
+    with pytest.raises(ValueError, match="unavailable"):
+        sessions.find("claude:aaaa1111")
+
+
+def test_native_session_has_latest_run_and_deleted_history_is_not_duplicated(world):
+    for stamp in [1, 2]:
+        task = db.create_task("task", title=f"version-{stamp}")
+        for sid in ["session-cccc3333", "session-dead9999"]:
+            r = db.create_run(task["id"], "dsh", "D:\\work\\demo")
+            db.update_run(r["id"], status="completed", started_at=stamp,
+                          session_ref_json=json.dumps({"provider": "dsh", "session_id": sid}))
+    assert sessions.find("dsh:cccc3333").title == "version-2"
+    assert sessions.find("dsh:dead9999").run_id == r["id"]
+
+
+def test_orphan_obeys_vendor_and_directory_scope(world, tmp_path, monkeypatch):
+    task = db.create_task("task")
+    r = db.create_run(task["id"], "codex", str(tmp_path / "unrelated"))
+    db.update_run(r["id"], session_ref_json=json.dumps({"provider":"codex", "session_id":"only-codex"}))
+    with pytest.raises(ValueError, match="not found"):
+        sessions.find("claude:only-codex")
+    monkeypatch.setattr(config, "session_roots", lambda: [(tmp_path / "allowed").resolve()])
+    assert not sessions.list_all()
+    with pytest.raises(ValueError, match="not found"):
+        sessions.find("codex:only-codex")
+
+
+def test_corrupt_dsh_file_does_not_hide_healthy_results(world, capsys):
+    from sodus.cli import build_parser
+    bad = world.dsh / "bad"
+    bad.mkdir()
+    (bad / dsh.FILENAME).write_bytes(b"broken")
+    args = build_parser().parse_args(["debug", "sessions", "--vendor", "dsh", "--json"])
+    assert args.func(args) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["coverage"]["dsh"]["state"] == "partial"
+    assert data["coverage"]["dsh"]["errors"] == 1
+    assert [s["id"] for s in data["items"]] == ["session-cccc3333"]
+    assert "path" not in data["items"][0]
+
+
+def test_mcp_native_lookup_only_returns_this_directory_and_no_transcript(world, tmp_path, monkeypatch):
+    from sodus import mcp
+    monkeypatch.chdir(tmp_path)
+    make_dsh(world.dsh, "one", "session-allowed", str(tmp_path), title="orders-test")
+    make_dsh(world.dsh, "two", "session-elsewhere", str(tmp_path / "other"), title="orders-test")
+    query = {"native_history": True, "query": "orders-test", "vendor": "dsh"}
+    response = mcp.call_tool("sodus_work", query.copy())
+    assert not response["isError"]
+    info = json.loads(response["content"][0]["text"])
+    assert [item["id"] for item in info["items"]] == ["session-allowed"]
+    assert set(info["items"][0]) == {"vendor", "id", "title", "source", "run_id", "updated_at"}
+    assert info["coverage"]["dsh"]["state"] == "ok"
+    assert mcp.call_tool("sodus_work", {**query, "cwd":str(tmp_path / "other")})["isError"]
+    assert mcp.call_tool("sodus_work", {**query, "query":" "})["isError"]
+    monkeypatch.setenv("SODUS_ROLE","worker")
+    assert mcp.call_tool("sodus_work", query.copy())["isError"]
+
+
+def test_corrupt_jsonl_keeps_siblings_but_discloses_gap(world):
+    (world.claude / "bad.jsonl").write_text("not json\n[]\n", encoding="utf8")
+    view = {}
+    rows = sessions.list_all(vendor="claude", coverage=view)
+    assert len(rows) == 1
+    assert view["claude"]["state"] == "partial"
+
+
+def test_same_vendor_and_id_cannot_attach_a_different_workspaces_title(world, tmp_path):
+    original = tmp_path / "project-a"
+    original.mkdir()
+    make_dsh(world.dsh, "a", "session-shared", str(original), title="original title")
+    task = db.create_task("other", title="unrelated private title")
+    run = db.create_run(task["id"], "dsh", str(tmp_path / "project-b"))
+    db.update_run(run["id"], session_ref_json=json.dumps(
+        {"provider":"dsh","session_id":"session-shared","cwd":str(tmp_path / "project-b")}))
+    item, = sessions.list_all(cwd=original, vendor="dsh", include_orphans=False)
+    assert item.title == "original title" and not item.run_id
+
+
+def test_lookup_stays_in_its_folder_before_picking_newest_thread(world, tmp_path):
+    import os
+    here = tmp_path / "a"
+    here.mkdir()
+    for directory in ("a", "b"):
+        make_dsh(world.dsh, directory, "session-same", str(tmp_path / directory), title=directory)
+    os.utime(world.dsh / "a" / "session-same" / dsh.FILENAME, (100, 100))
+    item, = sessions.list_all(cwd=here, vendor="dsh", include_orphans=False)
+    assert item.title == "a"
+
+
+def test_scoped_dsh_lookup_does_not_decompress_unrelated_bodies(world, tmp_path, monkeypatch):
+    make_dsh(world.dsh, "here", "session-target", str(tmp_path))
+    calls = []
+    actual = dsh._load
+    def trace(path):
+        calls.append(path.parent.name)
+        return actual(path)
+    monkeypatch.setattr(dsh, "_load", trace)
+    item, = sessions.list_all(cwd=tmp_path, vendor="dsh", include_orphans=False)
+    assert calls == [item.id] == ["session-target"]
+
+
+def test_native_search_never_falls_through_to_body_or_cross_directory(world, tmp_path, monkeypatch):
+    from sodus import mcp
+    monkeypatch.chdir(tmp_path)
+    make_dsh(world.dsh, "one", "session-a", str(tmp_path), title="orders")
+    monkeypatch.setattr(sessions, "messages_of", lambda *a: pytest.fail("unexpected transcript load"))
+    reply = mcp.call_tool("sodus_work", {"native_history":True, "query":"not in title", "vendor":"dsh"})
+    assert not reply["isError"]
+    assert json.loads(reply["content"][0]["text"])["items"] == []
+
+
+def test_directory_alias_matches_recorded_lexical_location(world, tmp_path, monkeypatch):
+    root = tmp_path / "root"
+    alias = tmp_path / "via-alias"
+    root.mkdir()
+    alias.mkdir()
+    resolve = type(alias).resolve
+    monkeypatch.setattr(type(alias), "resolve", lambda p, **kw: root if p == alias else resolve(p, **kw))
+    make_dsh(world.dsh, "one", "session-via-alias", str(alias), title="orders")
+    item, = sessions.list_all(cwd=alias, vendor="dsh")
+    assert item.id == "session-via-alias"
+
+
+def test_missing_store_and_empty_directory_are_distinct(world, monkeypatch):
+    result = {}
+    monkeypatch.setattr(dsh, "ROOT", world.dsh / "not-yet")
+    assert not sessions.list_all(vendor="dsh", coverage=result)
+    assert result["dsh"]["state"] == "missing"
+    dsh.ROOT.mkdir()
+    assert not sessions.list_all(vendor="dsh", coverage=result)
+    assert result["dsh"]["state"] == "empty"
+
+
+def test_managed_dsh_store_only_reads_receipts_in_this_workspace(world, tmp_path, monkeypatch):
+    from sodus import capabilities
+    managed = tmp_path / "managed"
+    root = managed / "sessions"
+    folder = tmp_path / "project"
+    folder.mkdir()
+    monkeypatch.setattr(dsh, "managed_home", lambda: managed)
+    for sid in ["session-registered", "session-private", "session-other"]:
+        make_dsh(root, "demo", sid, str(folder))
+    for sid in ["session-registered", "session-other"]:
+        cwd = str(folder if sid == "session-registered" else tmp_path / "other")
+        r = db.create_run(db.create_task("job")["id"], "dsh", cwd)
+        ref = dict(provider="dsh", session_id=sid, cwd=cwd, home_id=capabilities.home_id(managed))
+        db.update_run(r["id"], status="completed", session_ref_json=json.dumps(ref))
+    calls = []
+    actual = dsh._load
+    def trace(path):
+        calls.append(path.parent.name)
+        return actual(path)
+    monkeypatch.setattr(dsh, "_load", trace)
+    sessions_found = sessions.list_all(vendor="dsh", include_orphans=False)
+    ids = {s.id for s in sessions_found}
+    assert "session-registered" in ids and "session-cccc3333" in ids
+    assert "session-private" not in calls
+    assert "session-other" not in ids
+    assert sessions.find("dsh:registered").source == "run"
+    # With only valid managed data, an absent interactive store is still a gap.
+    monkeypatch.setattr(dsh, "ROOT", tmp_path / "missing")
+    view = {}
+    rows = sessions.list_all(vendor="dsh", include_orphans=False, coverage=view, cwd=folder)
+    assert len(rows) == 1 and view["dsh"]["state"] == "partial"
+
+
 def test_a_transcript_is_normalised_across_vendors(world):
     for vendor in ("claude", "codex", "dsh"):
         found = sessions.list_all(vendor=vendor)
