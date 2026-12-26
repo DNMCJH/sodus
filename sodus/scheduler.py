@@ -329,11 +329,12 @@ def cancel(rid):
 
 
 def orphan_candidates():
-    # Stalled workers are absent from live_runs(), but may still own a writer.
+    # A stalled run can retain a capacity slot even after its write lock is gone.
     with db.connect() as conn:
         return [dict(row) for row in conn.execute(
             "SELECT r.*,s.phase AS admission_phase,s.worker_pid FROM run r"
             " LEFT JOIN run_schedule s ON r.id=s.run_id WHERE r.workspace_id=?"
             " AND (r.status IN ('queued','running') OR (r.status='stalled' AND"
-            " EXISTS(SELECT 1 FROM write_lock w WHERE w.run_id=r.id AND w.released_at IS NULL)))"
+            " (s.phase='active' OR EXISTS(SELECT 1 FROM write_lock w"
+            " WHERE w.run_id=r.id AND w.released_at IS NULL))))"
             " AND COALESCE(s.phase,'')!='waiting'",(config.workspace_id(),))]

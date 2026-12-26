@@ -170,7 +170,7 @@ def recent_handoff(task_id: str) -> str:
     return read_handoff(task_id)["text"]
 
 
-def touched_files(cwd: Path, since: float, limit: int = 50) -> list[Path]:
+def touched_files(cwd: Path, since: float, limit: int = 50, *, until: float | None = None) -> list[Path]:
     out: list[Path] = []
     for root, dirs, files in os.walk(cwd):
         dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not d.startswith(".git")]
@@ -180,7 +180,7 @@ def touched_files(cwd: Path, since: float, limit: int = 50) -> list[Path]:
                 st = p.stat()
             except OSError:
                 continue
-            if st.st_mtime >= since:
+            if st.st_mtime >= since and (until is None or st.st_mtime < until):
                 out.append(p)
                 if len(out) >= limit:
                     return out
@@ -303,6 +303,7 @@ class Runner:
         self._queue_guard = threading.Lock()
         self._draining = False
         self._survivors = False
+        self._late_exits: dict[str, str] = {}
         self.lock = threading.Lock()
         # coordinator plans keyed by run_id; populated before thread starts,
         # consumed and cleared in _finalize()
@@ -573,7 +574,7 @@ class Runner:
             try:
                 with self._queue_guard:
                     if (config.HOME != home or config.workspace_id() != ws
-                            or not (self._survivors or scheduler.waiting())):
+                            or not (self._survivors or self._late_exits or scheduler.waiting())):
                         self._draining = False
                         return
                 # A Windows PID probe can conservatively return "alive" when
@@ -1070,7 +1071,7 @@ class Runner:
         except OSError:
             pass
 
-        self._pump(rid, proc, raw_path, spec, attempt)
+        access = self._pump(rid, proc, raw_path, spec, attempt)
         try:
             code = proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
@@ -1113,6 +1114,15 @@ class Runner:
         ):
             attempt["error"] = f"{spec.vendor} memory allocation failed (exit {code}). Check available memory and active workers."
             attempt["errors"].append(attempt["error"])
+        if access and access.denials:
+            attempt["usage"]["tool_permission_denials"] = access.denials
+            if code == 0 and not attempt["error"]:
+                attempt["error"] = access.failure()
+                if (access.edit_denied and not attempt["error"]
+                        and not touched_files(workdir, attempt["started_at"], 1)):
+                    attempt["error"] = "tool permission denied: no replacement output observed"
+                if attempt["error"]:
+                    attempt["errors"].append(attempt["error"])
         attempt["ended_at"] = time.time()
         attempt["ok"] = code == 0 and not attempt["error"]
         if not attempt["ok"] and not attempt["error"]:
@@ -1130,10 +1140,11 @@ class Runner:
         raw_path: Path,
         spec: agents.AgentSpec,
         attempt: dict,
-    ) -> None:
+    ) -> adapters.ClaudeToolAccess | None:
         usage = attempt["usage"]
         seen_messages = set()
         next_progress = 0.0
+        access = adapters.ClaudeToolAccess() if spec.vendor == "claude" else None
         reads = {}
         repeats = 0
         with raw_path.open("w", encoding="utf-8") as raw:
@@ -1193,6 +1204,9 @@ class Runner:
                     del attempt["noise"][:-20]
                 for ev in events:
                     kind = ev.pop("type")
+                    if access and kind in ("tool_call", "tool_result") and access.observe(kind, ev):
+                        self._emit(rid, "run.warning", {"reason": "tool_permission_denied",
+                                                       "count": access.denials})
                     if kind == "usage":
                         if spec.vendor == "opencode":
                             # Older CLIs omit the reason but still emit a final usage record.
@@ -1289,6 +1303,8 @@ class Runner:
                         if message and len(attempt["errors"]) < 5:
                             attempt["errors"].append(message)
                     self._emit(rid, kind, ev)
+
+        return access
 
     def _price(
         self,
@@ -1510,7 +1526,7 @@ class Runner:
         handoff = build_handoff(
             task, rid, spec.name, status, final_text, files, err, verify_mark,
             provider=chosen["provider"], route=route.name, fallbacks=fallbacks,
-            proposal=proposal,
+            proposal=proposal, tool_denials=usage.get("tool_permission_denials", 0),
         )
         handoff_path.write_text(handoff, encoding="utf-8")
         db.add_handoff(task["id"], rid, str(handoff_path), hashlib.sha256(handoff_path.read_bytes()).hexdigest())
@@ -1791,6 +1807,10 @@ class Runner:
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     db.update_run(rid, status="stalled", error="worker exit unconfirmed: " + message)
+                    self._emit(rid, "run.receipt_uncertain", {"reason": "late_worker_exit"})
+                    with self.lock:
+                        self._late_exits[rid] = message
+                    self.kick_queue()
                     return
             with self.lock:
                 self.procs.pop(rid, None)
@@ -1882,8 +1902,17 @@ class Runner:
         root = Path(cwd)
         if not cwd or not root.is_dir():
             return []
+        # A later writer can take over before the old owner dies. Legacy runs
+        # without a lock record still use the original start-time fallback.
+        with db.connect() as conn:
+            lock = conn.execute(
+                "SELECT released_at FROM write_lock WHERE run_id=? ORDER BY acquired_at DESC LIMIT 1",
+                (run["id"],),
+            ).fetchone()
+        if not lock and run["status"] == "stalled":
+            return []
         found: list[str] = []
-        for path in touched_files(root, started):
+        for path in touched_files(root, started, until=lock[0] if lock else None):
             try:
                 rel = str(path.relative_to(root))
             except ValueError:
@@ -1906,6 +1935,16 @@ class Runner:
         a daemon booting afterwards would mark them failed and reap their files.
         Only a dead owner (or a row that predates owner recording) is orphaned.
         """
+        # A live daemon isn't an orphan. Recheck only failed launches whose
+        # exit was unconfirmed, never normal workers still finalising results.
+        with self.lock:
+            pending = [(rid, self.procs[rid]) for rid in self._late_exits]
+        for rid, proc in pending:
+            if proc.poll() is not None and not scheduler.lease_active(rid):
+                with self.lock:
+                    message = self._late_exits.pop(rid, None)
+                if message is not None:
+                    self._fail(rid, message)
         candidates = scheduler.orphan_candidates()
         orphans = [run for run in candidates if self._owner_is_gone(run)]
         # If an orphaned child is still alive, its slot and lock stay held.
@@ -1959,7 +1998,7 @@ class Runner:
             if (not current or current["status"] not in ("queued","running","stalled")
                     or not self._owner_is_gone(current)):
                 continue
-            salvaged = self.salvage(run) if run["status"] != "queued" else []
+            salvaged = self.salvage(current) if current["status"] != "queued" else []
             if run.get("admission_phase"):
                 self._emit(rid, "queue.interrupted", {"phase":run["admission_phase"]})
                 scheduler.release(rid)
@@ -2006,6 +2045,7 @@ def build_handoff(
     route: str = "",
     fallbacks: list[str] | None = None,
     proposal: dict | None = None,
+    tool_denials: int = 0,
 ) -> str:
     listed = "\n".join(f"- {p}" for p in files) or "- （无改动）"
     unverified = (
@@ -2031,6 +2071,8 @@ def build_handoff(
             f"- 这是提案，不是已生效的改动：`sodus merge {proposal['id']}` 合入，"
             f"`sodus reject {proposal['id']}` 丢弃。\n"
         )
+    permission_line = (f"- 工具权限被拒 {tool_denials} 次，请核对受影响的要求和产物。\n"
+                       if tool_denials else "")
     return f"""# Handoff — {task.get('title', '')}
 
 - 任务：{task['id']}
@@ -2038,7 +2080,7 @@ def build_handoff(
 {endpoint}
 {fallback_line}{proposal_line}- 状态：{status}
 - 验证：{VERIFY_TEXT.get(verify_mark, verify_mark)}
-- 时间：{time.strftime('%Y-%m-%d %H:%M:%S')}
+{permission_line}- 时间：{time.strftime('%Y-%m-%d %H:%M:%S')}
 
 ## 目标
 

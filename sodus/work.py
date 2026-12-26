@@ -221,6 +221,7 @@ def describe(item):
         "apply_revisions":"对照最新要求", "inspect_test_changes":"复核测试改动",
         "inspect_checks":"查看失败的检查", "inspect_review":"核对复核意见",
         "inspect_assessment":"核对外部验收", "inspect_requirements":"核对验收条件",
+        "inspect_tool_permissions":"核对被拒的工具与实际产物",
         "inspect_evidence":"查看验收依据",
     }.get(item["next"], "查看任务详情")
     status = {

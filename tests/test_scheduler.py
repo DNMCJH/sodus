@@ -281,6 +281,77 @@ def test_mcp_round_trip_queue_cancel_and_replay(farm,monkeypatch,mcp_http):
     assert not (b/"launches").exists()
 
 
+@pytest.mark.parametrize("case", ["missing_write", "existing_edit", "existing_write", "no_access",
+                                  "alternate", "different_output", "irrelevant_shell", "quoted_error"])
+def test_permission_outcomes_survive_successful_process_exit(farm, case, mcp_http, capsys):
+    from sodus import mcp, recover
+    from sodus.cli import client
+    work = farm.dirs[0]
+    if case.startswith("existing"):
+        (work / "result.txt").write_text("stale")
+    script = Path(agents.SPECS["left"].command[1])
+    script.write_text("""
+import json, sys
+from pathlib import Path
+sys.stdin.read()
+def event(**obj):
+    print(json.dumps(obj))
+event(type="system",subtype="init",session_id="fixture")
+def tool(name, ok, number):
+    call = dict(type="tool_use",id=str(number),name=name,input={"file_path":"result.txt"})
+    event(type="assistant",message={"content":[call]})
+    text = f"Permission to use {name} has been denied because Claude Code is running in don't ask mode."
+    result = dict(type="tool_result",tool_use_id=str(number),is_error=not ok,content=text)
+    event(type="user",message={"content":[result]})
+case = """ + repr(case) + """
+if case == "no_access":
+    tool("ToolSearch", True, 1)
+    tool("Read", False, 2)
+else:
+    tool("Read", True, 1)
+    tool("Edit" if case == "existing_edit" else "Write", case == "quoted_error", 2)
+    if case in ("alternate", "different_output", "irrelevant_shell"):
+        tool("Bash", True, 3)
+    if case == "different_output":
+        Path("actual.txt").write_text("42")
+    elif case in ("quoted_error", "alternate"):
+        Path("result.txt").write_text("42")
+event(type="result",result="Done")
+""", encoding="utf8")
+    rid = launch(farm, 0)
+    run = farm.worker.wait(rid, timeout=10)
+    response = mcp.call_tool("sodus_run_status", {"run_id": rid})
+    assert not response["isError"]
+    receipt = json.loads(response["content"][0]["text"])
+    assert receipt["run_id"] == rid
+    assert receipt.get("tool_permission_denials", 0) == (0 if case == "quoted_error" else 1)
+    exit_code = client.watch(rid)
+    console = capsys.readouterr().out
+    if case != "quoted_error":
+        assert "宿主拒绝工具权限" in console
+        assert "工具权限被拒" in Path(receipt["handoff"]).read_text(encoding="utf8")
+    if case in ("missing_write", "no_access", "existing_edit", "existing_write", "irrelevant_shell"):
+        assert run["status"] == "failed"
+        assert exit_code != 0
+        assert "permission" in receipt["error"]
+        assert receipt["delivery"] == "failed"
+        assert not recover.retry_plan(run)["retry"]
+        if case.startswith("existing"):
+            assert (work / "result.txt").read_text() == "stale"
+        else:
+            assert not (work / "result.txt").exists()
+    else:
+        assert run["status"] == "completed"
+        assert exit_code == 0
+        output = "actual.txt" if case == "different_output" else "result.txt"
+        assert (work / output).read_text() == "42"
+        if case != "quoted_error":
+            assert receipt["delivery"] == "needs_review"
+    warnings = [e for e in db.events_filtered(rid, ("run.warning",))
+                if e["payload"].get("reason") == "tool_permission_denied"]
+    assert len(warnings) == (0 if case == "quoted_error" else 1)
+
+
 def test_queue_legacy_daemon_wont_drop_wait_semantics(farm,monkeypatch):
     from sodus.cli import client
     actual=client.call
@@ -290,6 +361,100 @@ def test_queue_legacy_daemon_wont_drop_wait_semantics(farm,monkeypatch):
     monkeypatch.setattr(client,"call",old)
     with pytest.raises(RuntimeError,match="lacks queue"):
         actual("POST","/runs",dict(queue=True,task_id=farm.tid))
+
+
+def test_live_slot_blocks_overlapping_writer_even_if_unlocked(farm, monkeypatch):
+    from sodus import scheduler
+    farm.settings(total=2)
+    a, b = farm.dirs[:2]
+    monkeypatch.setattr(farm.worker, "kick_queue", lambda: None)
+    rid = db.create_run(farm.tid, "left", str(a), lock=True, owner_pid=77777,
+                        admission={"harness": "claude", "provider": "one"})["id"]
+    scheduler.child(rid, 88888)
+    db.update_run(rid, status="stalled")
+    db.release_write(rid)
+    nested = a / "child"
+    nested.mkdir()
+    with pytest.raises(db.Busy):
+        db.create_run(farm.tid, "right", str(nested), lock=True)
+    pending = launch(farm, 0, "right", queue=True)
+    assert scheduler.claim() is None
+    assert not (a / "launches").exists()
+    (b / "go").touch()
+    assert farm.worker.wait(launch(farm, 1, "right"), timeout=10)["status"] == "completed"
+    monkeypatch.setattr(runner.daemon, "alive", lambda pid: False)
+    assert [r["id"] for r in farm.worker.reap_orphans()] == [rid]
+    assert scheduler.claim()[0] == pending
+    farm.worker._fail(pending, "fixture")
+
+
+def test_owner_recovers_when_killed_child_exits_late(farm, monkeypatch):
+    import subprocess
+    from sodus import scheduler
+    farm.settings(total=1)
+    rid = db.create_run(farm.tid, "left", str(farm.dirs[0]), lock=True, owner_pid=os.getpid(),
+                        admission={"harness": "claude", "provider": "one"})["id"]
+    db.update_run(rid, status="running")
+    exited = threading.Event()
+    class Late:
+        def poll(self):
+            return 1 if exited.is_set() else None
+
+        def wait(self, timeout=None):
+            if timeout and not exited.is_set():
+                raise subprocess.TimeoutExpired("worker", timeout)
+            assert exited.wait(5)
+            return 1
+
+    farm.worker.procs[rid] = Late()
+    monkeypatch.setattr(farm.worker, "_kill_tree", lambda _: None)
+    monkeypatch.setattr(scheduler, "lease_active", lambda _: True)
+    thread = threading.Thread(target=farm.worker._fail, args=(rid, "test failure"))
+    thread.start()
+    try:
+        until(lambda: db.get_run(rid)["status"] == "stalled")
+        assert scheduler.blocker("claude", "two") == "total"
+        assert db.write_holder(farm.dirs[0])["run_id"] == rid
+    finally:
+        exited.set()
+        thread.join(5)
+    assert not thread.is_alive()
+    farm.worker.reap_orphans()
+    assert db.get_run(rid)["status"] == "stalled"
+    assert db.write_holder(farm.dirs[0])["run_id"] == rid
+    monkeypatch.setattr(scheduler, "lease_active", lambda _: False)
+    until(lambda: db.get_run(rid)["status"] == "failed")
+    assert not db.write_holder(farm.dirs[0]) and not scheduler.blocker("claude", "two")
+    assert rid not in farm.worker.procs
+
+
+@pytest.mark.parametrize("status", ["running", "stalled"])
+@pytest.mark.parametrize("sweep", ["reap_orphans", "reconcile"])
+def test_stalled_slot_survives_only_while_worker_lives(farm, monkeypatch, sweep, status):
+    from sodus import scheduler
+    farm.settings(total=1)
+    a, b = farm.dirs[:2]
+    rid = db.create_run(farm.tid, "left", str(a), lock=True, owner_pid=77777,
+                        admission={"harness": "claude", "provider": "one"})["id"]
+    scheduler.child(rid, 88888)
+    db.update_run(rid, status=status, started_at=time.time() - 5000)
+    db.release_write(rid)
+    (a / "unrelated.txt").write_text("written after unlock")
+    os.utime(a / "unrelated.txt", (time.time()+1, time.time()+1))
+    recover = getattr(farm.worker, sweep)
+    monkeypatch.setattr(runner.daemon, "alive", lambda pid: pid == 88888)
+    assert recover() == []
+    assert scheduler.blocker("claude", "two") == "total"
+    monkeypatch.setattr(runner.daemon, "alive", lambda pid: False)
+    assert [r["id"] for r in recover()] == [rid]
+    assert db.get_run(rid)["status"] == "failed"
+    assert scheduler.get(rid)["phase"] == "released"
+    assert not db.artifacts_for(rid)
+    assert not recover()
+    (b / "go").touch()
+    new_id = launch(farm, 1, route="right")
+    assert farm.worker.wait(new_id, timeout=10)["status"] == "completed"
+    assert (b / "launches").read_text().splitlines() == ["started"]
 
 
 def test_interrupted_process_outlives_owner_then_reaps_without_auto_retry(farm,monkeypatch):

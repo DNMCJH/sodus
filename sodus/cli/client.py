@@ -209,6 +209,8 @@ def fmt_event(ev: dict) -> str | None:
     if t == "tool_result":
         flag = "ok" if p.get("ok") else "ERR"
         return f"  ← {flag} {(p.get('text') or '')[:160]}"
+    if t == "run.warning" and p.get("reason") == "tool_permission_denied":
+        return "  ! 宿主拒绝工具权限，请核对工作目录和实际产物。"
     if t == "error":
         return f"  ! {p.get('message')}"
     if t == "run.attempt":
@@ -234,6 +236,7 @@ def fmt_event(ev: dict) -> str | None:
             f"\n[{p.get('status')}] provider={p.get('provider', '-')} exit={p.get('exit_code')} "
             f"in={u.get('input_tokens', 0)} out={u.get('output_tokens', 0)} "
             f"cache_read={u.get('cache_read', 0)}{money}\nhandoff: {p.get('handoff')}"
+            + (f"\n{p['error']}" if str(p.get("error")).startswith("tool permission denied:") else "")
         )
     return None
 

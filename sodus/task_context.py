@@ -178,6 +178,8 @@ def read(tid: str, run_id: str | None = None, *, full_handoff: bool = False, cat
         usage = {}
     if not isinstance(usage, dict):
         usage = {}
+    if usage.get("tool_permission_denials") and delivery in ("verified", "unverified"):
+        delivery, action = "needs_review", "inspect_tool_permissions"
     out.update(run={k: run.get(k) for k in ("id", "task_revision", "status", "route", "agent", "provider", "model",
                                             "started_at", "ended_at", "cwd", "error")},
                attempts=usage.get("attempts", []), timing=usage.get("timing"),

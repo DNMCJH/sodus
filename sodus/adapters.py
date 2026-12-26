@@ -21,6 +21,50 @@ import json
 import re
 
 
+class ClaudeToolAccess:
+    """Track explicit host denials separately from tool errors and quoted output."""
+
+    def __init__(self):
+        self.pending = {}
+        self.denials = 0
+        self.succeeded = False
+        self.write_blocked = False
+        self.edit_denied = False
+
+    def observe(self, kind, event):
+        key = event.get("id")
+        if not isinstance(key, str) or not key:
+            return False
+        if kind == "tool_call":
+            self.pending[key] = event.get("name")
+        elif kind == "tool_result":
+            name = self.pending.pop(key, None)
+            if not isinstance(name, str) or not name or name == "ToolSearch":
+                return False
+            editing = name in ("Write", "Edit", "MultiEdit", "NotebookEdit")
+            if event.get("ok") is True:
+                self.succeeded = True
+                # A later mutation might be a workaround. It still needs review.
+                if editing or name == "Bash":
+                    self.write_blocked = False
+            elif event.get("ok") is False and event.get("text", "").startswith(
+                f"Permission to use {name} has been denied because Claude Code is running in don't ask mode."
+            ):
+                self.denials += 1
+                if editing:
+                    self.write_blocked = True
+                    self.edit_denied = True
+                return True
+        return False
+
+    def failure(self):
+        if self.denials and not self.succeeded:
+            return "tool permission denied: no successful work tool; check workspace access"
+        if self.write_blocked:
+            return "tool permission denied: edit blocked; check workspace access and output"
+        return ""
+
+
 def _load(line: str) -> dict | None:
     line = line.strip()
     if not line or not line.startswith("{"):

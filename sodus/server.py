@@ -176,6 +176,8 @@ def mcp_status_payload(run_id: str) -> dict:
         "ended_at": ended,
         "duration_s": round(ended - started, 3) if started and ended else None,
         "timing": usage.raw.get("timing"),
+        **({"tool_permission_denials": usage.raw["tool_permission_denials"]}
+           if usage.raw.get("tool_permission_denials") else {}),
         "error": run.get("error") or "",
         # Same shape as always: counts are zero when unrecorded (a caller
         # adding them up wants a number), money is None when unpriced, and an

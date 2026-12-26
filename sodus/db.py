@@ -1025,6 +1025,16 @@ def overlapping_writer(conn, key: str) -> dict:
         root = Path(row["cwd"])
         if target.is_relative_to(root) or root.is_relative_to(target):
             return dict(row)
+    # Manual unlock cannot establish process exit. The slot remains authoritative
+    # until the runner releases it. This check shares the admission transaction.
+    for row in conn.execute(
+        "SELECT r.id AS run_id,r.cwd,r.workspace_id,s.admitted_at AS acquired_at,"
+        " r.agent,r.route,r.status AS run_status FROM run_schedule s JOIN run r ON r.id=s.run_id"
+        " WHERE s.phase='active' AND r.status IN ('queued','running','stalled')"
+    ):
+        root = Path(row["cwd"])
+        if target.is_relative_to(root) or root.is_relative_to(target):
+            return dict(row)
     return {}
 
 
@@ -1315,7 +1325,7 @@ def live_runs() -> list[dict]:
 
 
 def stale_runs(seconds: int) -> list[dict]:
-    """Runs still marked running/queued with no activity for `seconds`.
+    """Running, queued or stalled runs with no activity for `seconds`.
 
     Used when the process that owned the run died (crash, kill, job runner),
     leaving a row that will otherwise say "running" forever.
@@ -1324,7 +1334,7 @@ def stale_runs(seconds: int) -> list[dict]:
     with connect() as c:
         rows = c.execute(
             "SELECT r.*, (SELECT MAX(ts) FROM event e WHERE e.run_id = r.id) AS last_event"
-            " FROM run r WHERE r.status IN ('queued','running') AND r.workspace_id=?",
+            " FROM run r WHERE r.status IN ('queued','running','stalled') AND r.workspace_id=?",
             (config.workspace_id(),),
         ).fetchall()
     out = []
