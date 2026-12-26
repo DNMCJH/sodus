@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 
-from . import agents, budget, capabilities, config, profiles, providers, routes, scheduler
+from . import agents, budget, capabilities, config, file_access, profiles, providers, routes, scheduler
 from .providers import credential_stamp
 
 
@@ -58,13 +58,17 @@ def session_identity(spec, provider, profile, directory, *, secrets=None):
     data = [str(folder), stat.st_dev, stat.st_ino, spec.name, spec.command, profile,
             capabilities.home_id(home), provider.name, provider.protocol, provider.base_url,
             provider.model, provider.wire_api, provider.key_secret, _profile_files(spec)]
+    if spec.vendor == "claude" and not spec.native:
+        grants = file_access.selection((provider.name,), folder)
+        if grants:
+            data.append(grants)
     stamp = credential_stamp(provider,secrets)
     if stamp:
         data.append(stamp)
     return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
 
-def route_id(name: str) -> str | None:
+def route_id(name: str, *, cwd=None) -> str | None:
     """Fingerprint the current routing configuration, excluding credentials."""
     route = routes.resolve(name)
     spec = route and agents.get(route.agent)
@@ -73,6 +77,10 @@ def route_id(name: str) -> str | None:
     cfg = profiles.read()
     table = providers.load()
     data = [route.to_json(), spec.command, capabilities.local_version(spec), config.active_profile()]
+    if spec.vendor == "claude" and not spec.native:
+        grants = file_access.selection(route.providers, cwd)
+        if grants:
+            data.append(grants)
     if spec.native:
         data.extend(_profile_files(spec))
     else:

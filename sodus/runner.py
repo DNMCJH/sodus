@@ -484,7 +484,7 @@ class Runner:
             from . import dispatch
             if not workdir.is_dir():
                 raise ValueError("queue requires an existing working directory")
-            ticket = dict(version=config.VERSION, submitted_clock=submitted_clock, route_id=dispatch.route_id(route.name), included=routes.included(ready[0]),
+            ticket = dict(version=config.VERSION, submitted_clock=submitted_clock, route_id=dispatch.route_id(route.name, cwd=workdir), included=routes.included(ready[0]),
                           handoff=include_handoff, memory=include_memory, session=session_id,
                           mode=session_mode, verify=verify_run, readonly=readonly,
                           allow_expensive=allow_expensive)
@@ -619,7 +619,7 @@ class Runner:
         route = routes.resolve_for_run(run["route"])
         provider = run["provider"]
         if (route.agent != run["agent"] or provider not in route.providers
-                or dispatch.route_id(route.name) != ticket["route_id"] or not routes.background_allowed(provider)
+                or dispatch.route_id(route.name, cwd=cwd) != ticket["route_id"] or not routes.background_allowed(provider)
                 or routes.included(provider) != ticket["included"]):
             raise ValueError("dispatch_changed")
         spec = agents.get(route.agent)
@@ -1005,6 +1005,15 @@ class Runner:
             argv = agents.argv(
                 spec, launch, effort or None, session_id, chosen or None, session_mode, prompt, readonly=readonly
             )
+            if spec.vendor == "claude" and not spec.native:
+                from . import file_access
+                path = file_access.settings(
+                    spec, provider.name, workdir, config.HOME / "runs" / rid,
+                    readonly=readonly, kind=db.get_run(rid).get("kind"),
+                )
+                if path:
+                    argv.extend(["--settings", str(path)])
+                    self._emit(rid, "run.file_access", {"scope": "workspace", "source": "local_config"})
         except (OSError, ValueError) as exc:
             attempt["error"] = f"{type(exc).__name__}: {exc}"
             attempt["errors"].append(attempt["error"])
