@@ -23,7 +23,7 @@ import tomllib
 from dataclasses import asdict, dataclass, field
 from typing import NamedTuple
 
-from . import config, policy, routes
+from . import agents, config, policy, routes
 
 # ---------------------------------------------------------------------------
 # Review policy
@@ -67,6 +67,11 @@ def _family(route: str) -> str:
             model = data.get("model")
             if profile:
                 model = data.get("profiles", {}).get(profile, {}).get("model", model)
+            # Launch still verifies login and pins the official endpoint.
+            # This identifies a family, never an exact model receipt.
+            if (model is None and routes.billing_source(route) == "subscription"
+                    and agents.uses_openai_endpoint(data)):
+                return "openai"
             return routes.model_family(model) if isinstance(model,str) else "unknown"
         except (ValueError, TypeError, OSError, AttributeError):
             return "unknown"
@@ -121,8 +126,10 @@ def _pick_reviewer(executor: str, difficulty: int) -> str | None:
     candidates = _routes_by_agent_preference(agent_pref)
 
     # First pass: find different family
+    impl = routes.resolve(executor)
     for candidate in candidates:
-        if candidate == executor:
+        target = routes.resolve(candidate)
+        if candidate == executor or not target or (impl and target.agent == impl.agent):
             continue
         family = _family(candidate)
         if family != "unknown" and family != executor_family:
@@ -166,6 +173,7 @@ class CoordinatorPlan:
     # Raw outputs for debugging / tracing
     assessment: dict = field(default_factory=dict)
     scoring: dict = field(default_factory=dict)
+    reviewer_pin: str = ""
 
     def to_json(self) -> dict:
         return asdict(self)

@@ -257,6 +257,8 @@ def _run(args: dict) -> dict:
     wait = _boolean(args, "wait")
     if "queue" in args:
         fields["queue"] = _boolean(args, "queue")
+    if "force_review" in args:
+        fields["force_review"] = _boolean(args, "force_review")
     if "dispatch" in args:
         fields["dispatch"] = args.pop("dispatch")
     if "handoff_run" in args:

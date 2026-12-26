@@ -328,17 +328,21 @@ def build_env(
     return env
 
 
+def uses_openai_endpoint(settings: dict) -> bool:
+    profile = settings.get("profiles", {}).get(settings.get("profile"), {})
+    return all(data.get("model_provider", "openai") == "openai"
+               and not data.get("openai_base_url") and not data.get("chatgpt_base_url")
+               and "openai" not in data.get("model_providers", {})
+               for data in (settings, profile))
+
+
 def check_chatgpt(env: dict[str, str]) -> None:
     """An on-request subscription must not quietly use a custom API profile."""
     home = Path(env["CODEX_HOME"])
     if (home / "config.toml").is_file():
         settings = tomllib.loads((home / "config.toml").read_text("utf-8-sig"))
-        profile = settings.get("profiles", {}).get(settings.get("profile"), {})
-        for data in (settings, profile):
-            if (data.get("model_provider", "openai") != "openai"
-                    or data.get("openai_base_url") or data.get("chatgpt_base_url")
-                    or "openai" in data.get("model_providers", {})):
-                raise ValueError("custom Codex provider")
+        if not uses_openai_endpoint(settings):
+            raise ValueError("custom Codex provider")
     status = subprocess.run([shutil.which("codex") or "codex", "login", "status"],
                             cwd=home, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, timeout=10, creationflags=config.NO_WINDOW)

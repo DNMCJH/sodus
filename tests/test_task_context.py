@@ -304,6 +304,26 @@ def test_revision_possible_after_real_writer_released(home):
                 correction="keep the names too")["revision"] == 1
 
 
+def test_denied_optional_tool_requires_independent_evidence_for_closure(home):
+    tid = db.create_task("calculate", "paid total equals 45")["id"]
+    rid = db.create_run(tid, "claude", str(home))["id"]
+    db.update_run(rid, status="completed", usage_json=json.dumps({"tool_permission_denials": 1}))
+    artifact = home/"report.txt"
+    artifact.write_bytes(b"45")
+    db.add_artifact(rid, tid, "file", str(artifact), hashlib.sha256(b"45").hexdigest(), "report.txt")
+    before = tool("task_context", task_id=tid)
+    assert before["delivery"] == "needs_review"
+    assert before["next_actions"] == ["inspect_tool_permissions"]
+    body = dict(subject=before["assessment_subject"], source="external", verdict="accepted",
+                reason="independent replay of the blocked check", request_id="replay",
+                evidence_sha256=hashlib.sha256(b"verified on fresh input").hexdigest())
+    client.call("POST", f"/runs/{rid}/assessments", body)
+    after = tool("task_context", task_id=tid)
+    assert after["delivery"] == "unverified" and after["assessments"][0]["current"]
+    artifact.write_bytes(b"125")
+    assert tool("task_context", task_id=tid)["delivery"] == "stale"
+
+
 def test_external_assessment_is_bound_to_evidence_and_never_grants_machine_pass(home, capsys):
     tid = db.create_task("inspect", "text looks right")["id"]
     rid = db.create_run(tid, "codex", str(home))["id"]

@@ -2581,6 +2581,7 @@ components:
             input_kinds: {type: array, minItems: 1, items: {type: string}, description: Capability filter only. No media upload.}
             expected: {type: string, description: Fingerprint of the selected preview}
         queue: {type: boolean, default: false, description: Persist a waiting run and admit it when resources allow.}
+        force_review: {type: boolean, default: false, description: Pin an independent reviewer and block completion until acceptance.}
         handoff_run: {type: string, description: Exact completed work receipt for the same task revision}
         continue_run:
           type: string

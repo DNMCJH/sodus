@@ -218,7 +218,8 @@ def pick_reviewer(target_agent: str, by: str = "") -> str:
     if by:
         if not ready(by):
             raise ValueError(f"reviewer not ready: {by}")
-        if by == target_agent:
+        route = routes.resolve(by)
+        if by == target_agent or (route and route.agent == target_agent):
             raise ValueError(f"reviewer must differ from the implementing agent ({by})")
         return by
     order = {
@@ -227,7 +228,8 @@ def pick_reviewer(target_agent: str, by: str = "") -> str:
         "dsh": ["claude", "codex"],
     }.get(target_agent, ["claude", "codex"])
     for name in order:
-        if ready(name):
+        resolved = routes.resolve(name)
+        if resolved and resolved.agent != target_agent and ready(name):
             return name
     raise ValueError(f"no ready reviewer besides {target_agent}")
 

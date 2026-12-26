@@ -460,6 +460,22 @@ def test_run_route_defaults_owned_by_daemon(home, monkeypatch, default, provided
         assert seen == [expected]
 
 
+def test_review_request_is_explicitly_forwarded_for_queue(home, monkeypatch):
+    from sodus import runner
+    task = db.create_task("review after restart")
+    seen = []
+    def start(**kwargs):
+        seen.append((kwargs["route_name"], kwargs["queue"], kwargs["force_review"]))
+        return db.create_run(task["id"], "stub", str(home))
+    monkeypatch.setattr(runner.RUNNER, "start", start)
+    params = {"task_id": task["id"], "cwd": str(home), "route": "auto",
+              "queue": True, "force_review": True}
+    assert not tool("sodus_run", params)["result"]["isError"]
+    assert seen == [("auto", True, True)]
+    assert tool("sodus_run", {**params, "force_review":"yes"})["result"]["isError"]
+    assert len(seen) == 1
+
+
 def test_handshake_guides_recovery_without_automatic_dispatch(home):
     result = call("initialize", {})["result"]
     instructions = result["instructions"]

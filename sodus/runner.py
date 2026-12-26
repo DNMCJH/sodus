@@ -26,7 +26,7 @@ import time
 from pathlib import Path
 
 from . import scheduler
-from .routing import decide, ready_route, task_brief
+from .routing import auto_authorized, decide, ready_route, review_pin, task_brief
 from . import adapters, agents, aplane, budget, clarify, config, coordinator, db, handoff, harness, lineage, memory, meter, policy, pricing, profiles, propose, providers, routes, verify, daemon
 
 SKIP_DIRS = {
@@ -342,6 +342,7 @@ class Runner:
         submitted_clock: float | None = None,
         handoff_run: str = "",
         first_revision: int | None = None,
+        defaulted_route: bool = False,
     ) -> dict:
         submitted_clock = time.monotonic() if submitted_clock is None else submitted_clock
         # A per-task budget already exists; nothing stopped ten tasks from each
@@ -351,13 +352,13 @@ class Runner:
         # Checked against the *requested* route before anything is written: an
         # expensive one must be refused before a task lookup, a profile write or
         # a worktree is created, otherwise the refusal itself leaves debris.
-        if not route_name and kind != "dream":
+        use_default = not route_name and kind != "dream"
+        if use_default:
             route_name = config.default_route()
         if type(queue) is not bool:
             raise ValueError("queue must be a boolean")
-        if queue and (kind != "work" or wait or propose_run or force_review or clarify_first
-                      or route_name.strip().lower() == "auto"):
-            raise ValueError("queue requires a concrete work route without proposal, review, clarify or lock wait")
+        if queue and (kind != "work" or wait or propose_run or clarify_first):
+            raise ValueError("queue requires work without proposal, clarify or lock wait")
         if kind == "dream":
             from . import dream
             with db.connect() as c:
@@ -400,14 +401,21 @@ class Runner:
             **({"machine_check": bool(verify_run and not readonly and verify.detect(target)),
                 "model_override": bool(model or effort)} if route_name.lower() == "auto" else {}),
         )
+        if dispatch_selection is not None:
+            route_decision["chosen_by"] = "dispatch"
+        elif (use_default or defaulted_route) and route_decision.get("chosen_by") == "operator":
+            route_decision["chosen_by"] = "default"
         plan_data = route_decision.get("coordinator_plan")
         planned = coordinator.CoordinatorPlan(**plan_data) if plan_data else None
         if force_review and (not planned or planned.review_kind == "none" or not planned.reviewer_route):
             raise RuntimeError("requested review is unavailable")
+        if force_review:
+            planned.review_kind = "blocking"
+            planned.reviewer_pin = review_pin(planned, target)
         route = routes.resolve_for_run(route_decision["route"])
         native_auto = route.agent.startswith("native-") and route_name.lower() == "auto"
         if native_auto:
-            if (not routes.native_auto(route.name) or kind != "work" or queue or provider
+            if (not routes.native_auto(route.name) or kind != "work" or provider
                     or model or effort or session_id or parent_run_id or profile):
                 raise ValueError("automatic native work requires an approved, unmodified route")
             task = dict(task, _native_choice=route.name)
@@ -488,6 +496,15 @@ class Runner:
                           handoff=include_handoff, memory=include_memory, session=session_id,
                           mode=session_mode, verify=verify_run, readonly=readonly,
                           allow_expensive=allow_expensive)
+            if route_name.strip().lower() == "auto":
+                if not auto_authorized(route.name):
+                    raise ValueError("queued automatic route not authorized")
+                ticket["auto_selected"] = True
+            if planned and planned.review_kind != "none" and (planned.reviewer_route or planned.review_kind == "blocking"):
+                if not planned.reviewer_pin:
+                    planned.reviewer_pin = review_pin(planned, workdir)
+                ticket["review"] = {k: v for k, v in planned.to_json().items()
+                                    if k not in ("scoring", "assessment")}
         run = self._claim(
             task, spec, workdir, parent_run_id, note,
             (effort or coord_effort or route.effort or prof.effort or "") if spec.supports_effort else "",
@@ -500,8 +517,13 @@ class Runner:
             # The why is written before the worker spawns, so the event stream
             # answers "why this route" even while the run is still going. Doing it
             # after `thread.start()` would race the worker for the same `seq`.
-            if planned:
+            if planned and not queue:
                 self._plans[run_id] = planned
+            if planned and planned.reviewer_pin:
+                db.append_event(run_id, None, "review.required", {
+                    "source": "queue" if queue else "requested",
+                    "reviewer": planned.reviewer_route, "kind": planned.review_kind,
+                })
             db.update_run(run["id"], kind=kind)
             if handoff_run:
                 db.append_event(run_id, None, "handoff.selected",
@@ -618,6 +640,17 @@ class Runner:
             raise ValueError("working directory changed")
         route = routes.resolve_for_run(run["route"])
         provider = run["provider"]
+        if ticket.get("auto_selected") and not auto_authorized(route.name):
+            raise ValueError("queued automatic route no longer authorized")
+        if "review" in ticket:
+            plan = coordinator.CoordinatorPlan(**ticket["review"])
+            if (not plan.reviewer_pin or plan.executor_route != route.name
+                    or plan.review_kind not in ("blocking", "advisory")):
+                raise ValueError("queued review missing identity")
+            review_pin(plan, cwd)
+            self._plans[rid] = plan
+        elif db.events_filtered(rid, ("review.required",)):
+            raise ValueError("missing queued review plan")
         if (route.agent != run["agent"] or provider not in route.providers
                 or dispatch.route_id(route.name, cwd=cwd) != ticket["route_id"] or not routes.background_allowed(provider)
                 or routes.included(provider) != ticket["included"]):
@@ -1643,6 +1676,8 @@ class Runner:
             })
 
             from . import review as review_mod
+            if coord_plan.reviewer_pin:
+                review_pin(coord_plan, workdir)
             result = review_mod.run_review(
                 rid,
                 by=coord_plan.reviewer_route,

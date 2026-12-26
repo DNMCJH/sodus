@@ -161,6 +161,23 @@ def test_native_model_identity_does_not_conflate_unknown_with_another_family(tmp
     (home/"config.toml").write_text('model="unfamiliar"\n')
     assert coordinator._family("native-codex")=="unknown"
     assert coordinator._pick_reviewer("native-codex",4) is None
+
+
+def test_chatgpt_auto_model_has_known_family_but_no_claimed_model(tmp_path, monkeypatch):
+    from sodus import coordinator
+    home = tmp_path / "codex"
+    home.mkdir()
+    monkeypatch.setattr(config, "HOME", tmp_path)
+    settings = {"harnesses":{"codex":{"native":True,"home":str(home)}},
+                "routing":{"billing":{"native-codex":"subscription"}}}
+    config.config_path().write_text(json.dumps(settings))
+    (home / "config.toml").write_text('model_provider="openai"\n')
+    assert coordinator._family("native-codex") == "openai"
+    assert not routes.resolve("native-codex").model
+    (home / "config.toml").write_text('model_provider="relay"\n')
+    assert coordinator._family("native-codex") == "unknown"
+    (home / "config.toml").write_text('model="unfamiliar"\n')
+    assert coordinator._family("native-codex") == "unknown"
     (home/"config.toml").write_text('model="gpt-example"\n')
     monkeypatch.setattr(coordinator,"_routes_by_agent_preference",lambda *a:["same"])
     assert coordinator._pick_reviewer("native-codex",4) is None

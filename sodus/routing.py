@@ -160,6 +160,22 @@ def auto_authorized(name):
     ))
 
 
+def review_pin(plan, cwd) -> str:
+    """Recheck a planned reviewer at submission, admission and before use."""
+    from . import agents, dispatch
+    name = plan.reviewer_route
+    route = routes.resolve(name) if name else None
+    spec = agents.get(route.agent) if route else None
+    if (not route or not spec or spec.vendor not in ("claude", "codex", "pi", "agy")
+            or not auto_authorized(name) or not routes.ready(name)
+            or not all(routes.background_allowed(p) for p in route.providers)):
+        raise ValueError("reviewer not available for background review")
+    pin = dispatch.route_id(name, cwd=cwd)
+    if not pin or (plan.reviewer_pin and pin != plan.reviewer_pin):
+        raise ValueError("dispatch_changed: reviewer changed")
+    return pin
+
+
 def ready_route(recommendation: dict) -> str:
     """The recommended route if it can run right now, else the first usable peer.
 

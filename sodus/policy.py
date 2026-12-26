@@ -1844,7 +1844,8 @@ def record(
     - one line in ``<home>/policy.jsonl`` even when there is no run yet.
 
     `chosen_by` is the answer to "who decided": ``policy`` when `--route auto`
-    picked it, ``operator`` when a person named the route and the assessment
+    picked it, ``default`` for the configured default, ``dispatch`` for a
+    candidate selection, ``operator`` when a caller named the route and the assessment
     only supplies context. `chosen_route` is what actually ran, which can
     differ from both the request and the recommendation when the strategy
     layer failed over.

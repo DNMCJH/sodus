@@ -791,6 +791,8 @@ class Handler(BaseHTTPRequestHandler):
                     reserved["dispatch_selection"] = selection
                 if "continue_run" in body:
                     body = runner.continuation(body)
+                if not (body.get("route") or body.get("agent")):
+                    reserved["defaulted_route"] = True
                 run = runner.RUNNER.start(
                     **reserved,
                     task_id=body.get("task_id", ""),

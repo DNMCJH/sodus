@@ -363,6 +363,81 @@ def test_queue_legacy_daemon_wont_drop_wait_semantics(farm,monkeypatch):
         actual("POST","/runs",dict(queue=True,task_id=farm.tid))
 
 
+def test_alias_of_same_worker_cannot_self_review(farm, monkeypatch):
+    from sodus import policy, coordinator, review
+    routes.upsert(routes.Route("left", "left", ("one",), "gpt-example"))
+    routes.upsert(routes.Route("alias", "left", ("one",), "claude-example"))
+    monkeypatch.setattr(policy, "present_routes", lambda: ["alias"])
+    assert coordinator._pick_reviewer("left", 3) is None
+    with pytest.raises(ValueError, match="must differ"):
+        review.pick_reviewer("left", "alias")
+
+
+def test_explicit_review_also_gates_immediate_work(farm, monkeypatch):
+    from sodus import policy, review
+    routes.upsert(routes.Route("left", "left", ("one",), "gpt-test"))
+    routes.upsert(routes.Route("right", "right", ("two",), "claude-test"))
+    config.config_path().write_text(json.dumps({"routing":{"default":"left"}}))
+    monkeypatch.setattr(policy, "present_routes", lambda: ["left", "right"])
+    monkeypatch.setattr(review, "run_review",
+                        lambda *a, **kw: dict(status="completed", ok=True, verdict="reject"))
+    (farm.dirs[0] / "go").touch()
+    rid = launch(farm, 0, "left", force_review=True)
+    result = farm.worker.wait(rid, timeout=10)
+    assert result["status"] == "failed" and "blocking review" in result["error"]
+
+
+@pytest.mark.parametrize("change", ["none", "before_start", "while_working", "reject"])
+def test_restart_restores_pinned_required_review(farm, monkeypatch, change):
+    from sodus import policy, review, scheduler
+    routes.upsert(routes.Route("left", "left", ("one",), "gpt-test"))
+    routes.upsert(routes.Route("right", "right", ("two",), "claude-test"))
+    config.config_path().write_text(json.dumps({"routing": {"default": "left"},
+                                                "concurrency": {"total": 1}}))
+    monkeypatch.setattr(policy, "present_routes", lambda: ["left", "right"])
+    monkeypatch.setattr(farm.worker, "kick_queue", lambda: None)
+    seen = []
+    def review_once(rid, by, **kw):
+        seen.append(by)
+        assert db.get_run(rid)["status"] == "running"
+        assert not db.write_holder(farm.dirs[0])
+        return dict(status="completed", ok=True, verdict="reject" if change=="reject" else "accept")
+    monkeypatch.setattr(review, "run_review", review_once)
+    rid = launch(farm, 0, "left", queue=True, force_review=True)
+    assert rid not in farm.worker._plans
+    fresh = runner.Runner()
+    if change == "before_start":
+        routes.upsert(routes.Route("right", "right", ("two",), "claude-different"))
+    fresh.kick_queue()
+    if change == "while_working":
+        until(lambda: (farm.dirs[0] / "launches").exists())
+        routes.upsert(routes.Route("right", "right", ("two",), "claude-different"))
+    (farm.dirs[0] / "go").touch()
+    result = fresh.wait(rid, timeout=12, poll=.03)
+    assert result["status"] == ("completed" if change == "none" else "failed")
+    assert seen == (["right"] if change in ("none", "reject") else [])
+    assert (farm.dirs[0] / "launches").exists() == (change != "before_start")
+    assert scheduler.get(rid)["phase"] == "released"
+    assert rid not in fresh._plans
+
+
+def test_auto_queue_uses_original_selection_after_restart(farm, monkeypatch):
+    from sodus import coordinator
+    monkeypatch.setattr(farm.worker, "kick_queue", lambda: None)
+    monkeypatch.setattr(config, "role_defaults", lambda: {"executor": ("left", "test")})
+    monkeypatch.setattr(coordinator, "plan", lambda *a, **kw: coordinator.CoordinatorPlan(
+        "left", "default", None, "none", 1, "code", assessment={"kind":"code"}))
+    rid = launch(farm, 0, "auto", queue=True)
+    assert db.get_run(rid)["route"] == "left"
+    monkeypatch.setattr(coordinator, "plan", lambda *a, **kw: pytest.fail("re-selected on admission"))
+    (farm.dirs[0] / "go").touch()
+    fresh = runner.Runner()
+    fresh.kick_queue()
+    assert fresh.wait(rid, timeout=10, poll=.03)["status"] == "completed"
+    assert db.get_run(rid)["provider"] == "one"
+    assert (farm.dirs[0] / "launches").read_text().splitlines() == ["started"]
+
+
 def test_live_slot_blocks_overlapping_writer_even_if_unlocked(farm, monkeypatch):
     from sodus import scheduler
     farm.settings(total=2)

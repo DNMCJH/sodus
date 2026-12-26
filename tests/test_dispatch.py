@@ -97,6 +97,13 @@ def test_invalid_or_blocked_dispatch_never_uses_default(ready, case, monkeypatch
     assert not seen
 
 
+def test_required_review_keeps_pinned_dispatch(ready):
+    from sodus import dispatch
+    body, selection = dispatch.bind({"dispatch":{"candidates":["dsh"]}, "force_review": True})
+    assert body["route"] == selection["selected"]["route"] == "dsh"
+    assert body["force_review"] is True
+
+
 def test_mixed_route_and_dispatch_refused(ready):
     for field in ("route","agent","provider","continue_run","session_id","profile","model"):
         with pytest.raises(RuntimeError,match="400.*dispatch"):

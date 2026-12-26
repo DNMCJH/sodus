@@ -179,6 +179,7 @@ TOOLS: list[dict] = [
                 "dispatch": _schema({**_DISPATCH, "expected": {"type": "string",
                     "description": "预览 selected.fingerprint，选择改变时停止"}}, ("candidates",)),
                 "queue": {"type":"boolean", "description":"明确允许持久排队，服务重启时只恢复未派工的请求"},
+                "force_review": {"type":"boolean", "description":"要求独立复核。固定复核路线，通过后才报告完成。受自动化和后台授权限制。"},
                 "handoff_run": {"type": "string", "description": "同任务当前修订的一次完整交接。不会切换原生会话"},
                 "continue_run": {"type": "string", "description": "同任务的原工作运行 ID，使用其原生会话与原目录"},
                 "note": {"type": "string", "description": "本轮新增要求"},

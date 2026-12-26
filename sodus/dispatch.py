@@ -208,7 +208,7 @@ def preview(request: dict) -> dict:
 
 def bind(body: dict) -> tuple[dict, dict]:
     if any(body.get(k) for k in ("route", "agent", "provider", "profile", "model", "effort",
-                                 "session_id", "parent_run_id", "force_review", "clarify_first")):
+                                 "session_id", "parent_run_id", "clarify_first")):
         raise ValueError("dispatch conflicts with explicit route, session or model overrides")
     if not isinstance(body.get("dispatch"), dict):
         raise ValueError("dispatch must be an object")
