@@ -2,11 +2,13 @@
 
 ## 从用户动作找到代码
 
-Sodus 在一台机器上由多个入口共享本地状态。以 0.20 开发版为准，下面列出最短阅读路径。箭头表示数据经过的主要步骤，同一模块可能参与多条路径。
+Sodus 在一台机器上由多个入口共享本地状态。下表是 0.24 候选版本的阅读路径。箭头表示数据经过的主要步骤，同一模块可能参与多条路径。产品验收见 [PRODUCT](PRODUCT.md)，设计取舍见 [DESIGN](DESIGN.md)，权限边界见 [SECURITY](SECURITY.md)。
 
 | 想弄清什么 | 从哪里开始读 | 重要边界 |
 |---|---|---|
 | 宿主怎样接入 | [安装与检查](../sodus/cli/commands/mcp.py) → [声明](../sodus/mcp_catalog.py) → [stdio 桥接](../sodus/mcp.py) | 配置文件、桥接进程、当前 Agent 可见工具是三种证据 |
+| 原生对话如何找回 | [宿主记录](../sodus/sessions/) → 本机 CLI 或 MCP 桥接 | 按目录核对来源与扫描覆盖；受管 DSH 的补充来源还需工作区回执 |
+| 工作区如何补充授权 | [逐文件规则](../sodus/file_access.py) → [执行器](../sodus/runner.py) → Claude Code | 仅受管工作执行，按目录和提供方匹配，和本机宿主自身规则共同生效 |
 | 一句话如何变成执行 | [任务命令](../sodus/cli/commands/tasks.py) 或 MCP → [HTTP](../sodus/server.py) → [执行器](../sodus/runner.py) | [显式候选筛选](../sodus/dispatch.py) 和 [自动规划](../sodus/coordinator.py) 是不同入口。自动路径还经过 [策略](../sodus/policy.py) |
 | 谁启动程序、谁限制并发 | [调度](../sodus/scheduler.py) → 执行器 → [宿主命令与环境](../sodus/agents.py) → [事件解析](../sodus/adapters.py) | [计划](../sodus/plan.py) 决定节点顺序。调度负责名额和排队，数据库保存写锁。直接运行也经过资源检查 |
 | 为什么这次工作还没有通过 | [验收](../sodus/verify.py) 和 [复核](../sodus/review.py) → [任务证据](../sodus/task_context.py) | 进程状态、检查、外部判断、归档各有依据，不能互相代替 |
