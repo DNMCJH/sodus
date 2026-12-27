@@ -284,12 +284,34 @@ def launch_lease(rid):
 
 
 def lease_active(rid):
-    """Called only for a dead owner. Unreadable lease state must retain exclusion."""
+    """Probe a dead owner or a late exit. Uncertain leases retain exclusion."""
     path = _lease(rid)
     try:
         if os.name == "nt":
-            path.stat()
-            return True
+            import ctypes
+            from ctypes import wintypes
+            import stat
+
+            # A reboot may leave a zero-byte marker without its inherited handle.
+            # An exclusive OPEN_EXISTING probe cannot succeed while the writer
+            # or its child still holds the read/write, delete-on-close handle.
+            info = path.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_size
+                    or info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                return True
+            kernel = ctypes.WinDLL("kernel32")
+            open_file = kernel.CreateFileW
+            open_file.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                  ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+            open_file.restype = wintypes.HANDLE
+            generic_read, open_existing = 0x80000000, 3
+            handle = open_file(str(path), generic_read, 0, None, open_existing, 0, None)
+            if handle == wintypes.HANDLE(-1).value:
+                return True
+            kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+            if not kernel.CloseHandle(handle):
+                return True  # A leaked handle must not be mistaken for a free slot.
+            return False
         import fcntl
 
         with path.open("rb") as lease:

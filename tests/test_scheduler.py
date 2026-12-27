@@ -463,6 +463,35 @@ def test_live_slot_blocks_overlapping_writer_even_if_unlocked(farm, monkeypatch)
     farm.worker._fail(pending, "fixture")
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows inherited lease and stale marker")
+def test_windows_lease_distinguishes_unowned_marker_from_live_handle(farm):
+    import subprocess
+    from sodus import scheduler
+    rid = "run-lease-test"
+    path = config.HOME / "runs" / rid / "worker.lease"
+    path.parent.mkdir(parents=True)
+    assert not scheduler.lease_active(rid)
+    with scheduler.launch_lease(rid) as inherited:
+        assert scheduler.lease_active(rid)
+        child = subprocess.Popen([sys.executable, "-I", "-c", "import sys; sys.stdin.read()"],
+                                 stdin=subprocess.PIPE, **inherited)
+    try:
+        # Only the child owns the handle at this point.
+        assert child.poll() is None
+        assert scheduler.lease_active(rid)
+    finally:
+        child.stdin.close()
+        child.wait(timeout=10)
+    assert not scheduler.lease_active(rid)
+    path.touch()
+    with path.open("rb"):
+        assert scheduler.lease_active(rid)
+    assert not scheduler.lease_active(rid)
+    assert path.is_file()
+    path.write_bytes(b"unexpected metadata")
+    assert scheduler.lease_active(rid)
+
+
 def test_owner_recovers_when_killed_child_exits_late(farm, monkeypatch):
     import subprocess
     from sodus import scheduler
