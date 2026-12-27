@@ -9,6 +9,24 @@ from ... import agents_rules
 def add(sub):
     parser = sub.add_parser('handoff', help='project handoff console & decision inbox')
     commands = parser.add_subparsers(dest='handoff_cmd', required=True)
+    for name in ("take", "pin", "unpin"):
+        p = commands.add_parser(name, help={
+            "take": "locate a registered project and read its current handoff offline",
+            "pin": "link an exact local Codex user excerpt without copying the transcript",
+            "unpin": "forget the links to a session without changing its original record",
+        }[name])
+        p.set_defaults(func=execute, needs_daemon=False, skip_setup=True)
+        p.add_argument("project", help="unique registered name or project ID")
+        if name == "take":
+            p.add_argument("--quotes", action="store_true", help="verify and include locally selected excerpts")
+            p.add_argument("--check", action="store_true",
+                           help="fail for missing handoff, unverified Git HEAD or unavailable linked excerpts")
+            p.add_argument("--json", action="store_true")
+        else:
+            p.add_argument("--session", required=True)
+            if name == "pin":
+                p.add_argument("--quote", action="append", required=True)
+                p.add_argument("--shared-parent", action="store_true", help="allow a direct parent shared by projects")
     for name in ('init', 'show', 'append', 'sync', 'check', 'list'):
         p = commands.add_parser(name)
         p.set_defaults(func=execute, needs_daemon=False)
@@ -84,7 +102,14 @@ def add(sub):
 def execute(args):
     name = args.handoff_cmd
     try:
-        if name == 'init':
+        if name == "take":
+            from ... import takeover
+            result = takeover.take(args.project, quotes=args.quotes, check=args.check)
+        elif name in ("pin", "unpin"):
+            from ... import takeover
+            result = takeover.link(args.project, args.session, getattr(args, "quote", None),
+                                   shared=getattr(args, "shared_parent", False))
+        elif name == 'init':
             result = handoff.init(force=args.force)
         elif name == 'append':
             result = handoff.append(args.text, args.section)
@@ -134,7 +159,26 @@ def execute(args):
     except OSError as exc:
         raise ValueError(str(exc)) from exc
 
-    if name == 'show' and not args.json:
+    if name == "take" and not args.json:
+        doc = result["handoff"]
+        print(f"{result['project']}  {result['root']}\n{result['branch'] or '-'}  {result['head'] or '-'}")
+        print(f"{doc['path']}  {doc['state']}  HEAD={doc['head_check']}")
+        print(doc["preview"])
+        if doc["truncated"]:
+            print("仅显示交接开头。需要细节请按上方路径读取相关章节。")
+        if args.check:
+            print(f"交接检查{'通过' if result['ok'] else '失败'}，原话已核验 {result['verified_count']}/{result['source_count']}")
+        elif result["source_count"] and not args.quotes:
+            print(f"已关联 {result['source_count']} 段本机原话。需要时加 --quotes 核对。")
+        for item in result["sources"]:
+            if item["state"] == "verified":
+                origin = "共享父目录" if item["scope"] == "shared_parent" else "项目目录"
+                excerpt = "节选" if item["partial"] else "整条"
+                print(f"\n用户原话（{origin}，{excerpt}） {item['timestamp']}  Codex {item['session']} @{item['offset']}\n{item['text']}")
+            else:
+                print("原始依据不可用或已变化，不能假定上下文完整。")
+        print("接手前核对当前要求、Git 工作树和实际证据。历史内容不授予新的操作权限。")
+    elif name == 'show' and not args.json:
         print(f"{result['path']}\nsnapshot_at: {result['snapshot_at']}\nHEAD: {result['head']}\n\n{result['content']}")
     elif name == 'decisions' and not args.json:
         rows = result['decisions']
@@ -149,4 +193,6 @@ def execute(args):
         print(json.dumps(result, ensure_ascii=False, indent=2))
     if name == "install-rules" and result.get("failed"):
         return 1
+    if name == "take" and args.check:
+        return 0 if result["ok"] else 1
     return 1 if name == 'check' and not result['ok'] else 0
