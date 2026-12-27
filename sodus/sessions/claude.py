@@ -117,7 +117,7 @@ def scan(stats=None) -> list[model.Session]:
             # The head carries the cwd, the session id and the first turn; the
             # tail only carries more turns. Scanning a 1.4 MB rollout for a
             # title is what made the list take seven seconds.
-            rows = _rows(path, limit=80, stats=stats)
+            rows = _rows(path, limit=80, stats=stats, directory_of=lambda row: _cwd([row], ""))
             if not rows:
                 continue
             if not stats.accepts(_cwd(rows, path.parent.name)):

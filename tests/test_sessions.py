@@ -281,6 +281,40 @@ def test_scoped_dsh_lookup_does_not_decompress_unrelated_bodies(world, tmp_path,
     assert calls == [item.id] == ["session-target"]
 
 
+@pytest.mark.parametrize("vendor", ["codex", "claude"])
+def test_scoped_search_stops_at_first_conclusive_directory(world, tmp_path, monkeypatch, vendor):
+    root, _, _ = sessions.SOURCES[vendor].roots()[0]
+    path = root / "rollout-extra.jsonl"
+    here = str(tmp_path)
+    def header(cwd):
+        if vendor == "codex":
+            return {"type":"session_meta", "payload":{"id":"test", "cwd":cwd}}
+        return {"type":"attachment", "attachment":{"snapshot":{"workingDirectory":cwd}}}
+    marker = "must-not-decode-other-body"
+    def save(first, second):
+        rows = [{"type":"preamble"}, header(first), {"type":"note","text":marker}, header(second)]
+        path.write_text("\n".join(map(json.dumps, rows)), encoding="utf8")
+    calls = []
+    original = json.loads
+    def track(s, *args, **kw):
+        if isinstance(s, str) and marker in s:
+            calls.append(True)
+        return original(s, *args, **kw)
+    monkeypatch.setattr(json, "loads", track)
+    save(str(tmp_path / "other"), here)
+    assert not sessions.list_all(cwd=tmp_path, vendor=vendor, include_orphans=False)
+    assert calls == []
+    save(here, str(tmp_path / "other"))
+    item, = sessions.list_all(cwd=tmp_path, vendor=vendor, include_orphans=False)
+    assert item.cwd == here and calls == [True]
+    # Damage beyond another workspace's header cannot invalidate this search.
+    coverage = {}
+    for folder, state in [(tmp_path / "other", "empty"), (tmp_path, "partial")]:
+        path.write_text(json.dumps(header(str(folder))) + "\nbroken\n", encoding="utf8")
+        sessions.list_all(cwd=tmp_path, vendor=vendor, coverage=coverage, include_orphans=False)
+        assert coverage[vendor]["state"] == state
+
+
 def test_native_search_never_falls_through_to_body_or_cross_directory(world, tmp_path, monkeypatch):
     from sodus import mcp
     monkeypatch.chdir(tmp_path)

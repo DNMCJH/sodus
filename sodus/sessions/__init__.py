@@ -96,7 +96,7 @@ def scan(vendor: str = "", *, coverage=None, cwd=None, alias=None) -> list[model
     return list(newest.values())
 
 
-def run_index() -> dict[tuple[str, str, str], tuple[str, str]]:
+def run_index(wanted=None) -> dict[tuple[str, str, str], tuple[str, str]]:
     """(vendor, session id, directory) -> (run id, task title) for sessions a run produced.
 
     The task title is the one label that describes the work rather than the
@@ -119,14 +119,17 @@ def run_index() -> dict[tuple[str, str, str], tuple[str, str]]:
         vendor = ref.get("provider") or run.get("agent") or ""
         title = titles.get(run.get("task_id") or "", "") or run.get("note") or ""
         cwd = ref.get("cwd") or run.get("cwd") or ""
-        if _allowed(cwd):
+        key = _key(vendor, sid, cwd)
+        if (wanted is None or key in wanted) and _allowed(cwd):
             # list_runs is newest-first; a resumed thread may have many runs.
-            index.setdefault(_key(vendor, sid, cwd), (run["id"], title))
+            index.setdefault(key, (run["id"], title))
     return index
 
 
 def attach_runs(sessions: list[model.Session]) -> list[model.Session]:
-    index = run_index()
+    if not sessions:
+        return []
+    index = run_index({_key(s.vendor, s.id, s.cwd) for s in sessions})
     out = []
     for session in sessions:
         run_id, title = index.get(_key(session.vendor, session.id, session.cwd), ("", ""))

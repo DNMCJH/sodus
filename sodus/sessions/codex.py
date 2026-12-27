@@ -80,12 +80,19 @@ def messages_of(session: model.Session, include_reasoning: bool = False) -> list
     return out
 
 
+def _directory(row):
+    payload = row.get("payload")
+    if row.get("type") == "session_meta" and isinstance(payload, dict):
+        return payload.get("cwd")
+    return None
+
+
 def scan(stats=None) -> list[model.Session]:
     stats = stats or model.ScanStats()
     found: list[model.Session] = []
     for sessions, profile, provider in roots():
         for path in stats.files(sessions, "rollout-*.jsonl"):
-            rows = _rows(path, limit=120, stats=stats)
+            rows = _rows(path, limit=120, stats=stats, directory_of=_directory)
             if not rows:
                 continue
             meta = next(

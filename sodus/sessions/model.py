@@ -53,12 +53,13 @@ class ScanStats:
         return {"state": state, "errors": self.errors}
 
 
-def jsonl_rows(path, limit=0, stats=None):
+def jsonl_rows(path, limit=0, stats=None, directory_of=None):
     """Retain good records and report at most one parse problem per file."""
     rows = []
     damaged = False
     try:
         with path.open("r", encoding="utf-8", errors="replace") as stream:
+            check_directory = bool(stats and stats.cwd and directory_of)
             for index, line in enumerate(stream):
                 if limit and index >= limit:
                     break
@@ -70,6 +71,15 @@ def jsonl_rows(path, limit=0, stats=None):
                     damaged = True
                     continue
                 if isinstance(row, dict):
+                    if check_directory:
+                        cwd = directory_of(row)
+                        if cwd:
+                            # Each adapter uses the first directory, even if a
+                            # later turn references a different workspace.
+                            if not stats.accepts(cwd):
+                                rows.clear()
+                                break
+                            check_directory = False
                     rows.append(row)
                 else:
                     damaged = True
