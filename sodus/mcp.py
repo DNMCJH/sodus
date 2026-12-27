@@ -554,6 +554,7 @@ def _initialize(params: dict) -> dict:
         "serverInfo": {"name": SERVER_NAME, "version": config.VERSION},
         "instructions": (
             GUIDANCE
+            + '只知道项目名时，本机可用 sodus handoff take "项目名" --json 定位交接。核对归属，避免遍历原始日志。'
             + "可用 sodus_queue 查等待项，不自动把陌生任务发到其他通道。"
             "用 sodus_ask 异步提问、sodus_ask_status 轮询；"
             "用 sodus_task_create 保存，sodus_task_context 读回，sodus_task_revise 追加更正。"

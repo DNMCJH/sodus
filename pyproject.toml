@@ -1,6 +1,6 @@
 [project]
 name = "sodus"
-version = "0.24.1b1"
+version = "0.24.1b2"
 description = "Task acceptance layer for multi-agent work"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -26,6 +26,7 @@ addopts = "-q"
 
 [tool.setuptools.data-files]
 "share/sodus" = ["openapi.yaml"]
+"share/sodus/skills/sodus-takeover" = ["skills/sodus-takeover/SKILL.md"]
 "share/sodus/web" = ["web/index.html", "web/app.js", "web/app.css"]
 "share/sodus/web/icons" = ["web/icons/*.svg", "web/icons/NOTICE.txt"]
 "share/sodus/branding" = [

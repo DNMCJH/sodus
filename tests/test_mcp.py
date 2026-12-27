@@ -483,6 +483,8 @@ def test_handshake_guides_recovery_without_automatic_dispatch(home):
         assert tool in instructions
     assert "历史" in instructions and "授权" in instructions
     assert "route sol" not in instructions
+    assert "sodus handoff take" in instructions
+    assert "--quotes" not in instructions
 
 
 @pytest.mark.skipif(os.name=="nt", reason="Windows drive on a POSIX host")

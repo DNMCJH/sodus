@@ -60,6 +60,8 @@ def test_find_from_parent_and_bound_user_quote(project, capsys):
     assert QUOTE not in str(take(capsys))
     result = take(capsys, "--quotes")
     assert result["root"] == str(root.resolve())
+    assert "Do not search host storage" in result["guidance"]
+    assert "Stop when answered" in result["guidance"]
     assert result["handoff"]["truncated"] and "Keep originals" in result["handoff"]["preview"]
     assert result["handoff"]["head_check"] == "unknown"
     item, = result["sources"]
